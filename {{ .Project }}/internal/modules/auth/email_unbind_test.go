@@ -114,7 +114,7 @@ func TestUnlinkPublicAndCredentialBoundaries(t *testing.T) {
 			t.Fatal(bad)
 		}
 	}
-	for _, good := range []string{"http://127.0.0.1:5666/auth/unbind-email", "https://host.test/#/auth/unbind-email"} {
+	for _, good := range []string{"http://127.0.0.1:3000/auth/unbind-email", "https://host.test/#/auth/unbind-email"} {
 		if !validUnlinkURL(good) {
 			t.Fatal(good)
 		}

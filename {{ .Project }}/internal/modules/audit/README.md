@@ -9,7 +9,7 @@ and export actions are independent; detail permissions never imply export access
 The existing super action grants access, while other roles require explicit grants.
 
 Filters: `q` (literal case-insensitive account/IP/path/trace substring), `module`,
-`result` (`success`/`failure`), `from`/`to` (Unix ms, inclusive/exclusive),
+`result` (`success`/`failure`, or `mfa_challenge` for login audit), `from`/`to` (Unix ms, inclusive/exclusive),
 `time_zone` (IANA timezone); list uses existing `p`/`s` semantics and `{items,t,p,s}`.
 Omitting both bounds selects `audit.defaultWindow` (default `168h`, seven days). A supplied `from` or `to` constrains only that side; omitted boundaries remain absent. Paired ranges and chart allocations span at most `audit.maxWindow` (default `2160h`, 90 days), and timestamps must not exceed year 9999. For a single-bound chart, matching event extents determine only the chart allocation; summary `from`/`to` retain null for the omitted bound. Blank `q` values are ignored after trimming; nonblank keywords use case-insensitive literal substring matching. CSV exports at most `audit.exportMaxRows` (default 10,000)
 matching records and rejects larger results rather than silently truncating.
@@ -123,7 +123,7 @@ They select every matching local wall-clock hour in `time_zone` within the origi
 `from`/`to` bounds, including both occurrences of a repeated DST hour. Heatmap,
 selected-scope summary, records and CSV use the same filter implementation.
 `user_id` selects a verified actor by positive ID across renames and deletion. Rows retain their recorded username. `username`, `ip` and `path` are exact filters for related-event investigation.
-`sort` accepts `newest`, `failure` (failed requests first), and `duration` (slowest
+`sort` accepts `newest`, `oldest`, `failure` (failed requests first), and `duration` (slowest
 first), with occurrence time and ID as deterministic ties. CSV uses the same order.
 Summary includes `bucket_ms`, per-cell `failed`, and ranked `accounts`/`sources`.
 The UI keeps the global overview separate from the selected scope and the record

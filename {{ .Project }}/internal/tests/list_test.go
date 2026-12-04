@@ -560,7 +560,7 @@ func TestActionLocalizedCatalogPostgres(t *testing.T) {
 	list(chinese, action.ListActionsInput{Q: "View message"}, 0)
 	list(chinese, action.ListActionsInput{Group: localizer.Current().Labels("zh-CN", "groups")[group]}, 3)
 	groups, err := actions.ListGroups(chinese, localizer.Current().Labels("zh-CN", "groups")[group])
-	if err != nil || len(groups.Items) != 1 || groups.Items[0] != group {
+	if err != nil || !reflect.DeepEqual(groups.Items, []string{group, "h5:system:msg"}) {
 		t.Fatalf("localized group: %+v %v", groups, err)
 	}
 	one, two := int32(1), int32(2)

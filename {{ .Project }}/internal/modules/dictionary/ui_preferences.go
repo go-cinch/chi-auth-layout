@@ -14,33 +14,60 @@ import (
 
 const UIPreferenceClient = "vben_pc"
 const UIPreferenceDictionaryKey = "UI_PREFERENCES_VBEN_PC"
+const TailPreferenceClient = "tail_pc"
+const TailPreferenceDictionaryKey = "UI_PREFERENCES_TAIL_PC"
+const ArtPreferenceClient = "art_pc"
+const ArtPreferenceDictionaryKey = "UI_PREFERENCES_ART_PC"
+
+const ShadcnPreferenceClient = "shadcn_pc"
+const ShadcnPreferenceDictionaryKey = "UI_PREFERENCES_SHADCN_PC"
+
+func preferenceDictionaryKey(client string) string {
+	switch client {
+	case UIPreferenceClient:
+		return UIPreferenceDictionaryKey
+	case TailPreferenceClient:
+		return TailPreferenceDictionaryKey
+	case ShadcnPreferenceClient:
+		return ShadcnPreferenceDictionaryKey
+	case ArtPreferenceClient:
+		return ArtPreferenceDictionaryKey
+	default:
+		return ""
+	}
+}
+
+func SupportsPreferenceClient(client string) bool {
+	return preferenceDictionaryKey(client) != ""
+}
 
 // UIPreferences stores JSON values; numbers use encoding/json's float64 representation.
 type UIPreferences map[string]any
 
 // UIPreferenceDefaults always reads the authoritative dictionary without a value cache.
 func (m *Module) UIPreferenceDefaults(ctx context.Context, client string) (UIPreferences, error) {
-	if client != UIPreferenceClient {
+	key := preferenceDictionaryKey(client)
+	if key == "" {
 		return nil, ErrInvalid
 	}
-	raw, err := m.requiredValue(ctx, UIPreferenceDictionaryKey)
+	raw, err := m.requiredValue(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	value, err := ParseUIPreferenceDefaults(raw)
+	value, err := ParseUIPreferenceDefaults(raw, client)
 	if err != nil {
-		return nil, fmt.Errorf("dictionary %s: %w", UIPreferenceDictionaryKey, err)
+		return nil, fmt.Errorf("dictionary %s: %w", key, err)
 	}
 	return value, nil
 }
 
 // ParseUIPreferenceDefaults requires a complete value matching the current contract.
-func ParseUIPreferenceDefaults(raw []byte) (UIPreferences, error) {
+func ParseUIPreferenceDefaults(raw []byte, client ...string) (UIPreferences, error) {
 	var value UIPreferences
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return nil, err
 	}
-	if err := validateUIPreferences(value, true); err != nil {
+	if err := validateUIPreferences(value, true, client...); err != nil {
 		return nil, err
 	}
 	return value, nil
@@ -189,7 +216,11 @@ var preferenceEnums = map[string][]string{
 }
 var preferenceColorPattern = regexp.MustCompile(`^(#[0-9a-fA-F]{3,8}|(?:rgb|rgba|hsl|hsla)\([0-9.,% /+\-]+\))$`)
 
-func validPreferenceLeaf(path string, value any) bool {
+func validPreferenceLeaf(path string, value any, client ...string) bool {
+	if path == "theme.builtin_type" && len(client) == 1 && client[0] == ShadcnPreferenceClient {
+		name, ok := value.(string)
+		return ok && slices.Contains([]string{"vercel", "claude", "discord", "supabase", "mono", "notebook", "light-green", "zen", "astro-vista", "whatsapp"}, name)
+	}
 	group, field, ok := strings.Cut(path, ".")
 	kind, known := uiPreferenceFields[group][field]
 	if !ok || !known {
@@ -260,11 +291,11 @@ func validPreferenceLeaf(path string, value any) bool {
 }
 
 // ValidateUIPreferencePatch rejects unknown fields and invalid values. Null resets a group or leaf.
-func ValidateUIPreferencePatch(value UIPreferences) error {
-	return validateUIPreferences(value, false)
+func ValidateUIPreferencePatch(value UIPreferences, client ...string) error {
+	return validateUIPreferences(value, false, client...)
 }
 
-func validateUIPreferences(value UIPreferences, complete bool) error {
+func validateUIPreferences(value UIPreferences, complete bool, client ...string) error {
 	if value == nil {
 		return errors.New("preferences must be an object")
 	}
@@ -294,7 +325,7 @@ func validateUIPreferences(value UIPreferences, complete bool) error {
 			if leaf == nil && !complete {
 				continue
 			}
-			if !validPreferenceLeaf(path, leaf) {
+			if !validPreferenceLeaf(path, leaf, client...) {
 				return fmt.Errorf("invalid preference %s", path)
 			}
 		}

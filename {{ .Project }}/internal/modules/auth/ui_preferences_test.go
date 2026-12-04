@@ -43,7 +43,7 @@ func TestUIPreferenceSelectorsAndPublicDefaults(t *testing.T) {
 	if response.Code != 200 || json.Unmarshal(response.Body.Bytes(), &public) != nil || public.UIPreferences["vben_pc"] == nil {
 		t.Fatal(response.Code, response.Body.String())
 	}
-	mock.ExpectQuery("SELECT u.id, COALESCE").WithArgs(int64(3), "EXP78RGH").WillReturnRows(sqlmock.NewRows([]string{"id", "overrides"}).AddRow(3, `{"theme":{"mode":"light"}}`))
+	mock.ExpectQuery("SELECT u.id, COALESCE").WithArgs(int64(3), "EXP78RGH", "vben_pc").WillReturnRows(sqlmock.NewRows([]string{"id", "overrides"}).AddRow(3, `{"theme":{"mode":"light"}}`))
 	info, err := m.InfoSelected(ctx, "admin", []string{"ui_preferences"}, "vben_pc")
 	if err != nil || info.UIPreferences["vben_pc"]["theme"].(map[string]any)["mode"] != "light" {
 		t.Fatal(info, err)
@@ -87,14 +87,14 @@ func TestUpdateUIPreferences(t *testing.T) {
 	}
 	for _, reset := range []bool{false, true} {
 		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT COALESCE.*FOR UPDATE").WithArgs(int64(3), "EXP78RGH", int64(1), userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"overrides"}).AddRow(`{"theme":{"mode":"light"}}`))
+		mock.ExpectQuery("SELECT COALESCE.*FOR UPDATE").WithArgs(int64(3), "EXP78RGH", int64(1), userStatusActive, "vben_pc").WillReturnRows(sqlmock.NewRows([]string{"overrides"}).AddRow(`{"theme":{"mode":"light"}}`))
 		encoded := `{"vben_pc":{"theme":{"mode":"light","radius":"0.5"}}}`
 		patch := uiChanges(`{"vben_pc":{"theme":{"radius":"0.5"}}}`)
 		if reset {
 			encoded = `{}`
 			patch = uiChanges(`{"vben_pc":null}`)
 		}
-		mock.ExpectExec("UPDATE t_user SET metadata = jsonb_set").WithArgs(encoded, sqlmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("UPDATE t_user SET metadata = jsonb_set").WithArgs(encoded, sqlmock.AnyArg(), int64(3), "EXP78RGH", "vben_pc").WillReturnResult(sqlmock.NewResult(0, 1))
 		mock.ExpectCommit()
 		var result *UIPreferencesResult
 		var err error
@@ -138,4 +138,26 @@ func TestUpdateUIPreferences(t *testing.T) {
 			t.Fatal(failure)
 		}
 	}
+}
+
+
+func TestArtPreferenceIsolation(t *testing.T) {
+	m, manager, mock := newAuthTestModule(t)
+	m.SetUIPreferenceSource(&uiDefaultsStub{})
+	ctx := authenticatedContext(t, manager, m.sessions)
+	for _, client := range []string{"art_pc", "vben_pc"} {
+		res := emailHTTP(t, m, ctx, "GET", "/pub/opt?ui="+client, nil)
+		var public SystemProperties
+		if res.Code != 200 || json.Unmarshal(res.Body.Bytes(), &public) != nil || len(public.UIPreferences) != 1 || public.UIPreferences[client] == nil {
+			t.Fatalf("wrong defaults for %s", client)
+		}
+		mock.ExpectBegin()
+		mock.ExpectQuery("SELECT COALESCE.*FOR UPDATE").WithArgs(int64(3), "EXP78RGH", int64(1), userStatusActive, client).WillReturnRows(sqlmock.NewRows([]string{"overrides"}).AddRow(`{}`))
+		mock.ExpectExec("UPDATE t_user SET metadata = jsonb_set").WithArgs(`{"`+client+`":{"theme":{"radius":"0.5"}}}`, sqlmock.AnyArg(), int64(3), "EXP78RGH", client).WillReturnResult(sqlmock.NewResult(0,1))
+		mock.ExpectCommit()
+		result, err := m.UpdateUIPreferences(ctx, uiChanges(`{"`+client+`":{"theme":{"radius":"0.5"}}}`))
+		if err != nil || len(result.UIPreferences)!=1 || result.UIPreferences[client]==nil { t.Fatal(result, err) }
+	}
+	if _, err := m.UpdateUIPreferences(ctx, uiChanges(`{"art_pc":null,"vben_pc":null}`)); err != ErrInvalid { t.Fatal(err) }
+	if err := mock.ExpectationsWereMet(); err != nil { t.Fatal(err) }
 }

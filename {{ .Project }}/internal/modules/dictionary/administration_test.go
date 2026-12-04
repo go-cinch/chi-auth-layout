@@ -26,7 +26,7 @@ func (p *catalogAdministration) RequireAllPermissions(context.Context) error {
 func (p *catalogAdministration) LockPermissionMutation(context.Context) error { p.locks++; return nil }
 
 func expectCatalogTarget(mock sqlmock.Sqlmock, protected bool, ids ...int64) {
-	mock.ExpectQuery("SELECT EXISTS.*t_dictionary").WithArgs(pq.Array(ids), pq.Array([]string{LocalizationKey, UIPreferenceDictionaryKey})).
+	mock.ExpectQuery("SELECT EXISTS.*t_dictionary").WithArgs(pq.Array(ids), pq.Array([]string{LocalizationKey, UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, ShadcnPreferenceDictionaryKey, TailPreferenceDictionaryKey})).
 		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(protected))
 }
 

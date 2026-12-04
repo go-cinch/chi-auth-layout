@@ -101,11 +101,59 @@ func verifyUIPreferencePersistence(t *testing.T, ctx context.Context, store *db.
 	if info()["theme"].(map[string]any)["radius"] != defaults["theme"].(map[string]any)["radius"] {
 		t.Fatal("leaf reset")
 	}
+	change(`{"shadcn_pc":{"theme":{"builtin_type":"discord"}}}`)
+	shadcn := func() dictionary.UIPreferences {
+		data, err := module.InfoSelected(ctx, "admin", report.Fields{"ui_preferences"}, dictionary.ShadcnPreferenceClient)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data.UIPreferences[dictionary.ShadcnPreferenceClient]
+	}
+	if shadcn()["theme"].(map[string]any)["builtin_type"] != "discord" || info()["theme"].(map[string]any)["mode"] != "light" {
+		t.Fatal("shadcn write crossed preference namespaces")
+	}
+
+	// Tail has its own theme and keeps other clients and global fields intact.
+	tail := func() dictionary.UIPreferences {
+		result, err := module.InfoSelected(ctx, "admin", report.Fields{"ui_preferences"}, dictionary.TailPreferenceClient)
+		if err != nil { t.Fatal(err) }
+		return result.UIPreferences[dictionary.TailPreferenceClient]
+	}
+	tailDefaults := tail()
+	change(`{"tail_pc":{"theme":{"mode":"dark"}}}`)
+	if tail()["theme"].(map[string]any)["mode"] != "dark" || info()["theme"].(map[string]any)["mode"] != "light" {
+		t.Fatal("Tail write crossed preference namespaces")
+	}
+	change(`{"tail_pc":null}`)
+	if !reflect.DeepEqual(tailDefaults, tail()) || shadcn()["theme"].(map[string]any)["builtin_type"] != "discord" {
+		t.Fatal("Tail reset did not preserve independent defaults and preferences")
+	}
+
+	// A write and a full reset affect only the selected desktop client.
+	change(`{"art_pc":{"theme":{"mode":"light","radius":"0.75"},"tabbar":{"enable":false}}}`)
+	art, err := module.InfoSelected(ctx, "admin", report.Fields{"ui_preferences"}, "art_pc")
+	if err != nil || len(art.UIPreferences) != 1 || art.UIPreferences["art_pc"]["theme"].(map[string]any)["radius"] != "0.75" {
+		t.Fatal("Art settings did not round-trip", err)
+	}
+	if info()["theme"].(map[string]any)["radius"] != defaults["theme"].(map[string]any)["radius"] {
+		t.Fatal("Art write changed Vben settings")
+	}
+	change(`{"art_pc":null}`)
+	if stored()["ui_preferences"].(map[string]any)["art_pc"] != nil || info()["theme"].(map[string]any)["mode"] != "light" {
+		t.Fatal("Art reset changed another client")
+	}
 	change(`{"vben_pc":null}`)
 	metadata = stored()
 	clients := metadata["ui_preferences"].(map[string]any)
 	if _, exists := clients["vben_pc"]; exists || clients["other_client"] == nil || (metadata["language"] != "zh-CN" || metadata["timezone"] != "America/New_York") {
 		t.Fatal("reset crossed client/language boundary")
+	}
+	if shadcn()["theme"].(map[string]any)["builtin_type"] != "discord" {
+		t.Fatal("vben reset affected shadcn")
+	}
+	change(`{"shadcn_pc":null}`)
+	if shadcn()["theme"].(map[string]any)["builtin_type"] != "vercel" {
+		t.Fatal("shadcn reset did not restore its own dictionary")
 	}
 	if !reflect.DeepEqual(info(), defaults) {
 		t.Fatal("reset failed")

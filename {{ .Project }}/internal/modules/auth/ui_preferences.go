@@ -26,14 +26,14 @@ func preferenceClient(query url.Values) (string, error) {
 	if !exists {
 		return "", nil
 	}
-	if len(clients) != 1 || clients[0] != dictionary.UIPreferenceClient {
+	if len(clients) != 1 || !dictionary.SupportsPreferenceClient(clients[0]) {
 		return "", ErrInvalid
 	}
 	return clients[0], nil
 }
 
 func (m *Module) uiDefaults(ctx context.Context, client string) (dictionary.UIPreferences, error) {
-	if client != dictionary.UIPreferenceClient {
+	if !dictionary.SupportsPreferenceClient(client) {
 		return nil, ErrInvalid
 	}
 	if m.uiPreferenceSource == nil {
@@ -42,13 +42,25 @@ func (m *Module) uiDefaults(ctx context.Context, client string) (dictionary.UIPr
 	return m.uiPreferenceSource.UIPreferenceDefaults(ctx, client)
 }
 
+func changedPreferenceClient(changes map[string]dictionary.UIPreferences) string {
+	if len(changes) == 1 {
+		for client := range changes {
+			if dictionary.SupportsPreferenceClient(client) {
+				return client
+			}
+		}
+	}
+	return ""
+}
+
 func (m *Module) UpdateUIPreferences(ctx context.Context, changes map[string]dictionary.UIPreferences) (*UIPreferencesResult, error) {
-	patch, exists := changes[dictionary.UIPreferenceClient]
-	if !exists || len(changes) != 1 {
+	client := changedPreferenceClient(changes)
+	if client == "" {
 		return nil, ErrInvalid
 	}
+	patch := changes[client]
 	if patch != nil {
-		if err := dictionary.ValidateUIPreferencePatch(patch); err != nil {
+		if err := dictionary.ValidateUIPreferencePatch(patch, client); err != nil {
 			return nil, ErrInvalid
 		}
 	}
@@ -68,13 +80,13 @@ func (m *Module) UpdateUIPreferences(ctx context.Context, changes map[string]dic
 	}
 	var effective dictionary.UIPreferences
 	err = m.store.Tx(ctx, func(txCtx context.Context) error {
-		defaults, err := m.uiDefaults(txCtx, dictionary.UIPreferenceClient)
+		defaults, err := m.uiDefaults(txCtx, client)
 		if err != nil {
 			return err
 		}
 		var raw []byte
-		err = m.store.SQL(txCtx).QueryRowContext(txCtx, `SELECT COALESCE(metadata #> '{ui_preferences,vben_pc}', '{}'::jsonb)
-            FROM t_user WHERE id=$1 AND code=$2 AND credential_version=$3 AND status=$4 FOR UPDATE`, identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive).Scan(&raw)
+		err = m.store.SQL(txCtx).QueryRowContext(txCtx, `SELECT COALESCE(metadata->'ui_preferences'->($5::text), '{}'::jsonb)
+            FROM t_user WHERE id=$1 AND code=$2 AND credential_version=$3 AND status=$4 FOR UPDATE`, identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive, client).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnauthorized
 		}
@@ -83,26 +95,26 @@ func (m *Module) UpdateUIPreferences(ctx context.Context, changes map[string]dic
 		}
 		var overrides dictionary.UIPreferences
 		_ = json.Unmarshal(raw, &overrides)
-		updated, resolved, err := dictionary.ApplyUIPreferences(defaults, overrides, patch)
+		updated, resolved, err := dictionary.ApplyUIPreferences(defaults, overrides, patch, client)
 		if err != nil {
 			return ErrInvalid
 		}
 		effective = resolved
 		parent := map[string]dictionary.UIPreferences{}
 		if len(updated) != 0 {
-			parent[dictionary.UIPreferenceClient] = updated
+			parent[client] = updated
 		}
 		encoded, err := json.Marshal(parent)
 		if err != nil {
 			return err
 		}
 		_, err = m.store.SQL(txCtx).ExecContext(txCtx, `UPDATE t_user SET metadata = jsonb_set(metadata, '{ui_preferences}',
-            (CASE WHEN jsonb_typeof(metadata->'ui_preferences')='object' THEN metadata->'ui_preferences' ELSE '{}'::jsonb END - 'vben_pc') || $1::jsonb), updated_at=$2
-            WHERE id=$3 AND code=$4`, string(encoded), time.Now().UnixMilli(), identity.UserID, identity.Code)
+            (CASE WHEN jsonb_typeof(metadata->'ui_preferences')='object' THEN metadata->'ui_preferences' ELSE '{}'::jsonb END - ($5::text)) || $1::jsonb), updated_at=$2
+            WHERE id=$3 AND code=$4`, string(encoded), time.Now().UnixMilli(), identity.UserID, identity.Code, client)
 		return err
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &UIPreferencesResult{UIPreferences: map[string]dictionary.UIPreferences{dictionary.UIPreferenceClient: effective}}, nil
+	return &UIPreferencesResult{UIPreferences: map[string]dictionary.UIPreferences{client: effective}}, nil
 }

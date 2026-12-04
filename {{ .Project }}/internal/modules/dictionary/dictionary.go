@@ -556,7 +556,11 @@ func (m *Module) prepareValue(value *Dictionary) error {
 		if _, err := ParseTimezoneCatalog(value.Value); err != nil {
 			return ErrInvalid
 		}
-	case UIPreferenceDictionaryKey:
+	case ShadcnPreferenceDictionaryKey:
+        if _, err := ParseUIPreferenceDefaults(value.Value, ShadcnPreferenceClient); err != nil {
+            return ErrInvalid
+        }
+    case UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, TailPreferenceDictionaryKey:
 		if _, err := ParseUIPreferenceDefaults(value.Value); err != nil {
 			return ErrInvalid
 		}

@@ -911,8 +911,7 @@ type SelfPreferences struct {
 
 func (p SelfPreferences) valid() bool {
     if p.UIPreferences != nil {
-        _, ok := p.UIPreferences[dictionary.UIPreferenceClient]
-        return ok && len(p.UIPreferences)==1 && p.Language==nil && p.Timezone==nil && !p.EmailBindingSkipped && !p.TOTPEnrollmentSkipped && !p.PasswordResetSkipped
+        return changedPreferenceClient(p.UIPreferences) != "" && p.Language==nil && p.Timezone==nil && !p.EmailBindingSkipped && !p.TOTPEnrollmentSkipped && !p.PasswordResetSkipped
     }
     if p.Language != nil || p.Timezone != nil {
         if p.EmailBindingSkipped || p.TOTPEnrollmentSkipped || p.PasswordResetSkipped { return false }

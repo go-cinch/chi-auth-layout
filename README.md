@@ -32,6 +32,9 @@ cd chi-auth-layout
 make full PROJECT=my-service
 ```
 
+The HTTP port defaults to `8080`. Set `HTTP_PORT` in Make or `http_port` in Scaffold
+to choose another port.
+
 The router defaults to chi. Select Gin with:
 
 ```bash
@@ -88,9 +91,11 @@ make local
 ```
 
 This deletes the entire `../demos/auth` directory and generates fresh source for
-the `auth` project on HTTP port 8081, removing obsolete packages and other local
+the `auth` project on the selected HTTP port, removing obsolete packages and other local
 files. It also works when the demo does not exist yet.
-`HTTP_ROUTER`, `ENABLE_GRPC` and `ONLY_SUPER` select the same options as `make full`.
+`HTTP_ROUTER`, `HTTP_PORT`, `ENABLE_GRPC` and `ONLY_SUPER` select the same options as `make full`.
+The [local debug script](scripts/local-debug.sh) supplies the separate workspace-specific ports
+when generating Auth and a selected PC demo together.
 
 `DELETE_OLD_SQL=false` is the default, so `make local` retains SQL for an
 initialized database. It backs up the existing SQL before deleting the directory,

@@ -199,13 +199,19 @@ func normalize(f Filter, settings config.AuditConfig) (Filter, error) {
 		return f, ErrFilter
 	}
 	f.Query = strings.TrimSpace(f.Query)
-	if f.Result != "" && f.Result != "success" && f.Result != "failure" {
+	switch f.Result {
+	case "", "success", "failure":
+	case "mfa_challenge":
+		if f.Kind != "login" {
+			return f, ErrFilter
+		}
+	default:
 		return f, ErrFilter
 	}
 	if len([]rune(f.Query)) > 256 || len(f.Module) > 64 || len([]rune(f.Username)) > 256 || len(f.IP) > 128 || len([]rune(f.Path)) > 1024 {
 		return f, ErrFilter
 	}
-	if f.Sort != "" && f.Sort != "newest" && f.Sort != "failure" && f.Sort != "duration" {
+	if f.Sort != "" && f.Sort != "newest" && f.Sort != "oldest" && f.Sort != "failure" && f.Sort != "duration" {
 		return f, ErrFilter
 	}
 	if (f.Weekday == nil) != (f.Hour == nil) {
@@ -251,11 +257,13 @@ func where(f Filter) (string, []any) {
 		args = append(args, f.Module)
 		s += fmt.Sprintf(" AND module=$%d", len(args))
 	}
-	if f.Result == "success" {
+	switch f.Result {
+	case "success":
 		s += " AND " + successSQL
-	}
-	if f.Result == "failure" {
+	case "failure":
 		s += " AND " + failureSQL
+	case "mfa_challenge":
+		s += " AND " + challengeSQL
 	}
 
 	for _, item := range []struct{ field, value string }{
@@ -280,6 +288,8 @@ func where(f Filter) (string, []any) {
 
 func order(f Filter) string {
 	switch f.Sort {
+	case "oldest":
+		return " ORDER BY occurred_at ASC,id ASC"
 	case "failure":
 		return " ORDER BY (" + failureSQL + ") DESC,occurred_at DESC,id DESC"
 	case "duration":

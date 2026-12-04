@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
-# Regenerate and run local Auth/Vben demos; see ../LOCAL_DEV_WORKFLOW.md.
+# Regenerate and run local Auth and PC demos; see ../LOCAL_DEV_WORKFLOW.md.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: local-debug.sh [options]
 
-Regenerate demos/auth and demos/vben-antd-vue3 from the current local templates,
-then start both services in the background. Existing services are restarted.
+Regenerate demos/auth and the selected PC demo from the current local templates,
+then start both services in the background.
 
 Options (all cleanup switches default to false):
+  --pc-template NAME              Select a PC template and its assigned port:
+                                  vben-antd-vue3 (5666, default), tail-react (5667),
+                                  art-eleplus-vue3 (5668), shadcn-react (5669).
   --stop-auth                     Stop only Auth (8081), then exit; other actions are skipped.
   --pause-endpoint 'METHOD PATH'   Return HTTP 502 for this Auth API through local Vben.
   --resume-endpoint 'METHOD PATH'  Restore forwarding for this Auth API through local Vben.
@@ -26,6 +29,7 @@ Aliases: --delete-old-sql, --delete-old-credentials, --reset-auth-db.
 
 Examples:
   ./local-debug.sh
+  ./local-debug.sh --pc-template art-eleplus-vue3
   ./local-debug.sh --login-animation-duration-ms 0
   ./local-debug.sh --stop-auth
   ./local-debug.sh --pause-endpoint 'GET /api/auth/action/catalog'
@@ -50,6 +54,7 @@ clean_sql=false
 clean_credentials=false
 clean_auth=false
 login_animation_duration_ms=
+pc_template=vben-antd-vue3
 skip_tests=false
 dry_run=false
 stop_auth=false
@@ -60,6 +65,15 @@ while [ "$#" -gt 0 ]; do
   shift
   case "$arg" in
     -h|--help) usage; exit 0 ;;
+    --pc-template|--pc-template=*)
+      if [[ "$arg" == *=* ]]; then
+        pc_template=${arg#*=}
+      else
+        [ "$#" -gt 0 ] || fail "$arg requires a template name"
+        pc_template=$1
+        shift
+      fi
+      ;;
     --clean-sql|--delete-old-sql) clean_sql=true ;;
     --clean-credentials|--delete-old-credentials) clean_credentials=true ;;
     --clean-auth|--reset-auth-db) clean_auth=true ;;
@@ -101,11 +115,51 @@ BACKEND_TEMPLATE=$(cd "$SCRIPT_DIR/.." && pwd -P)
 ROOT=$(cd "$BACKEND_TEMPLATE/.." && pwd -P)
 FRONTEND_TEMPLATE="$ROOT/pc-admin-fe-layout"
 AUTH_DIR="$ROOT/demos/auth"
-VBEN_DIR="$ROOT/demos/vben-antd-vue3"
+FRONTEND_DIR="$ROOT/demos/$pc_template"
 LOCAL_DEBUG_DIR="$BACKEND_TEMPLATE/.local-debug"
 AUTH_FAULTS_DIR="$LOCAL_DEBUG_DIR/faults"
+auth_port=8081
+auth_url="http://127.0.0.1:$auth_port"
+auth_start=(env "SERVICE_HTTP_ADDR=:$auth_port" ./bin/auth -c ./conf)
+frontend_env="$FRONTEND_DIR/.env.development.local"
+frontend_start=(env "AUTH_PROXY_TARGET=$auth_url")
+case "$pc_template" in
+  vben-antd-vue3)
+    frontend_port=5666
+    frontend_log=vben
+    frontend_pm=pnpm
+    frontend_env="$FRONTEND_DIR/apps/web-antd/.env.development.local"
+    frontend_start+=("LOCAL_DEBUG_AUTH_FAULTS_DIR=$AUTH_FAULTS_DIR" pnpm dev --port "$frontend_port" --strictPort)
+    ;;
+  tail-react)
+    frontend_port=5667
+    frontend_log=tail
+    frontend_pm=npm
+    frontend_start+=(npm run dev -- --port "$frontend_port" --strictPort)
+    ;;
+  art-eleplus-vue3)
+    frontend_port=5668
+    frontend_log=art
+    frontend_pm=pnpm
+    frontend_start+=(BROWSER=none pnpm dev --port "$frontend_port" --strictPort)
+    ;;
+  shadcn-react)
+    frontend_port=5669
+    frontend_log=shadcn
+    frontend_pm=npm
+    frontend_start+=(npm run dev -- --port "$frontend_port")
+    ;;
+  *) fail "Unknown PC template '$pc_template' (use --help)" ;;
+esac
+frontend_url="http://127.0.0.1:$frontend_port"
+if [ "$frontend_pm" = npm ]; then
+  frontend_install=(npm ci)
+else
+  frontend_install=(pnpm install --frozen-lockfile)
+fi
 
 if [ -n "$endpoint_action" ]; then
+  [ "$pc_template" = vben-antd-vue3 ] || fail 'Endpoint controls are available for vben-antd-vue3 only'
   if [ "$stop_auth" = true ] || [ "$clean_sql" = true ] || [ "$clean_credentials" = true ] || \
       [ "$clean_auth" = true ] || [ "$skip_tests" = true ] || [ -n "$login_animation_duration_ms" ]; then
     fail 'Endpoint controls cannot be combined with service, cleanup or generation options'
@@ -136,8 +190,8 @@ PY
   exit 0
 fi
 
-stop_service() {
-  local port=$1 expected_dir=$2 pid process_dir attempt
+owned_listener_pids() {
+  local port=$1 expected_dir=$2 pid process_dir
   local pids
   pids=$(lsof -tiTCP:"$port" -sTCP:LISTEN || true)
   for pid in $pids; do
@@ -147,6 +201,13 @@ stop_service() {
       *) fail "Port $port belongs to PID $pid outside $expected_dir; left untouched" ;;
     esac
   done
+  printf '%s' "$pids"
+}
+
+stop_service() {
+  local port=$1 expected_dir=$2 pid attempt
+  local pids
+  pids=$(owned_listener_pids "$port" "$expected_dir")
   for pid in $pids; do kill -TERM "$pid"; done
   for attempt in {1..30}; do
     if ! lsof -tiTCP:"$port" -sTCP:LISTEN >/dev/null; then return; fi
@@ -159,41 +220,53 @@ stop_service() {
 # Stop-only mode takes precedence over generation and cleanup switches.
 if [ "$stop_auth" = true ]; then
   if [ "$dry_run" = true ]; then
-    printf 'Stop only Auth in %s (port 8081), then exit.\n' "$AUTH_DIR"
+    printf 'Stop only Auth in %s (port %s), then exit.\n' "$AUTH_DIR" "$auth_port"
     exit 0
   fi
   command -v lsof >/dev/null || fail 'Missing command: lsof'
-  stop_service 8081 "$AUTH_DIR"
-  printf 'Auth stopped (port 8081).\n'
+  stop_service "$auth_port" "$AUTH_DIR"
+  printf 'Auth stopped (port %s).\n' "$auth_port"
   exit 0
 fi
 
-printf 'Backend template: %s\nFrontend template: %s\n' "$BACKEND_TEMPLATE" "$FRONTEND_TEMPLATE"
+printf 'Backend template: %s\nFrontend template: %s (%s)\n' "$BACKEND_TEMPLATE" "$FRONTEND_TEMPLATE" "$pc_template"
 printf 'Replace SQL: %s | Replace backend credentials: %s | Reset auth DB: %s\n' \
   "$clean_sql" "$clean_credentials" "$clean_auth"
-frontend_make=(make -C "$FRONTEND_TEMPLATE" local DEMO=vben-antd-vue3 UI=vben-antd-vue3)
+auth_make=(env "SCAFFOLD_SKIP_TESTS=$skip_tests" make -C "$BACKEND_TEMPLATE" local
+  "HTTP_PORT=$auth_port"
+  "DELETE_OLD_SQL=$clean_sql" "DELETE_OLD_CREDENTIALS=$clean_credentials"
+  "LOCAL_EMAIL_UNLINK_URL=${LOCAL_EMAIL_UNLINK_URL-$frontend_url/auth/unbind-email}"
+  "LOCAL_EMAIL_AUDIT_URL=${LOCAL_EMAIL_AUDIT_URL-$frontend_url/audit/operation}")
+frontend_make=(make -C "$FRONTEND_TEMPLATE" local "DEMO=$pc_template" "UI=$pc_template"
+  "HTTP_PORT=$frontend_port" "AUTH_PROXY_TARGET=$auth_url")
 if [ -n "$login_animation_duration_ms" ]; then
   frontend_make+=("LOGIN_ANIMATION_DURATION_MS=$login_animation_duration_ms")
 fi
-if [ "$dry_run" = true ]; then
-  printf '1. Stop only Auth/Vben listeners in the corresponding demos (8081/5666).\n'
-  printf '2. SCAFFOLD_SKIP_TESTS=%s make -C "%s" local DELETE_OLD_SQL=%s DELETE_OLD_CREDENTIALS=%s\n' \
-    "$skip_tests" "$BACKEND_TEMPLATE" "$clean_sql" "$clean_credentials"
-  printf '3.'
-  printf ' %q' "${frontend_make[@]}"
+print_command() {
+  printf '%s' "$1"
+  shift
+  printf ' %q' "$@"
   printf '\n'
-  printf '4. pnpm install --frozen-lockfile in %s\n' "$VBEN_DIR"
+}
+
+if [ "$dry_run" = true ]; then
+  printf '1. Stop only the Auth and %s demo listeners (%s/%s).\n' "$pc_template" "$auth_port" "$frontend_port"
+  print_command '2.' "${auth_make[@]}"
+  print_command '3.' "${frontend_make[@]}"
+  print_command "4. Install dependencies in $FRONTEND_DIR:" "${frontend_install[@]}"
   if [ "$clean_auth" = true ]; then
     printf '5. Verify loopback auth DSN; docker exec pg dropdb -U root --force --if-exists auth\n'
     printf '   docker exec pg createdb -U root auth\n'
   else
     printf '5. Keep the existing auth database.\n'
   fi
-  printf '6. Start ./bin/auth -c ./conf and pnpm dev; wait for health and proxy checks.\n'
+  print_command "6. Start Auth on $auth_url:" "${auth_start[@]}"
+  print_command "7. Start $frontend_url:" "${frontend_start[@]}"
+  printf '8. Check Auth /healthz and the selected frontend root and /api/auth/pub/opt.\n'
   exit 0
 fi
 
-for command in make scaffold go pnpm python3 lsof curl git; do
+for command in make scaffold go "$frontend_pm" python3 lsof curl git; do
   command -v "$command" >/dev/null || fail "Missing command: $command"
 done
 python3 -c 'import yaml' || fail 'Install PyYAML using scripts/requirements-local.txt'
@@ -247,27 +320,32 @@ run_step() {
   fail "$label failed; see $log"
 }
 
-stop_service 8081 "$AUTH_DIR"
-stop_service 5666 "$VBEN_DIR"
+owned_listener_pids "$frontend_port" "$FRONTEND_DIR" >/dev/null
+stop_service "$auth_port" "$AUTH_DIR"
+stop_service "$frontend_port" "$FRONTEND_DIR"
 run_step 'Regenerating Auth' "$LOG_DIR/auth-generate.log" \
-  env SCAFFOLD_SKIP_TESTS="$skip_tests" make -C "$BACKEND_TEMPLATE" local \
-  DELETE_OLD_SQL="$clean_sql" DELETE_OLD_CREDENTIALS="$clean_credentials"
-run_step 'Regenerating Vben PC' "$LOG_DIR/vben-generate.log" \
-  "${frontend_make[@]}"
+  "${auth_make[@]}"
+run_step "Regenerating $pc_template" "$LOG_DIR/$frontend_log-generate.log" "${frontend_make[@]}"
 
 # Preserve all other ignored environment settings, updating only local routing.
-python3 - "$VBEN_DIR/apps/web-antd/.env.development.local" <<'PY'
+python3 - "$frontend_env" "$pc_template" "$frontend_port" "$auth_url" <<'PY'
 import pathlib, sys
-path = pathlib.Path(sys.argv[1])
-settings = {'AUTH_PROXY_TARGET': 'http://127.0.0.1:8081', 'VITE_PORT': '5666',
-            '__VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS': 'preview-local.go-cinch.top'}
+file, template, port, auth_url = sys.argv[1:]
+path = pathlib.Path(file)
+settings = {'AUTH_PROXY_TARGET': auth_url}
+if template == 'shadcn-react':
+    settings.update(PORT=port, NEXT_PUBLIC_APP_URL=f'http://localhost:{port}')
+else:
+    settings.update(VITE_PORT=port, __VITE_ADDITIONAL_SERVER_ALLOWED_HOSTS='preview-local.go-cinch.top')
 lines = path.read_text().splitlines() if path.exists() else []
 result = [line for line in lines if line.split('=', 1)[0].strip() not in settings]
 result.extend(f'{key}={value}' for key, value in settings.items())
 path.write_text('\n'.join(result) + '\n')
 PY
-run_step 'Installing Vben dependencies' "$LOG_DIR/vben-install.log" \
-  pnpm --dir "$VBEN_DIR" install --frozen-lockfile
+(
+  cd -- "$FRONTEND_DIR"
+  run_step "Installing $pc_template dependencies" "$LOG_DIR/$frontend_log-install.log" "${frontend_install[@]}"
+)
 
 if [ "$clean_auth" = true ]; then
   verify_database
@@ -303,10 +381,9 @@ wait_http() {
   fail "Timed out waiting for $url; see $log (service was left running)"
 }
 
-start_service "$AUTH_DIR" "$LOG_DIR/auth.log" "$LOG_DIR/auth.pid" ./bin/auth -c ./conf
-wait_http http://127.0.0.1:8081/healthz "$LOG_DIR/auth.pid" "$LOG_DIR/auth.log"
-start_service "$VBEN_DIR" "$LOG_DIR/vben.log" "$LOG_DIR/vben.pid" \
-  env LOCAL_DEBUG_AUTH_FAULTS_DIR="$AUTH_FAULTS_DIR" pnpm dev
-wait_http http://127.0.0.1:5666/ "$LOG_DIR/vben.pid" "$LOG_DIR/vben.log"
-wait_http http://127.0.0.1:5666/api/auth/pub/opt "$LOG_DIR/vben.pid" "$LOG_DIR/vben.log"
-printf '\nReady: Auth http://127.0.0.1:8081 | Vben PC http://127.0.0.1:5666\nLogs: %s\n' "$LOG_DIR"
+start_service "$AUTH_DIR" "$LOG_DIR/auth.log" "$LOG_DIR/auth.pid" "${auth_start[@]}"
+wait_http "$auth_url/healthz" "$LOG_DIR/auth.pid" "$LOG_DIR/auth.log"
+start_service "$FRONTEND_DIR" "$LOG_DIR/$frontend_log.log" "$LOG_DIR/$frontend_log.pid" "${frontend_start[@]}"
+wait_http "$frontend_url/" "$LOG_DIR/$frontend_log.pid" "$LOG_DIR/$frontend_log.log"
+wait_http "$frontend_url/api/auth/pub/opt" "$LOG_DIR/$frontend_log.pid" "$LOG_DIR/$frontend_log.log"
+printf '\nReady: Auth %s | %s %s\nLogs: %s\n' "$auth_url" "$pc_template" "$frontend_url" "$LOG_DIR"

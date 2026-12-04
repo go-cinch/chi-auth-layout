@@ -840,7 +840,21 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:system:user-group": "User group",
                     "admin:dashboard:overview": "Overview",
                     "admin:dashboard:workspace": "Workspace",
-                    "admin:system:mail-template": "Email template"
+                    "admin:system:mail-template": "Email template",
+                    "h5:system:msg": "Message",
+                    "h5:audit:login": "Login log",
+                    "h5:system:role": "Role",
+                    "h5:system:user": "User",
+                    "h5:system:action": "Action",
+                    "h5:system:default": "Default",
+                    "h5:audit:operation": "Operation log",
+                    "h5:system:developer": "Developer",
+                    "h5:system:high-risk": "High risk",
+                    "h5:system:dictionary": "Dictionary",
+                    "h5:system:user-group": "User group",
+                    "h5:dashboard:overview": "Overview",
+                    "h5:dashboard:workspace": "Workspace",
+                    "h5:system:mail-template": "Email template"
                 },
                 "scopes": {
                     "h5": "Mobile H5",
@@ -1043,7 +1057,42 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:read:system:mail-template": "View email templates",
                     "admin:create:system:mail-template": "Create email templates",
                     "admin:delete:system:mail-template": "Delete email templates",
-                    "admin:update:system:mail-template": "Edit email templates"
+                    "admin:update:system:mail-template": "Edit email templates",
+                    "h5:read:system:msg": "View message",
+                    "h5:read:audit:login": "View login audit",
+                    "h5:read:system:role": "View role",
+                    "h5:read:system:user": "View user",
+                    "h5:create:system:msg": "Send message",
+                    "h5:delete:system:msg": "Delete message",
+                    "h5:create:system:role": "Create role",
+                    "h5:create:system:user": "Create user",
+                    "h5:delete:system:role": "Delete role",
+                    "h5:delete:system:user": "Delete user",
+                    "h5:read:system:action": "View permission",
+                    "h5:update:system:role": "Edit role",
+                    "h5:update:system:user": "Edit user",
+                    "h5:create:system:action": "Create permission",
+                    "h5:delete:system:action": "Delete permission",
+                    "h5:read:audit:operation": "View operation audit",
+                    "h5:update:system:action": "Edit permission",
+                    "h5:read:system:dictionary": "View dictionary",
+                    "h5:read:system:user-group": "View user group",
+                    "h5:read:dashboard:overview": "View overview",
+                    "h5:update:system:developer": "Manage developer configuration",
+                    "h5:create:system:dictionary": "Create dictionary",
+                    "h5:create:system:user-group": "Create user group",
+                    "h5:delete:system:dictionary": "Delete dictionary",
+                    "h5:delete:system:user-group": "Delete user group",
+                    "h5:read:dashboard:workspace": "View workspace",
+                    "h5:update:system:dictionary": "Edit dictionary",
+                    "h5:update:system:user-group": "Edit user group",
+                    "h5:all:system:all": "All permissions",
+                    "h5:default:system:default": "Default permissions",
+                    "h5:grant:system:permission-admin": "Manage permissions",
+                    "h5:read:system:mail-template": "View email templates",
+                    "h5:create:system:mail-template": "Create email templates",
+                    "h5:delete:system:mail-template": "Delete email templates",
+                    "h5:update:system:mail-template": "Edit email templates"
                 },
                 "buttons": {
                     "admin:btn:msg:inbox:query": "Search",
@@ -1134,7 +1183,96 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:btn:system:mail-template:publish": "Publish",
                     "admin:btn:system:mail-template:refresh": "Refresh",
                     "admin:btn:system:mail-template:reset-query": "Reset",
-                    "admin:btn:system:mail-template:view-detail": "Details"
+                    "admin:btn:system:mail-template:view-detail": "Details",
+                    "h5:btn:msg:inbox:query": "Search",
+                    "h5:btn:system:msg:send": "Send message",
+                    "h5:btn:msg:inbox:delete": "Delete",
+                    "h5:btn:system:msg:query": "Search",
+                    "h5:btn:system:role:edit": "Edit",
+                    "h5:btn:system:user:edit": "Edit",
+                    "h5:btn:system:user:lock": "Lock",
+                    "h5:btn:audit:login:query": "Search",
+                    "h5:btn:msg:inbox:refresh": "Refresh",
+                    "h5:btn:system:msg:delete": "Delete",
+                    "h5:btn:system:role:query": "Search",
+                    "h5:btn:system:user:query": "Search",
+                    "h5:btn:msg:inbox:read-all": "Mark all as read",
+                    "h5:btn:system:action:edit": "Edit",
+                    "h5:btn:system:msg:refresh": "Refresh",
+                    "h5:btn:system:role:create": "Create",
+                    "h5:btn:system:role:delete": "Delete",
+                    "h5:btn:system:user:create": "Create",
+                    "h5:btn:system:user:delete": "Delete",
+                    "h5:btn:system:user:unlock": "Unlock",
+                    "h5:btn:audit:login:refresh": "Refresh",
+                    "h5:btn:msg:inbox:mark-read": "Mark as read",
+                    "h5:btn:system:action:query": "Search",
+                    "h5:btn:system:role:refresh": "Refresh",
+                    "h5:btn:system:user:approve": "Approve",
+                    "h5:btn:system:user:refresh": "Refresh",
+                    "h5:btn:system:action:create": "Create",
+                    "h5:btn:system:action:delete": "Delete",
+                    "h5:btn:audit:operation:query": "Search",
+                    "h5:btn:msg:inbox:view-detail": "Details",
+                    "h5:btn:system:action:refresh": "Refresh",
+                    "h5:btn:system:dictionary:edit": "Edit",
+                    "h5:btn:system:msg:reset-query": "Reset",
+                    "h5:btn:system:msg:view-detail": "Details",
+                    "h5:btn:system:user-group:edit": "Edit",
+                    "h5:btn:audit:login:reset-query": "Reset",
+                    "h5:btn:audit:login:view-detail": "Details",
+                    "h5:btn:audit:operation:refresh": "Refresh",
+                    "h5:btn:system:dictionary:query": "Search",
+                    "h5:btn:system:role:reset-query": "Reset",
+                    "h5:btn:system:role:view-detail": "Details",
+                    "h5:btn:system:user-group:query": "Search",
+                    "h5:btn:system:user:reset-query": "Reset",
+                    "h5:btn:system:user:view-detail": "Details",
+                    "h5:btn:system:developer:publish": "Publish catalog",
+                    "h5:btn:system:developer:refresh": "Refresh online catalog",
+                    "h5:btn:system:dictionary:create": "Create",
+                    "h5:btn:system:dictionary:delete": "Delete",
+                    "h5:btn:system:user-group:create": "Create",
+                    "h5:btn:system:user-group:delete": "Delete",
+                    "h5:btn:audit:login:export-report": "Export CSV",
+                    "h5:btn:msg:inbox:delete-selected": "Delete Selected",
+                    "h5:btn:system:action:reset-query": "Reset",
+                    "h5:btn:system:action:view-detail": "Details",
+                    "h5:btn:system:dictionary:refresh": "Refresh",
+                    "h5:btn:system:user-group:refresh": "Refresh",
+                    "h5:btn:system:action:create-group": "Create permission group",
+                    "h5:btn:system:action:edit-group": "Edit permission group",
+                    "h5:btn:system:action:delete-group": "Delete permission group",
+                    "h5:btn:system:msg:delete-selected": "Delete Selected",
+                    "h5:btn:audit:operation:reset-query": "Reset",
+                    "h5:btn:audit:operation:view-detail": "Details",
+                    "h5:btn:system:role:delete-selected": "Delete Selected",
+                    "h5:btn:system:user:delete-selected": "Delete Selected",
+                    "h5:btn:system:user:reset-totp": "Reset authenticator",
+                    "h5:btn:system:user:reset-password": "Reset password",
+                    "h5:btn:msg:inbox:mark-selected-read": "Mark as read",
+                    "h5:btn:system:action:reorder-groups": "Reorder permission groups",
+                    "h5:btn:audit:operation:export-report": "Export CSV",
+                    "h5:btn:system:action:delete-selected": "Delete Selected",
+                    "h5:btn:system:dictionary:reset-query": "Reset",
+                    "h5:btn:system:dictionary:view-detail": "Details",
+                    "h5:btn:system:user-group:add-members": "Add members",
+                    "h5:btn:system:user-group:reset-query": "Reset",
+                    "h5:btn:system:user-group:view-detail": "Details",
+                    "h5:btn:system:user-group:view-members": "View members",
+                    "h5:btn:account:profile:change-password": "Change password",
+                    "h5:btn:system:developer:compare-online": "Compare with online",
+                    "h5:btn:system:user-group:remove-members": "Remove",
+                    "h5:btn:system:dictionary:delete-selected": "Delete Selected",
+                    "h5:btn:system:user-group:delete-selected": "Delete Selected",
+                    "h5:btn:system:mail-template:edit": "Edit",
+                    "h5:btn:system:mail-template:query": "Search",
+                    "h5:btn:system:mail-template:create": "Create",
+                    "h5:btn:system:mail-template:delete": "Delete",
+                    "h5:btn:system:mail-template:publish": "Publish",
+                    "h5:btn:system:mail-template:refresh": "Refresh",
+                    "h5:btn:system:mail-template:reset-query": "Reset",
+                    "h5:btn:system:mail-template:view-detail": "Details"
                 },
                 "profile": {
                     "updatePassword": "Update Password",
@@ -1223,7 +1361,90 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:system:mail-template:publish": "Publish",
                     "admin:system:mail-template:refresh": "Refresh",
                     "admin:system:mail-template:reset-query": "Reset",
-                    "admin:system:mail-template:view-detail": "Details"
+                    "admin:system:mail-template:view-detail": "Details",
+                    "h5:system:msg:send": "Send message",
+                    "h5:system:msg:query": "Search",
+                    "h5:system:role:edit": "Edit",
+                    "h5:system:user:edit": "Edit",
+                    "h5:system:user:lock": "Lock",
+                    "h5:audit:login:query": "Search",
+                    "h5:system:msg:delete": "Delete",
+                    "h5:system:role:query": "Search",
+                    "h5:system:user:query": "Search",
+                    "h5:system:action:edit": "Edit",
+                    "h5:system:msg:refresh": "Refresh",
+                    "h5:system:role:create": "Create",
+                    "h5:system:role:delete": "Delete",
+                    "h5:system:user:create": "Create",
+                    "h5:system:user:delete": "Delete",
+                    "h5:system:user:unlock": "Unlock",
+                    "h5:audit:login:refresh": "Refresh",
+                    "h5:system:action:query": "Search",
+                    "h5:system:role:refresh": "Refresh",
+                    "h5:system:user:approve": "Approve",
+                    "h5:system:user:refresh": "Refresh",
+                    "h5:system:action:create": "Create",
+                    "h5:system:action:delete": "Delete",
+                    "h5:audit:operation:query": "Search",
+                    "h5:system:action:refresh": "Refresh",
+                    "h5:default:session:access": "Session and account operations",
+                    "h5:system:dictionary:edit": "Edit",
+                    "h5:system:msg:reset-query": "Reset",
+                    "h5:system:msg:view-detail": "Details",
+                    "h5:system:user-group:edit": "Edit",
+                    "h5:audit:login:reset-query": "Reset",
+                    "h5:audit:login:view-detail": "Details",
+                    "h5:audit:operation:refresh": "Refresh",
+                    "h5:system:dictionary:query": "Search",
+                    "h5:system:role:reset-query": "Reset",
+                    "h5:system:role:view-detail": "Details",
+                    "h5:system:user-group:query": "Search",
+                    "h5:system:user:reset-query": "Reset",
+                    "h5:system:user:view-detail": "Details",
+                    "h5:msg:inbox:default-access": "Basic access",
+                    "h5:system:developer:publish": "Publish catalog",
+                    "h5:system:developer:refresh": "Refresh online catalog",
+                    "h5:system:dictionary:create": "Create",
+                    "h5:system:dictionary:delete": "Delete",
+                    "h5:system:user-group:create": "Create",
+                    "h5:system:user-group:delete": "Delete",
+                    "h5:audit:login:export-report": "Export CSV",
+                    "h5:system:action:reset-query": "Reset",
+                    "h5:system:action:view-detail": "Details",
+                    "h5:system:dictionary:refresh": "Refresh",
+                    "h5:system:user-group:refresh": "Refresh",
+                    "h5:system:action:create-group": "Create permission group",
+                    "h5:system:action:edit-group": "Edit permission group",
+                    "h5:system:action:delete-group": "Delete permission group",
+                    "h5:system:msg:delete-selected": "Delete Selected",
+                    "h5:audit:operation:reset-query": "Reset",
+                    "h5:audit:operation:view-detail": "Details",
+                    "h5:system:role:delete-selected": "Delete Selected",
+                    "h5:system:user:delete-selected": "Delete Selected",
+                    "h5:system:user:reset-totp": "Reset authenticator",
+                    "h5:system:user:reset-password": "Reset password",
+                    "h5:system:action:reorder-groups": "Reorder permission groups",
+                    "h5:audit:operation:export-report": "Export CSV",
+                    "h5:system:action:delete-selected": "Delete Selected",
+                    "h5:system:dictionary:reset-query": "Reset",
+                    "h5:system:dictionary:view-detail": "Details",
+                    "h5:system:user-group:add-members": "Add members",
+                    "h5:system:user-group:reset-query": "Reset",
+                    "h5:system:user-group:view-detail": "Details",
+                    "h5:account:profile:default-access": "Basic access",
+                    "h5:system:user-group:view-members": "View members",
+                    "h5:system:developer:compare-online": "Compare with online",
+                    "h5:system:user-group:remove-members": "Remove",
+                    "h5:system:dictionary:delete-selected": "Delete Selected",
+                    "h5:system:user-group:delete-selected": "Delete Selected",
+                    "h5:system:mail-template:edit": "Edit",
+                    "h5:system:mail-template:query": "Search",
+                    "h5:system:mail-template:create": "Create",
+                    "h5:system:mail-template:delete": "Delete",
+                    "h5:system:mail-template:publish": "Publish",
+                    "h5:system:mail-template:refresh": "Refresh",
+                    "h5:system:mail-template:reset-query": "Reset",
+                    "h5:system:mail-template:view-detail": "Details"
                 },
                 "resources": {
                     "admin:audit": "Audit",
@@ -1247,7 +1468,29 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:dashboard:overview": "Overview",
                     "admin:dashboard:workspace": "Workspace",
                     "admin:high-risk:permission-admin": "Manage permissions",
-                    "admin:system:mail-template": "Email template"
+                    "admin:system:mail-template": "Email template",
+                    "h5:audit": "Audit",
+                    "h5:system": "System",
+                    "h5:default": "Default permissions",
+                    "h5:dashboard": "Dashboard",
+                    "h5:high-risk": "High-risk permissions",
+                    "h5:msg:inbox": "Inbox",
+                    "h5:system:msg": "Message",
+                    "h5:audit:login": "Login log",
+                    "h5:system:role": "Role",
+                    "h5:system:user": "User",
+                    "h5:high-risk:all": "All permissions",
+                    "h5:system:action": "Action",
+                    "h5:account:profile": "Profile",
+                    "h5:audit:operation": "Operation log",
+                    "h5:default:session": "Session and account APIs",
+                    "h5:system:developer": "Developer",
+                    "h5:system:dictionary": "Dictionary",
+                    "h5:system:user-group": "User group",
+                    "h5:dashboard:overview": "Overview",
+                    "h5:dashboard:workspace": "Workspace",
+                    "h5:high-risk:permission-admin": "Manage permissions",
+                    "h5:system:mail-template": "Email template"
                 },
                 "operations": {
                     "read": "View",
@@ -2580,7 +2823,21 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:system:user-group": "用户组",
                     "admin:dashboard:overview": "概览",
                     "admin:dashboard:workspace": "工作台",
-                    "admin:system:mail-template": "邮件模板"
+                    "admin:system:mail-template": "邮件模板",
+                    "h5:system:msg": "站内信",
+                    "h5:audit:login": "登录日志",
+                    "h5:system:role": "角色",
+                    "h5:system:user": "用户",
+                    "h5:system:action": "行为",
+                    "h5:system:default": "默认",
+                    "h5:audit:operation": "操作日志",
+                    "h5:system:developer": "开发者",
+                    "h5:system:high-risk": "高风险",
+                    "h5:system:dictionary": "字典",
+                    "h5:system:user-group": "用户组",
+                    "h5:dashboard:overview": "概览",
+                    "h5:dashboard:workspace": "工作台",
+                    "h5:system:mail-template": "邮件模板"
                 },
                 "scopes": {
                     "h5": "移动网页",
@@ -2783,7 +3040,42 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:read:system:mail-template": "查看邮件模板",
                     "admin:create:system:mail-template": "新建邮件模板",
                     "admin:delete:system:mail-template": "删除邮件模板",
-                    "admin:update:system:mail-template": "编辑邮件模板"
+                    "admin:update:system:mail-template": "编辑邮件模板",
+                    "h5:read:system:msg": "查看站内信",
+                    "h5:read:audit:login": "查看登录日志",
+                    "h5:read:system:role": "查看角色",
+                    "h5:read:system:user": "查看用户",
+                    "h5:create:system:msg": "发送站内信",
+                    "h5:delete:system:msg": "删除站内信",
+                    "h5:create:system:role": "新增角色",
+                    "h5:create:system:user": "新增用户",
+                    "h5:delete:system:role": "删除角色",
+                    "h5:delete:system:user": "删除用户",
+                    "h5:read:system:action": "查看权限",
+                    "h5:update:system:role": "编辑角色",
+                    "h5:update:system:user": "编辑用户",
+                    "h5:create:system:action": "新增权限",
+                    "h5:delete:system:action": "删除权限",
+                    "h5:read:audit:operation": "查看操作日志",
+                    "h5:update:system:action": "编辑权限",
+                    "h5:read:system:dictionary": "查看数据字典",
+                    "h5:read:system:user-group": "查看用户组",
+                    "h5:read:dashboard:overview": "查看概览",
+                    "h5:update:system:developer": "维护开发者配置",
+                    "h5:create:system:dictionary": "新增数据字典",
+                    "h5:create:system:user-group": "新增用户组",
+                    "h5:delete:system:dictionary": "删除数据字典",
+                    "h5:delete:system:user-group": "删除用户组",
+                    "h5:read:dashboard:workspace": "查看工作台",
+                    "h5:update:system:dictionary": "编辑数据字典",
+                    "h5:update:system:user-group": "编辑用户组",
+                    "h5:all:system:all": "全部权限",
+                    "h5:default:system:default": "默认权限",
+                    "h5:grant:system:permission-admin": "权限分配",
+                    "h5:read:system:mail-template": "查看邮件模板",
+                    "h5:create:system:mail-template": "新建邮件模板",
+                    "h5:delete:system:mail-template": "删除邮件模板",
+                    "h5:update:system:mail-template": "编辑邮件模板"
                 },
                 "buttons": {
                     "admin:btn:msg:inbox:query": "搜索",
@@ -2874,7 +3166,96 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:btn:system:mail-template:publish": "发布",
                     "admin:btn:system:mail-template:refresh": "刷新",
                     "admin:btn:system:mail-template:reset-query": "重置",
-                    "admin:btn:system:mail-template:view-detail": "详情"
+                    "admin:btn:system:mail-template:view-detail": "详情",
+                    "h5:btn:msg:inbox:query": "搜索",
+                    "h5:btn:system:msg:send": "发送消息",
+                    "h5:btn:msg:inbox:delete": "删除",
+                    "h5:btn:system:msg:query": "搜索",
+                    "h5:btn:system:role:edit": "编辑",
+                    "h5:btn:system:user:edit": "编辑",
+                    "h5:btn:system:user:lock": "锁定",
+                    "h5:btn:audit:login:query": "搜索",
+                    "h5:btn:msg:inbox:refresh": "刷新",
+                    "h5:btn:system:msg:delete": "删除",
+                    "h5:btn:system:role:query": "搜索",
+                    "h5:btn:system:user:query": "搜索",
+                    "h5:btn:msg:inbox:read-all": "全部已读",
+                    "h5:btn:system:action:edit": "编辑",
+                    "h5:btn:system:msg:refresh": "刷新",
+                    "h5:btn:system:role:create": "新增",
+                    "h5:btn:system:role:delete": "删除",
+                    "h5:btn:system:user:create": "新增",
+                    "h5:btn:system:user:delete": "删除",
+                    "h5:btn:system:user:unlock": "解锁",
+                    "h5:btn:audit:login:refresh": "刷新",
+                    "h5:btn:msg:inbox:mark-read": "标记已读",
+                    "h5:btn:system:action:query": "搜索",
+                    "h5:btn:system:role:refresh": "刷新",
+                    "h5:btn:system:user:approve": "通过",
+                    "h5:btn:system:user:refresh": "刷新",
+                    "h5:btn:system:action:create": "新增",
+                    "h5:btn:system:action:delete": "删除",
+                    "h5:btn:audit:operation:query": "搜索",
+                    "h5:btn:msg:inbox:view-detail": "详情",
+                    "h5:btn:system:action:refresh": "刷新",
+                    "h5:btn:system:dictionary:edit": "编辑",
+                    "h5:btn:system:msg:reset-query": "重置",
+                    "h5:btn:system:msg:view-detail": "详情",
+                    "h5:btn:system:user-group:edit": "编辑",
+                    "h5:btn:audit:login:reset-query": "重置",
+                    "h5:btn:audit:login:view-detail": "详情",
+                    "h5:btn:audit:operation:refresh": "刷新",
+                    "h5:btn:system:dictionary:query": "搜索",
+                    "h5:btn:system:role:reset-query": "重置",
+                    "h5:btn:system:role:view-detail": "详情",
+                    "h5:btn:system:user-group:query": "搜索",
+                    "h5:btn:system:user:reset-query": "重置",
+                    "h5:btn:system:user:view-detail": "详情",
+                    "h5:btn:system:developer:publish": "提交到线上",
+                    "h5:btn:system:developer:refresh": "刷新线上配置",
+                    "h5:btn:system:dictionary:create": "新增",
+                    "h5:btn:system:dictionary:delete": "删除",
+                    "h5:btn:system:user-group:create": "新增",
+                    "h5:btn:system:user-group:delete": "删除",
+                    "h5:btn:audit:login:export-report": "导出 CSV",
+                    "h5:btn:msg:inbox:delete-selected": "批量删除",
+                    "h5:btn:system:action:reset-query": "重置",
+                    "h5:btn:system:action:view-detail": "详情",
+                    "h5:btn:system:dictionary:refresh": "刷新",
+                    "h5:btn:system:user-group:refresh": "刷新",
+                    "h5:btn:system:action:create-group": "新增权限分组",
+                    "h5:btn:system:action:edit-group": "编辑权限分组",
+                    "h5:btn:system:action:delete-group": "删除权限分组",
+                    "h5:btn:system:msg:delete-selected": "批量删除",
+                    "h5:btn:audit:operation:reset-query": "重置",
+                    "h5:btn:audit:operation:view-detail": "详情",
+                    "h5:btn:system:role:delete-selected": "批量删除",
+                    "h5:btn:system:user:delete-selected": "批量删除",
+                    "h5:btn:system:user:reset-totp": "重置验证器",
+                    "h5:btn:system:user:reset-password": "重置密码",
+                    "h5:btn:msg:inbox:mark-selected-read": "标记已读",
+                    "h5:btn:system:action:reorder-groups": "调整分组顺序",
+                    "h5:btn:audit:operation:export-report": "导出 CSV",
+                    "h5:btn:system:action:delete-selected": "批量删除",
+                    "h5:btn:system:dictionary:reset-query": "重置",
+                    "h5:btn:system:dictionary:view-detail": "详情",
+                    "h5:btn:system:user-group:add-members": "添加成员",
+                    "h5:btn:system:user-group:reset-query": "重置",
+                    "h5:btn:system:user-group:view-detail": "详情",
+                    "h5:btn:system:user-group:view-members": "查看成员",
+                    "h5:btn:account:profile:change-password": "修改密码",
+                    "h5:btn:system:developer:compare-online": "对比线上",
+                    "h5:btn:system:user-group:remove-members": "移除",
+                    "h5:btn:system:dictionary:delete-selected": "批量删除",
+                    "h5:btn:system:user-group:delete-selected": "批量删除",
+                    "h5:btn:system:mail-template:edit": "编辑",
+                    "h5:btn:system:mail-template:query": "查询",
+                    "h5:btn:system:mail-template:create": "新建",
+                    "h5:btn:system:mail-template:delete": "删除",
+                    "h5:btn:system:mail-template:publish": "发布",
+                    "h5:btn:system:mail-template:refresh": "刷新",
+                    "h5:btn:system:mail-template:reset-query": "重置",
+                    "h5:btn:system:mail-template:view-detail": "详情"
                 },
                 "profile": {
                     "updatePassword": "更新密码",
@@ -2963,7 +3344,90 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:system:mail-template:publish": "发布",
                     "admin:system:mail-template:refresh": "刷新",
                     "admin:system:mail-template:reset-query": "重置",
-                    "admin:system:mail-template:view-detail": "详情"
+                    "admin:system:mail-template:view-detail": "详情",
+                    "h5:system:msg:send": "发送消息",
+                    "h5:system:msg:query": "搜索",
+                    "h5:system:role:edit": "编辑",
+                    "h5:system:user:edit": "编辑",
+                    "h5:system:user:lock": "锁定",
+                    "h5:audit:login:query": "搜索",
+                    "h5:system:msg:delete": "删除",
+                    "h5:system:role:query": "搜索",
+                    "h5:system:user:query": "搜索",
+                    "h5:system:action:edit": "编辑",
+                    "h5:system:msg:refresh": "刷新",
+                    "h5:system:role:create": "新增",
+                    "h5:system:role:delete": "删除",
+                    "h5:system:user:create": "新增",
+                    "h5:system:user:delete": "删除",
+                    "h5:system:user:unlock": "解锁",
+                    "h5:audit:login:refresh": "刷新",
+                    "h5:system:action:query": "搜索",
+                    "h5:system:role:refresh": "刷新",
+                    "h5:system:user:approve": "通过",
+                    "h5:system:user:refresh": "刷新",
+                    "h5:system:action:create": "新增",
+                    "h5:system:action:delete": "删除",
+                    "h5:audit:operation:query": "搜索",
+                    "h5:system:action:refresh": "刷新",
+                    "h5:default:session:access": "会话与账号操作",
+                    "h5:system:dictionary:edit": "编辑",
+                    "h5:system:msg:reset-query": "重置",
+                    "h5:system:msg:view-detail": "详情",
+                    "h5:system:user-group:edit": "编辑",
+                    "h5:audit:login:reset-query": "重置",
+                    "h5:audit:login:view-detail": "详情",
+                    "h5:audit:operation:refresh": "刷新",
+                    "h5:system:dictionary:query": "搜索",
+                    "h5:system:role:reset-query": "重置",
+                    "h5:system:role:view-detail": "详情",
+                    "h5:system:user-group:query": "搜索",
+                    "h5:system:user:reset-query": "重置",
+                    "h5:system:user:view-detail": "详情",
+                    "h5:msg:inbox:default-access": "基础访问",
+                    "h5:system:developer:publish": "提交到线上",
+                    "h5:system:developer:refresh": "刷新线上配置",
+                    "h5:system:dictionary:create": "新增",
+                    "h5:system:dictionary:delete": "删除",
+                    "h5:system:user-group:create": "新增",
+                    "h5:system:user-group:delete": "删除",
+                    "h5:audit:login:export-report": "导出 CSV",
+                    "h5:system:action:reset-query": "重置",
+                    "h5:system:action:view-detail": "详情",
+                    "h5:system:dictionary:refresh": "刷新",
+                    "h5:system:user-group:refresh": "刷新",
+                    "h5:system:action:create-group": "新增权限分组",
+                    "h5:system:action:edit-group": "编辑权限分组",
+                    "h5:system:action:delete-group": "删除权限分组",
+                    "h5:system:msg:delete-selected": "批量删除",
+                    "h5:audit:operation:reset-query": "重置",
+                    "h5:audit:operation:view-detail": "详情",
+                    "h5:system:role:delete-selected": "批量删除",
+                    "h5:system:user:delete-selected": "批量删除",
+                    "h5:system:user:reset-totp": "重置验证器",
+                    "h5:system:user:reset-password": "重置密码",
+                    "h5:system:action:reorder-groups": "调整分组顺序",
+                    "h5:audit:operation:export-report": "导出 CSV",
+                    "h5:system:action:delete-selected": "批量删除",
+                    "h5:system:dictionary:reset-query": "重置",
+                    "h5:system:dictionary:view-detail": "详情",
+                    "h5:system:user-group:add-members": "添加成员",
+                    "h5:system:user-group:reset-query": "重置",
+                    "h5:system:user-group:view-detail": "详情",
+                    "h5:account:profile:default-access": "基础访问",
+                    "h5:system:user-group:view-members": "查看成员",
+                    "h5:system:developer:compare-online": "对比线上",
+                    "h5:system:user-group:remove-members": "移除",
+                    "h5:system:dictionary:delete-selected": "批量删除",
+                    "h5:system:user-group:delete-selected": "批量删除",
+                    "h5:system:mail-template:edit": "编辑",
+                    "h5:system:mail-template:query": "查询",
+                    "h5:system:mail-template:create": "新建",
+                    "h5:system:mail-template:delete": "删除",
+                    "h5:system:mail-template:publish": "发布",
+                    "h5:system:mail-template:refresh": "刷新",
+                    "h5:system:mail-template:reset-query": "重置",
+                    "h5:system:mail-template:view-detail": "详情"
                 },
                 "resources": {
                     "admin:audit": "审计",
@@ -2987,7 +3451,29 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                     "admin:dashboard:overview": "概览",
                     "admin:dashboard:workspace": "工作台",
                     "admin:high-risk:permission-admin": "权限分配",
-                    "admin:system:mail-template": "邮件模板"
+                    "admin:system:mail-template": "邮件模板",
+                    "h5:audit": "审计",
+                    "h5:system": "系统",
+                    "h5:default": "默认权限",
+                    "h5:dashboard": "仪表盘",
+                    "h5:high-risk": "高风险权限",
+                    "h5:msg:inbox": "消息中心",
+                    "h5:system:msg": "站内信",
+                    "h5:audit:login": "登录日志",
+                    "h5:system:role": "角色",
+                    "h5:system:user": "用户",
+                    "h5:high-risk:all": "全部权限",
+                    "h5:system:action": "行为",
+                    "h5:account:profile": "个人中心",
+                    "h5:audit:operation": "操作日志",
+                    "h5:default:session": "会话与账号接口",
+                    "h5:system:developer": "开发者",
+                    "h5:system:dictionary": "字典",
+                    "h5:system:user-group": "用户组",
+                    "h5:dashboard:overview": "概览",
+                    "h5:dashboard:workspace": "工作台",
+                    "h5:high-risk:permission-admin": "权限分配",
+                    "h5:system:mail-template": "邮件模板"
                 },
                 "operations": {
                     "read": "查看",
@@ -3534,11 +4020,26 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
         "admin:system:msg",
         "admin:audit:login",
         "admin:audit:operation",
-        "admin:system:mail-template"
+        "admin:system:mail-template",
+        "h5:system:default",
+        "h5:system:high-risk",
+        "h5:dashboard:overview",
+        "h5:dashboard:workspace",
+        "h5:system:user",
+        "h5:system:role",
+        "h5:system:user-group",
+        "h5:system:action",
+        "h5:system:developer",
+        "h5:system:dictionary",
+        "h5:system:msg",
+        "h5:audit:login",
+        "h5:audit:operation",
+        "h5:system:mail-template"
     ],
     "default_locale": "zh-CN",
     "group_defaults": {
-        "admin:system:default": true
+        "admin:system:default": true,
+        "h5:system:default": true
     },
     "schema_version": 2,
     "resource_catalog": {
@@ -4807,6 +5308,1271 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                         "method": "GET"
                     }
                 ]
+            },
+            "h5:system:msg:send": {
+                "btn": [
+                    "h5:btn:system:msg:send"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/msg/recipient-option",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:msg:query": {
+                "btn": [
+                    "h5:btn:system:msg:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg/sent",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/msg/sent/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:role:edit": {
+                "btn": [
+                    "h5:btn:system:role:edit"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:user:edit": {
+                "btn": [
+                    "h5:btn:system:user:edit"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:user:lock": {
+                "btn": [
+                    "h5:btn:system:user:lock"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}/lock",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:audit:login:query": {
+                "btn": [
+                    "h5:btn:audit:login:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/login",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/login/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/login/option",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:msg:delete": {
+                "btn": [
+                    "h5:btn:system:msg:delete"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg/sent/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:role:query": {
+                "btn": [
+                    "h5:btn:system:role:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/role/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user:query": {
+                "btn": [
+                    "h5:btn:system:user:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/user/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:edit": {
+                "btn": [
+                    "h5:btn:system:action:edit"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:msg:refresh": {
+                "btn": [
+                    "h5:btn:system:msg:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg/sent",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/msg/sent/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:role:create": {
+                "btn": [
+                    "h5:btn:system:role:create"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:role:delete": {
+                "btn": [
+                    "h5:btn:system:role:delete"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:user:create": {
+                "btn": [
+                    "h5:btn:system:user:create"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:user:delete": {
+                "btn": [
+                    "h5:btn:system:user:delete"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:user:unlock": {
+                "btn": [
+                    "h5:btn:system:user:unlock"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}/unlock",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:audit:login:refresh": {
+                "btn": [
+                    "h5:btn:audit:login:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/login",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/login/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/login/option",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:query": {
+                "btn": [
+                    "h5:btn:system:action:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/group",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/catalog",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:role:refresh": {
+                "btn": [
+                    "h5:btn:system:role:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/role/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user:approve": {
+                "btn": [
+                    "h5:btn:system:user:approve"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:user:refresh": {
+                "btn": [
+                    "h5:btn:system:user:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/user/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:create": {
+                "btn": [
+                    "h5:btn:system:action:create"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:action:delete": {
+                "btn": [
+                    "h5:btn:system:action:delete"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:audit:operation:query": {
+                "btn": [
+                    "h5:btn:audit:operation:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/operation",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/operation/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/operation/option",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:refresh": {
+                "btn": [
+                    "h5:btn:system:action:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/group",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/catalog",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:default:session:access": {
+                "btn": [],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/auth/info",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/auth/challenge",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/reset/pwd",
+                        "method": "PATCH"
+                    },
+                    {
+                        "path": "/auth/totp",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/auth/totp/challenge",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/totp/setup",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/totp/confirm",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/totp/test",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/email/code/status",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/auth/email/code",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/email/bind",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/info",
+                        "method": "PATCH"
+                    },
+                    {
+                        "path": "/auth/email/unbind/status",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/auth/email/unbind/request",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/email/unbind",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/email/sensitive-code",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/totp/recovery/email-code",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/totp/recovery/confirm",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:dictionary:edit": {
+                "btn": [
+                    "h5:btn:system:dictionary:edit"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:msg:reset-query": {
+                "btn": [
+                    "h5:btn:system:msg:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg/sent",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/msg/sent/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:msg:view-detail": {
+                "btn": [
+                    "h5:btn:system:msg:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg/sent/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user-group:edit": {
+                "btn": [
+                    "h5:btn:system:user-group:edit"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:audit:login:reset-query": {
+                "btn": [
+                    "h5:btn:audit:login:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/login",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/login/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/login/option",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:audit:login:view-detail": {
+                "btn": [
+                    "h5:btn:audit:login:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/login/detail/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:audit:operation:refresh": {
+                "btn": [
+                    "h5:btn:audit:operation:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/operation",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/operation/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/operation/option",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:dictionary:query": {
+                "btn": [
+                    "h5:btn:system:dictionary:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/dictionary/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:role:reset-query": {
+                "btn": [
+                    "h5:btn:system:role:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/role/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:role:view-detail": {
+                "btn": [
+                    "h5:btn:system:role:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user-group:query": {
+                "btn": [
+                    "h5:btn:system:user-group:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/user-group/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user:reset-query": {
+                "btn": [
+                    "h5:btn:system:user:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/user/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user:view-detail": {
+                "btn": [
+                    "h5:btn:system:user:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:msg:inbox:default-access": {
+                "btn": [
+                    "h5:btn:msg:inbox:query",
+                    "h5:btn:msg:inbox:refresh",
+                    "h5:btn:msg:inbox:view-detail",
+                    "h5:btn:msg:inbox:mark-read",
+                    "h5:btn:msg:inbox:mark-selected-read",
+                    "h5:btn:msg:inbox:read-all",
+                    "h5:btn:msg:inbox:delete",
+                    "h5:btn:msg:inbox:delete-selected"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg/inbox",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/msg/inbox/{id}",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/msg/inbox/{id}",
+                        "method": "PATCH"
+                    },
+                    {
+                        "path": "/msg/inbox/{id}",
+                        "method": "DELETE"
+                    },
+                    {
+                        "path": "/msg/inbox/read-all",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/msg/unread-count",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:developer:publish": {
+                "btn": [
+                    "h5:btn:system:developer:publish"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/dictionary/catalog",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:developer:refresh": {
+                "btn": [
+                    "h5:btn:system:developer:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:dictionary:create": {
+                "btn": [
+                    "h5:btn:system:dictionary:create"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:dictionary:delete": {
+                "btn": [
+                    "h5:btn:system:dictionary:delete"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:user-group:create": {
+                "btn": [
+                    "h5:btn:system:user-group:create"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:user-group:delete": {
+                "btn": [
+                    "h5:btn:system:user-group:delete"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:audit:login:export-report": {
+                "btn": [
+                    "h5:btn:audit:login:export-report"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/login/export",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:reset-query": {
+                "btn": [
+                    "h5:btn:system:action:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/group",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/action/catalog",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:view-detail": {
+                "btn": [
+                    "h5:btn:system:action:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:dictionary:refresh": {
+                "btn": [
+                    "h5:btn:system:dictionary:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/dictionary/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user-group:refresh": {
+                "btn": [
+                    "h5:btn:system:user-group:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/user-group/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:create-group": {
+                "btn": [
+                    "h5:btn:system:action:create-group"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/group",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:action:edit-group": {
+                "btn": [
+                    "h5:btn:system:action:edit-group"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/group",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:action:delete-group": {
+                "btn": [
+                    "h5:btn:system:action:delete-group"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/group",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:msg:delete-selected": {
+                "btn": [
+                    "h5:btn:system:msg:delete-selected"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/msg/sent/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:audit:operation:reset-query": {
+                "btn": [
+                    "h5:btn:audit:operation:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/operation",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/operation/summary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/audit/operation/option",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:audit:operation:view-detail": {
+                "btn": [
+                    "h5:btn:audit:operation:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/operation/detail/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:role:delete-selected": {
+                "btn": [
+                    "h5:btn:system:role:delete-selected"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/role/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:user:delete-selected": {
+                "btn": [
+                    "h5:btn:system:user:delete-selected"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:user:reset-totp": {
+                "btn": [
+                    "h5:btn:system:user:reset-totp"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/auth/totp/reset/{id}",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:user:reset-password": {
+                "btn": [
+                    "h5:btn:system:user:reset-password"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user/{id}/reset-password",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:action:reorder-groups": {
+                "btn": [
+                    "h5:btn:system:action:reorder-groups"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/group/order",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:audit:operation:export-report": {
+                "btn": [
+                    "h5:btn:audit:operation:export-report"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/audit/operation/export",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:action:delete-selected": {
+                "btn": [
+                    "h5:btn:system:action:delete-selected"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/action/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:dictionary:reset-query": {
+                "btn": [
+                    "h5:btn:system:dictionary:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/dictionary/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:dictionary:view-detail": {
+                "btn": [
+                    "h5:btn:system:dictionary:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user-group:add-members": {
+                "btn": [
+                    "h5:btn:system:user-group:add-members"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:user-group:reset-query": {
+                "btn": [
+                    "h5:btn:system:user-group:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/user-group/summary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user-group:view-detail": {
+                "btn": [
+                    "h5:btn:system:user-group:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group/{id}",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:account:profile:default-access": {
+                "btn": [
+                    "h5:btn:account:profile:change-password"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/auth/captcha",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/captcha/verify",
+                        "method": "POST"
+                    },
+                    {
+                        "path": "/auth/change/pwd",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:user-group:view-members": {
+                "btn": [
+                    "h5:btn:system:user-group:view-members"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group/{id}/member",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:developer:compare-online": {
+                "btn": [
+                    "h5:btn:system:developer:compare-online"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:user-group:remove-members": {
+                "btn": [
+                    "h5:btn:system:user-group:remove-members"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group/{id}",
+                        "method": "PATCH"
+                    }
+                ]
+            },
+            "h5:system:dictionary:delete-selected": {
+                "btn": [
+                    "h5:btn:system:dictionary:delete-selected"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/dictionary/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:user-group:delete-selected": {
+                "btn": [
+                    "h5:btn:system:user-group:delete-selected"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/user-group/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:mail-template:edit": {
+                "btn": [
+                    "h5:btn:system:mail-template:edit"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template/{id}",
+                        "method": "PATCH"
+                    },
+                    {
+                        "path": "/mail-template/{id}/test-send",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:mail-template:query": {
+                "btn": [
+                    "h5:btn:system:mail-template:query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:mail-template:create": {
+                "btn": [
+                    "h5:btn:system:mail-template:create"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:mail-template:delete": {
+                "btn": [
+                    "h5:btn:system:mail-template:delete"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template/{id}",
+                        "method": "DELETE"
+                    }
+                ]
+            },
+            "h5:system:mail-template:publish": {
+                "btn": [
+                    "h5:btn:system:mail-template:publish"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template/{id}/publish",
+                        "method": "POST"
+                    }
+                ]
+            },
+            "h5:system:mail-template:refresh": {
+                "btn": [
+                    "h5:btn:system:mail-template:refresh"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:mail-template:reset-query": {
+                "btn": [
+                    "h5:btn:system:mail-template:reset-query"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template",
+                        "method": "GET"
+                    }
+                ]
+            },
+            "h5:system:mail-template:view-detail": {
+                "btn": [
+                    "h5:btn:system:mail-template:view-detail"
+                ],
+                "grpc": [],
+                "http": [
+                    {
+                        "path": "/mail-template/{id}",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/mail-template/{id}/version",
+                        "method": "GET"
+                    },
+                    {
+                        "path": "/mail-template/{id}/version/{version}",
+                        "method": "GET"
+                    }
+                ]
             }
         },
         "resources": {
@@ -5467,6 +7233,664 @@ INSERT INTO t_dictionary (id, dictionary_key, name, value, description, enabled)
                         ]
                     }
                 }
+            },
+            "h5:audit": {
+                "kind": "directory",
+                "sort": 4,
+                "child_order": [
+                    {
+                        "key": "h5:audit:login",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:audit:operation",
+                        "kind": "node"
+                    }
+                ]
+            },
+            "h5:system": {
+                "kind": "directory",
+                "sort": 3,
+                "child_order": [
+                    {
+                        "key": "h5:system:user",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:system:user-group",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:system:role",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:system:action",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:system:dictionary",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:system:msg",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:system:developer",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:system:mail-template",
+                        "kind": "node"
+                    }
+                ]
+            },
+            "h5:default": {
+                "kind": "directory",
+                "sort": 0,
+                "references": [
+                    "h5:dashboard:overview",
+                    "h5:dashboard:workspace"
+                ],
+                "child_order": [
+                    {
+                        "key": "h5:account:profile",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:msg:inbox",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:default:session",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:dashboard:overview",
+                        "kind": "reference"
+                    },
+                    {
+                        "key": "h5:dashboard:workspace",
+                        "kind": "reference"
+                    }
+                ],
+                "frontend_visible": false,
+                "reference_operations": {
+                    "h5:dashboard:overview": [
+                        "read"
+                    ],
+                    "h5:dashboard:workspace": [
+                        "read"
+                    ]
+                }
+            },
+            "h5:dashboard": {
+                "kind": "directory",
+                "sort": 2,
+                "child_order": [
+                    {
+                        "key": "h5:dashboard:overview",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:dashboard:workspace",
+                        "kind": "node"
+                    }
+                ]
+            },
+            "h5:high-risk": {
+                "kind": "directory",
+                "sort": 1,
+                "child_order": [
+                    {
+                        "key": "h5:high-risk:permission-admin",
+                        "kind": "node"
+                    },
+                    {
+                        "key": "h5:high-risk:all",
+                        "kind": "node"
+                    }
+                ],
+                "frontend_visible": false,
+                "permission_group": "h5:system:high-risk"
+            },
+            "h5:msg:inbox": {
+                "kind": "resource",
+                "sort": 1,
+                "parent": "h5:default",
+                "entries": {
+                    "h5:menu:msg:inbox": {
+                        "path": "/msg/inbox"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:msg:inbox"
+                        ],
+                        "button_keys": [
+                            "h5:msg:inbox:default-access"
+                        ]
+                    }
+                }
+            },
+            "h5:system:msg": {
+                "kind": "resource",
+                "sort": 5,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:msg": {
+                        "path": "/system/msg",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:msg"
+                        ],
+                        "button_keys": [
+                            "h5:system:msg:query",
+                            "h5:system:msg:reset-query",
+                            "h5:system:msg:refresh",
+                            "h5:system:msg:view-detail"
+                        ]
+                    },
+                    "create": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:msg:send"
+                        ]
+                    },
+                    "delete": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:msg:delete",
+                            "h5:system:msg:delete-selected"
+                        ]
+                    }
+                }
+            },
+            "h5:audit:login": {
+                "kind": "resource",
+                "sort": 0,
+                "parent": "h5:audit",
+                "entries": {
+                    "h5:menu:audit:login": {
+                        "path": "/audit/login",
+                        "parent_menu_key": "h5:menu:audit"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:audit:login"
+                        ],
+                        "button_keys": [
+                            "h5:audit:login:query",
+                            "h5:audit:login:reset-query",
+                            "h5:audit:login:refresh",
+                            "h5:audit:login:view-detail",
+                            "h5:audit:login:export-report"
+                        ]
+                    }
+                }
+            },
+            "h5:system:role": {
+                "kind": "resource",
+                "sort": 2,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:role": {
+                        "path": "/system/role",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:role"
+                        ],
+                        "button_keys": [
+                            "h5:system:role:query",
+                            "h5:system:role:reset-query",
+                            "h5:system:role:refresh",
+                            "h5:system:role:view-detail"
+                        ]
+                    },
+                    "create": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:role:create"
+                        ]
+                    },
+                    "delete": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:role:delete",
+                            "h5:system:role:delete-selected"
+                        ]
+                    },
+                    "update": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:role:edit"
+                        ]
+                    }
+                }
+            },
+            "h5:system:user": {
+                "kind": "resource",
+                "sort": 0,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:user": {
+                        "path": "/system/user",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:user"
+                        ],
+                        "button_keys": [
+                            "h5:system:user:query",
+                            "h5:system:user:reset-query",
+                            "h5:system:user:refresh",
+                            "h5:system:user:view-detail"
+                        ]
+                    },
+                    "create": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:user:create"
+                        ]
+                    },
+                    "delete": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:user:delete",
+                            "h5:system:user:delete-selected"
+                        ]
+                    },
+                    "update": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:user:edit",
+                            "h5:system:user:approve",
+                            "h5:system:user:lock",
+                            "h5:system:user:unlock",
+                            "h5:system:user:reset-totp",
+                            "h5:system:user:reset-password"
+                        ]
+                    }
+                }
+            },
+            "h5:high-risk:all": {
+                "kind": "resource",
+                "sort": 1,
+                "parent": "h5:high-risk",
+                "permission_scope": "*"
+            },
+            "h5:system:action": {
+                "kind": "resource",
+                "sort": 3,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:action": {
+                        "path": "/system/action",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:action"
+                        ],
+                        "button_keys": [
+                            "h5:system:action:query",
+                            "h5:system:action:reset-query",
+                            "h5:system:action:refresh",
+                            "h5:system:action:view-detail"
+                        ]
+                    },
+                    "create": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:action:create",
+                            "h5:system:action:create-group"
+                        ]
+                    },
+                    "delete": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:action:delete",
+                            "h5:system:action:delete-selected",
+                            "h5:system:action:delete-group"
+                        ]
+                    },
+                    "update": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:action:edit",
+                            "h5:system:action:reorder-groups",
+                            "h5:system:action:edit-group"
+                        ]
+                    }
+                }
+            },
+            "h5:account:profile": {
+                "kind": "resource",
+                "sort": 0,
+                "parent": "h5:default",
+                "entries": {
+                    "h5:menu:account:profile": {
+                        "path": "/profile"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:account:profile"
+                        ],
+                        "button_keys": [
+                            "h5:account:profile:default-access"
+                        ]
+                    }
+                }
+            },
+            "h5:audit:operation": {
+                "kind": "resource",
+                "sort": 1,
+                "parent": "h5:audit",
+                "entries": {
+                    "h5:menu:audit:operation": {
+                        "path": "/audit/operation",
+                        "parent_menu_key": "h5:menu:audit"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:audit:operation"
+                        ],
+                        "button_keys": [
+                            "h5:audit:operation:query",
+                            "h5:audit:operation:reset-query",
+                            "h5:audit:operation:refresh",
+                            "h5:audit:operation:view-detail",
+                            "h5:audit:operation:export-report"
+                        ]
+                    }
+                }
+            },
+            "h5:default:session": {
+                "kind": "resource",
+                "sort": 2,
+                "parent": "h5:default",
+                "operations": {
+                    "read": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:default:session:access"
+                        ]
+                    }
+                }
+            },
+            "h5:system:developer": {
+                "kind": "resource",
+                "sort": 6,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:developer": {
+                        "path": "/system/developer",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:developer"
+                        ],
+                        "button_keys": [
+                            "h5:system:developer:compare-online",
+                            "h5:system:developer:refresh"
+                        ]
+                    },
+                    "update": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:developer:publish"
+                        ]
+                    }
+                }
+            },
+            "h5:system:dictionary": {
+                "kind": "resource",
+                "sort": 4,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:dictionary": {
+                        "path": "/system/dictionary",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:dictionary"
+                        ],
+                        "button_keys": [
+                            "h5:system:dictionary:query",
+                            "h5:system:dictionary:reset-query",
+                            "h5:system:dictionary:refresh",
+                            "h5:system:dictionary:view-detail"
+                        ]
+                    },
+                    "create": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:dictionary:create"
+                        ]
+                    },
+                    "delete": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:dictionary:delete",
+                            "h5:system:dictionary:delete-selected"
+                        ]
+                    },
+                    "update": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:dictionary:edit"
+                        ]
+                    }
+                }
+            },
+            "h5:system:user-group": {
+                "kind": "resource",
+                "sort": 1,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:user-group": {
+                        "path": "/system/user-group",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:user-group"
+                        ],
+                        "button_keys": [
+                            "h5:system:user-group:query",
+                            "h5:system:user-group:reset-query",
+                            "h5:system:user-group:refresh",
+                            "h5:system:user-group:view-detail",
+                            "h5:system:user-group:view-members"
+                        ]
+                    },
+                    "create": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:user-group:create"
+                        ]
+                    },
+                    "delete": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:user-group:delete",
+                            "h5:system:user-group:delete-selected"
+                        ]
+                    },
+                    "update": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:user-group:edit",
+                            "h5:system:user-group:add-members",
+                            "h5:system:user-group:remove-members"
+                        ]
+                    }
+                }
+            },
+            "h5:dashboard:overview": {
+                "kind": "resource",
+                "sort": 0,
+                "parent": "h5:dashboard",
+                "entries": {
+                    "h5:menu:dashboard:overview": {
+                        "path": "/dashboard/overview",
+                        "parent_menu_key": "h5:menu:dashboard"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:dashboard:overview"
+                        ],
+                        "button_keys": []
+                    }
+                }
+            },
+            "h5:dashboard:workspace": {
+                "kind": "resource",
+                "sort": 1,
+                "parent": "h5:dashboard",
+                "entries": {
+                    "h5:menu:dashboard:workspace": {
+                        "path": "/dashboard/workspace",
+                        "parent_menu_key": "h5:menu:dashboard"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:dashboard:workspace"
+                        ],
+                        "button_keys": []
+                    }
+                }
+            },
+            "h5:high-risk:permission-admin": {
+                "kind": "directory",
+                "sort": 0,
+                "parent": "h5:high-risk",
+                "references": [
+                    "h5:system:role",
+                    "h5:system:action",
+                    "h5:system:user",
+                    "h5:system:user-group"
+                ],
+                "child_order": [
+                    {
+                        "key": "h5:system:role",
+                        "kind": "reference"
+                    },
+                    {
+                        "key": "h5:system:action",
+                        "kind": "reference"
+                    },
+                    {
+                        "key": "h5:system:user",
+                        "kind": "reference"
+                    },
+                    {
+                        "key": "h5:system:user-group",
+                        "kind": "reference"
+                    }
+                ],
+                "reference_operations": {
+                    "h5:system:role": [
+                        "read",
+                        "create",
+                        "update",
+                        "delete"
+                    ],
+                    "h5:system:user": [
+                        "read",
+                        "create",
+                        "update",
+                        "delete"
+                    ],
+                    "h5:system:action": [
+                        "read",
+                        "create",
+                        "update",
+                        "delete"
+                    ],
+                    "h5:system:user-group": [
+                        "read",
+                        "create",
+                        "update",
+                        "delete"
+                    ]
+                }
+            },
+            "h5:system:mail-template": {
+                "kind": "resource",
+                "sort": 7,
+                "parent": "h5:system",
+                "entries": {
+                    "h5:menu:system:mail-template": {
+                        "path": "/system/mail-template",
+                        "parent_menu_key": "h5:menu:system"
+                    }
+                },
+                "operations": {
+                    "read": {
+                        "entry_keys": [
+                            "h5:menu:system:mail-template"
+                        ],
+                        "button_keys": [
+                            "h5:system:mail-template:query",
+                            "h5:system:mail-template:reset-query",
+                            "h5:system:mail-template:refresh",
+                            "h5:system:mail-template:view-detail"
+                        ]
+                    },
+                    "create": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:mail-template:create"
+                        ]
+                    },
+                    "delete": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:mail-template:delete"
+                        ]
+                    },
+                    "update": {
+                        "entry_keys": [],
+                        "button_keys": [
+                            "h5:system:mail-template:edit",
+                            "h5:system:mail-template:publish"
+                        ]
+                    }
+                }
             }
         }
     }
@@ -5604,6 +8028,396 @@ INSERT INTO t_dictionary (dictionary_key, name, value, description, enabled) VAL
     }
 }$preferences$::JSONB,
     'Default UI preferences for Vben PC. Users store only overrides. An empty copyright date uses the current year. Language and timezone are stored separately in metadata.language and metadata.timezone.',
+    TRUE
+);
+
+INSERT INTO t_dictionary (dictionary_key, name, value, description, enabled) VALUES (
+    'UI_PREFERENCES_ART_PC',
+    'Art PC default preferences',
+    $preferences${
+    "app": {
+        "layout": "sidebar-nav",
+        "watermark": false,
+        "dynamic_title": true,
+        "color_gray_mode": false,
+        "color_weak_mode": false,
+        "content_compact": "wide",
+        "auth_page_layout": "panel-right",
+        "watermark_content": "",
+        "enable_check_updates": true,
+        "enable_copy_preferences": true,
+        "preferences_button_position": "auto",
+        "enable_sticky_preferences_navigation_bar": true
+    },
+    "theme": {
+        "mode": "dark",
+        "radius": "0.5",
+        "font_size": 16,
+        "builtin_type": "default",
+        "color_primary": "#5d87ff",
+        "semi_dark_header": false,
+        "semi_dark_sidebar": false,
+        "semi_dark_sidebar_sub": false
+    },
+    "custom": {
+        "report_title": "",
+        "default_table_size": 20,
+        "enable_form_fullscreen": true
+    },
+    "footer": {
+        "fixed": false,
+        "enable": false
+    },
+    "header": {
+        "mode": "fixed",
+        "enable": true,
+        "menu_align": "start"
+    },
+    "tabbar": {
+        "enable": true,
+        "persist": true,
+        "draggable": true,
+        "max_count": 0,
+        "show_icon": true,
+        "show_more": true,
+        "wheelable": true,
+        "style_type": "chrome",
+        "show_maximize": true,
+        "visit_history": true,
+        "middle_click_to_close": false
+    },
+    "widget": {
+        "order": [
+            "globalSearch",
+            "preferences",
+            "themeToggle",
+            "languageToggle",
+            "timezone",
+            "fullscreen",
+            "refresh",
+            "notification",
+            "lockScreenBtn",
+            "logoutBtn"
+        ],
+        "logout_button_position": "user-dropdown",
+        "refresh_button_position": "none",
+        "timezone_button_position": "header",
+        "fullscreen_button_position": "header",
+        "lock_screen_button_position": "header",
+        "notification_button_position": "header",
+        "theme_toggle_button_position": "header",
+        "global_search_button_position": "header",
+        "language_toggle_button_position": "header"
+    },
+    "sidebar": {
+        "width": 224,
+        "enable": true,
+        "hidden": false,
+        "collapsed": false,
+        "draggable": true,
+        "fixed_button": true,
+        "extra_collapse": false,
+        "expand_on_hover": true,
+        "collapsed_button": true,
+        "auto_activate_child": false,
+        "collapsed_show_title": false
+    },
+    "copyright": {
+        "icp": "",
+        "date": "",
+        "enable": true,
+        "icp_link": "",
+        "company_name": "{{ (fromJSON .Computed.brand).slug }}",
+        "setting_show": true,
+        "company_site_link": "https://{{ .Computed.brand_domain_final }}"
+    },
+    "breadcrumb": {
+        "enable": true,
+        "show_home": false,
+        "show_icon": true,
+        "style_type": "normal",
+        "hide_only_one": false
+    },
+    "navigation": {
+        "split": true,
+        "accordion": true,
+        "style_type": "rounded"
+    },
+    "transition": {
+        "name": "fade-slide",
+        "enable": true,
+        "loading": true,
+        "progress": true
+    },
+    "shortcut_keys": {
+        "enable": true,
+        "global_escape": false,
+        "global_logout": true,
+        "global_search": true,
+        "global_lock_screen": true
+    }
+}$preferences$::JSONB,
+    'Art Element Plus desktop defaults.',
+    TRUE
+);
+
+INSERT INTO t_dictionary (dictionary_key, name, value, description, enabled) VALUES (
+    'UI_PREFERENCES_SHADCN_PC',
+    'shadcn React PC default preferences',
+    $preferences${
+    "app": {
+        "layout": "sidebar-nav",
+        "watermark": false,
+        "dynamic_title": true,
+        "color_gray_mode": false,
+        "color_weak_mode": false,
+        "content_compact": "wide",
+        "auth_page_layout": "panel-right",
+        "watermark_content": "",
+        "enable_check_updates": true,
+        "enable_copy_preferences": true,
+        "preferences_button_position": "auto",
+        "enable_sticky_preferences_navigation_bar": true
+    },
+    "theme": {
+        "mode": "auto",
+        "radius": "0.5",
+        "font_size": 16,
+        "builtin_type": "vercel",
+        "color_primary": "hsl(212 100% 45%)",
+        "semi_dark_header": false,
+        "semi_dark_sidebar": false,
+        "semi_dark_sidebar_sub": false
+    },
+    "custom": {
+        "report_title": "",
+        "default_table_size": 20,
+        "enable_form_fullscreen": true
+    },
+    "footer": {
+        "fixed": false,
+        "enable": true
+    },
+    "header": {
+        "mode": "fixed",
+        "enable": true,
+        "menu_align": "start"
+    },
+    "tabbar": {
+        "enable": true,
+        "persist": true,
+        "draggable": true,
+        "max_count": 0,
+        "show_icon": true,
+        "show_more": true,
+        "wheelable": true,
+        "style_type": "chrome",
+        "show_maximize": true,
+        "visit_history": true,
+        "middle_click_to_close": false
+    },
+    "widget": {
+        "order": [
+            "globalSearch",
+            "preferences",
+            "themeToggle",
+            "languageToggle",
+            "timezone",
+            "fullscreen",
+            "refresh",
+            "notification",
+            "lockScreenBtn",
+            "logoutBtn"
+        ],
+        "logout_button_position": "user-dropdown",
+        "refresh_button_position": "none",
+        "timezone_button_position": "header",
+        "fullscreen_button_position": "header",
+        "lock_screen_button_position": "header",
+        "notification_button_position": "header",
+        "theme_toggle_button_position": "header",
+        "global_search_button_position": "header",
+        "language_toggle_button_position": "header"
+    },
+    "sidebar": {
+        "width": 224,
+        "enable": true,
+        "hidden": false,
+        "collapsed": false,
+        "draggable": true,
+        "fixed_button": true,
+        "extra_collapse": false,
+        "expand_on_hover": true,
+        "collapsed_button": true,
+        "auto_activate_child": false,
+        "collapsed_show_title": false
+    },
+    "copyright": {
+        "icp": "",
+        "date": "",
+        "enable": true,
+        "icp_link": "",
+        "company_name": "{{ (fromJSON .Computed.brand).slug }}",
+        "setting_show": true,
+        "company_site_link": "https://{{ .Computed.brand_domain_final }}"
+    },
+    "breadcrumb": {
+        "enable": true,
+        "show_home": false,
+        "show_icon": true,
+        "style_type": "normal",
+        "hide_only_one": false
+    },
+    "navigation": {
+        "split": true,
+        "accordion": true,
+        "style_type": "rounded"
+    },
+    "transition": {
+        "name": "fade-slide",
+        "enable": true,
+        "loading": true,
+        "progress": true
+    },
+    "shortcut_keys": {
+        "enable": true,
+        "global_escape": false,
+        "global_logout": true,
+        "global_search": true,
+        "global_lock_screen": true
+    }
+}$preferences$::JSONB,
+    'Desktop defaults for the shadcn React administration interface.',
+    TRUE
+);
+
+INSERT INTO t_dictionary (dictionary_key, name, value, description, enabled) VALUES (
+    'UI_PREFERENCES_TAIL_PC',
+    'TailAdmin React PC default preferences',
+    $preferences${
+    "app": {
+        "layout": "sidebar-nav",
+        "watermark": false,
+        "dynamic_title": true,
+        "color_gray_mode": false,
+        "color_weak_mode": false,
+        "content_compact": "wide",
+        "auth_page_layout": "panel-left",
+        "watermark_content": "",
+        "enable_check_updates": true,
+        "enable_copy_preferences": true,
+        "preferences_button_position": "auto",
+        "enable_sticky_preferences_navigation_bar": true
+    },
+    "theme": {
+        "mode": "light",
+        "radius": "0.75",
+        "font_size": 16,
+        "builtin_type": "default",
+        "color_primary": "#465fff",
+        "semi_dark_header": false,
+        "semi_dark_sidebar": false,
+        "semi_dark_sidebar_sub": false
+    },
+    "custom": {
+        "report_title": "",
+        "default_table_size": 20,
+        "enable_form_fullscreen": true
+    },
+    "footer": {
+        "fixed": false,
+        "enable": true
+    },
+    "header": {
+        "mode": "fixed",
+        "enable": true,
+        "menu_align": "start"
+    },
+    "tabbar": {
+        "enable": true,
+        "persist": true,
+        "draggable": true,
+        "max_count": 0,
+        "show_icon": true,
+        "show_more": true,
+        "wheelable": true,
+        "style_type": "chrome",
+        "show_maximize": true,
+        "visit_history": true,
+        "middle_click_to_close": false
+    },
+    "widget": {
+        "order": [
+            "globalSearch",
+            "preferences",
+            "themeToggle",
+            "languageToggle",
+            "timezone",
+            "fullscreen",
+            "refresh",
+            "notification",
+            "lockScreenBtn",
+            "logoutBtn"
+        ],
+        "logout_button_position": "user-dropdown",
+        "refresh_button_position": "none",
+        "timezone_button_position": "header",
+        "fullscreen_button_position": "header",
+        "lock_screen_button_position": "header",
+        "notification_button_position": "header",
+        "theme_toggle_button_position": "header",
+        "global_search_button_position": "header",
+        "language_toggle_button_position": "header"
+    },
+    "sidebar": {
+        "width": 290,
+        "enable": true,
+        "hidden": false,
+        "collapsed": false,
+        "draggable": true,
+        "fixed_button": true,
+        "extra_collapse": false,
+        "expand_on_hover": true,
+        "collapsed_button": true,
+        "auto_activate_child": false,
+        "collapsed_show_title": false
+    },
+    "copyright": {
+        "icp": "",
+        "date": "",
+        "enable": true,
+        "icp_link": "",
+        "company_name": "{{ (fromJSON .Computed.brand).slug }}",
+        "setting_show": true,
+        "company_site_link": "https://{{ .Computed.brand_domain_final }}"
+    },
+    "breadcrumb": {
+        "enable": true,
+        "show_home": false,
+        "show_icon": true,
+        "style_type": "normal",
+        "hide_only_one": false
+    },
+    "navigation": {
+        "split": true,
+        "accordion": true,
+        "style_type": "rounded"
+    },
+    "transition": {
+        "name": "fade-slide",
+        "enable": true,
+        "loading": true,
+        "progress": true
+    },
+    "shortcut_keys": {
+        "enable": true,
+        "global_escape": false,
+        "global_logout": true,
+        "global_search": true,
+        "global_lock_screen": true
+    }
+}$preferences$::JSONB,
+    'Desktop defaults for the TailAdmin React administration interface.',
     TRUE
 );
 

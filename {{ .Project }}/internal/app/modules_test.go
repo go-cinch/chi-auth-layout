@@ -143,7 +143,7 @@ func TestInitializeDictionaryLoadsLocalizationBeforeWiring(t *testing.T) {
  seed, err := os.ReadFile(files[0])
  if err != nil { t.Fatal(err) }
  parts := strings.Split(string(seed), "$preferences$")
- if len(parts) != 3 { t.Fatal("missing preference seed") }
+ if len(parts) < 3 || len(parts)%2 == 0 { t.Fatal("missing preference seed") }
  mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs(dictionarymodule.LocalizationKey).WillReturnRows(sqlmock.NewRows([]string{"value"}))
  mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(dictionarymodule.TimezoneDictionaryKey).WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(`{"items":[]}`, true))
  mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(dictionarymodule.UIPreferenceDictionaryKey).WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(parts[1], true))

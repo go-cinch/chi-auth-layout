@@ -25,6 +25,12 @@ func TestEmbeddedMigrations(t *testing.T) {
 	if len(files) != 5 {
 		t.Fatalf("required auth migrations missing: %v", files)
 	}
+	for _, suffix := range []string{"01-auth-schema", "02-auth-default-data", "03-action-default-data", "04-dictionary-default-data", "05-mail-template-default-data"} {
+		matches, err := fs.Glob(SQLFiles, SQLRoot+"/*-"+suffix+".sql")
+		if err != nil || len(matches) != 1 {
+			t.Fatalf("expected one migration %s, found %v: %v", suffix, matches, err)
+		}
+	}
 	for _, name := range files {
 		contents, err := SQLFiles.ReadFile(name)
 		if err != nil {
@@ -194,11 +200,11 @@ func TestDefaultAssignmentsReferenceSplitActionCatalog(t *testing.T) {
 			deleteActions++
 		}
 	}
-	if deleteActions != 7 {
-		t.Fatalf("seed delete permissions = %d, want 7", deleteActions)
+	if deleteActions != 14 {
+		t.Fatalf("seed delete permissions = %d, want 14", deleteActions)
 	}
-	if len(codes) != 35 {
-		t.Fatalf("seed action codes = %d, want 35", len(codes))
+	if len(codes) != 70 {
+		t.Fatalf("seed action codes = %d, want 70", len(codes))
 	}
 	assignments := regexp.MustCompile(`(?m)^\s*\(\d+,\s*'[^']+',\s*'[^']+',\s*'([^']+)'\)[,;]$`).FindAllStringSubmatch(accounts, -1)
 	const expectedAssignments = {{ if .Computed.only_super_final }}1{{ else }}8{{ end }}
@@ -266,8 +272,8 @@ func TestDefaultActionButtonCatalog(t *testing.T) {
 			}
 		}
 	}
-	if len(configs) != 35 {
-		t.Fatalf("decoded action definitions = %d, want 35", len(configs))
+	if len(configs) != 70 {
+		t.Fatalf("decoded action definitions = %d, want 70", len(configs))
 	}
 	hasButton := func(word, button string) bool {
 		for _, ui := range configs[word].UI {

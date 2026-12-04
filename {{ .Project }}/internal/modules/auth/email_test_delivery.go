@@ -3,6 +3,8 @@ package auth
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"time"
@@ -16,6 +18,8 @@ type testEmailPayload struct {
 	Plain     string `json:"plain"`
 	HTML      string `json:"html"`
 	Expires   int64  `json:"expired_at"`
+	// Signed at admission so a restart with SMTP enabled cannot send a simulated job.
+	Simulated bool `json:"simulated,omitempty"`
 }
 type testEmailDelivery struct {
 	Payload   testEmailPayload `json:"payload"`
@@ -38,12 +42,29 @@ func (args *testEmailDelivery) UnmarshalJSON(raw []byte) error {
 
 func (testEmailDelivery) Kind() string { return "mail_template_test_deliver" }
 
-func (e *EmailCodes) TestReady() bool {
+func (e *EmailCodes) captureTestEmail() bool {
+	if e == nil || e.sentQueue == nil || e.sender == nil || !e.sender.Ready() {
+		return false
+	}
+	simulated, ok := e.sender.(interface{ SimulatesDelivery() bool })
+	return e.config.Debug || ok && simulated.SimulatesDelivery()
+}
+
+func (e *EmailCodes) realTestEmailReady() bool {
 	if e == nil || e.config.Debug {
 		return false
 	}
 	sender, ok := e.sender.(interface{ TestReady() bool })
 	return ok && sender.TestReady()
+}
+
+func (e *EmailCodes) TestReady() bool {
+	return e.captureTestEmail() || e.realTestEmailReady()
+}
+
+func templateMailDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])
 }
 
 func (e *EmailCodes) testDeliveryMAC(id int64, payload testEmailPayload) []byte {
@@ -65,7 +86,8 @@ func (e *EmailCodes) EnqueueHTML(ctx context.Context, recipient, subject, plain,
 		if err := e.store.SQL(tx).QueryRowContext(tx, `SELECT nextval(pg_get_serial_sequence('river_job','id'))`).Scan(&id); err != nil {
 			return err
 		}
-		payload := testEmailPayload{recipient, subject, plain, html, time.Now().Add(24 * time.Hour).UnixMilli()}
+		payload := testEmailPayload{Recipient: recipient, Subject: subject, Plain: plain, HTML: html,
+			Expires: time.Now().Add(24 * time.Hour).UnixMilli(), Simulated: e.captureTestEmail()}
 		raw, err := json.Marshal(testEmailDelivery{Payload: payload, Signature: e.testDeliveryMAC(id, payload)})
 		if err != nil {
 			return err
@@ -84,20 +106,24 @@ func (e *EmailCodes) sendTestEmail(ctx context.Context, job *river.Job[testEmail
 	if payload.Expires <= time.Now().UnixMilli() {
 		return river.JobCancel(errors.New("test email expired"))
 	}
-	if !e.TestReady() {
-		return ErrEmailUnavailable
-	}
-	ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(payload.Expires))
-	defer cancel()
-	if err := e.sender.SendHTML(ctx, payload.Recipient, payload.Subject, payload.Plain, payload.HTML); err != nil {
-		// Do not persist SMTP errors that may contain recipient or message content.
-		return errors.New("test email transport failed")
+	if payload.Simulated {
+		if e.sentQueue == nil || !e.sender.Ready() {
+			return ErrEmailUnavailable
+		}
+	} else {
+		if !e.realTestEmailReady() {
+			return ErrEmailUnavailable
+		}
+		ctx, cancel := context.WithDeadline(ctx, time.UnixMilli(payload.Expires))
+		defer cancel()
+		if err := e.sender.SendHTML(ctx, payload.Recipient, payload.Subject, payload.Plain, payload.HTML); err != nil {
+			return errors.New("test email transport failed")
+		}
 	}
 	if e.sentQueue != nil {
-		e.sentQueue.record(sentEmail{
-			Queue:     job.Queue,
-			Recipient: payload.Recipient,
-		})
+		e.sentQueue.record(sentEmail{Queue: job.Queue, Recipient: payload.Recipient, Purpose: "mail_template_test",
+			SubjectSHA256: templateMailDigest(payload.Subject), TextSHA256: templateMailDigest(payload.Plain),
+			HTMLSHA256: templateMailDigest(payload.HTML), Simulated: payload.Simulated})
 	}
 	return nil
 }

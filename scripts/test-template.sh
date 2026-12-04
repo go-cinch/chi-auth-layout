@@ -7,7 +7,7 @@ tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/chi-layout-test.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
 template_seed_codes=$(rg --no-filename -o '\b[23456789ABCDEFGHJKLMNPQRSTVWXY]{8}\b' "$template_dir/{{ .Project }}/internal/infra/db/migrations/YYYYMMDDHH-02-auth-default-data.sql" "$template_dir/{{ .Project }}/internal/infra/db/migrations/YYYYMMDDHH-03-action-default-data.sql" | sort -u)
-test "$(printf '%s\n' "$template_seed_codes" | wc -l | tr -d ' ')" = 43
+test "$(printf '%s\n' "$template_seed_codes" | wc -l | tr -d ' ')" = 78
 
 validate_project() (
   generated=$1
@@ -163,8 +163,8 @@ for router in chi gin; do
   printf 'Generating %s through Make with hooks...\n' "$router"
   grpc=true
   only_super=true
-  expected_codes=36
-  if [ "$router" = gin ]; then grpc=false; only_super=false; expected_codes=43; fi
+  expected_codes=71
+  if [ "$router" = gin ]; then grpc=false; only_super=false; expected_codes=78; fi
   make -C "$template_dir" full "PROJECT=$project" "OUTPUT_DIR=$output_dir" "HTTP_ROUTER=$router" "ENABLE_GRPC=$grpc" "ONLY_SUPER=$only_super"
   test -f "$output_dir/$project/internal/common/config/config.gen.go"
   test -f "$output_dir/$project/internal/app/modules.gen.go"

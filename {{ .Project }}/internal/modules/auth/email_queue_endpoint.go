@@ -25,6 +25,10 @@ type sentEmail struct {
 	Purpose        string `json:"purpose,omitempty"`
 	Code           string `json:"code,omitempty"`
 	SentAt         int64  `json:"sent_at"`
+    SubjectSHA256  string `json:"subject_sha256,omitempty"`
+    TextSHA256     string `json:"text_sha256,omitempty"`
+    HTMLSHA256     string `json:"html_sha256,omitempty"`
+    Simulated      bool   `json:"simulated,omitempty"`
 }
 
 type sentEmailQueue struct {

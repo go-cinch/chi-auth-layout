@@ -51,7 +51,7 @@ func TestTestEmailRejectsTampering(t *testing.T) {
 	sender := &queuedTestSender{}
 	e.sender = sender
 	e.sentQueue = newSentEmailQueue("test-token")
-	original := testEmailPayload{"owner@example.test", "subject", "plain", "<p>actual</p>", time.Now().Add(time.Minute).UnixMilli()}
+	original := testEmailPayload{"owner@example.test", "subject", "plain", "<p>actual</p>", time.Now().Add(time.Minute).UnixMilli(), false}
 	for _, field := range []string{"recipient", "subject", "plain", "html", "expiry", "signature", "job_id", "valid", "smtp_failure"} {
 		t.Run(field, func(t *testing.T) {
 			sender.body = ""
@@ -111,5 +111,36 @@ func TestTestEmailMalformedArgumentsAreCancelled(t *testing.T) {
 		if err := e.sendTestEmail(t.Context(), &river.Job[testEmailDelivery]{JobRow: &rivertype.JobRow{ID: 42}, Args: args}); err == nil || sender.body != "" {
 			t.Fatal("malformed job accepted", err)
 		}
+	}
+}
+
+func TestSimulatedTemplateReceiptsNeverUseSMTP(t *testing.T) {
+	e, _, _ := newEmailCodeTest(t)
+	sender := &queuedTestSender{}
+	e.sender = sender
+	e.config.Debug = true
+	e.sentQueue = nil
+	if e.TestReady() {
+		t.Fatal("debug mode without capture must keep the unavailable response")
+	}
+	e.sentQueue = newSentEmailQueue("test-token")
+	if !e.TestReady() {
+		t.Fatal("enabled capture should accept a test template")
+	}
+	payload := testEmailPayload{Recipient: "fixture@example.test", Subject: "Test", Plain: "Hello", HTML: "<p>Hello</p>", Expires: time.Now().Add(time.Minute).UnixMilli(), Simulated: true}
+	job := &river.Job[testEmailDelivery]{JobRow: &rivertype.JobRow{ID: 57, Queue: "mail_template_test"}, Args: testEmailDelivery{Payload: payload, Signature: e.testDeliveryMAC(57, payload)}}
+	e.config.Debug = false
+	if err := e.sendTestEmail(t.Context(), job); err != nil {
+		t.Fatal(err)
+	}
+	receipts := e.sentQueue.list(payload.Recipient, "")
+	if sender.body != "" || len(receipts) != 1 || !receipts[0].Simulated || receipts[0].Purpose != "mail_template_test" ||
+		receipts[0].SubjectSHA256 != templateMailDigest(payload.Subject) || receipts[0].HTMLSHA256 != templateMailDigest(payload.HTML) ||
+		receipts[0].TextSHA256 != templateMailDigest(payload.Plain) || receipts[0].Code != "" {
+		t.Fatal("invalid simulated receipt or unexpected SMTP transport")
+	}
+	e.sentQueue = nil
+	if err := e.sendTestEmail(t.Context(), job); err == nil || sender.body != "" {
+		t.Fatal("simulated job must never fall through to SMTP")
 	}
 }

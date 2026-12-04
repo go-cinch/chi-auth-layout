@@ -89,6 +89,7 @@ type UserInfo struct {
 	selectedFields       []string
 	Scope                string     `json:"scope"`
 	ID                   int64      `json:"id"`
+	CreatedAt            int64      `json:"created_at,omitempty"`
 	Username             string     `json:"username"`
 	Code                 string     `json:"code"`
 	Role                 *UserRole  `json:"role,omitempty"`

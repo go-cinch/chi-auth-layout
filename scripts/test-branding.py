@@ -53,8 +53,11 @@ with tempfile.TemporaryDirectory(prefix='auth-branding-') as temporary:
         assert messages['zh-CN']['frontend']['app']['journey']['description'] == f'进入 {title} Admin，继续今天的工作'
         assert f'How to use {lower}' in sql
         assert f'如何使用 {lower}' in sql
-        preferences = json.loads(re.search(r'\$preferences\$(.*?)\$preferences\$', sql, re.S)[1])
-        assert preferences['copyright']['company_site_link'] == f'https://{domain}'
+        preference_blocks = re.findall(r'\$preferences\$(.*?)\$preferences\$', sql, re.S)
+        assert len(preference_blocks) == 4, 'all UI preference seed JSON must be checked'
+        for raw_preferences in preference_blocks:
+            preferences = json.loads(raw_preferences)
+            assert preferences['copyright']['company_site_link'] == f'https://{domain}'
         mail_sql = (project / 'internal/infra/db/migrations/YYYYMMDDHH-05-mail-template-default-data.sql').read_text()
         mail_templates = re.findall(r'\$template\$(.*?)\$template\$', mail_sql, re.S)
         assert mail_templates, 'mail template seed JSON must be checked'

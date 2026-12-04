@@ -96,6 +96,7 @@ func (m *Module) client() (*mail.Client, error) {
 
 // TestReady excludes debug mode: test sends must never report simulated delivery.
 func (m *Module) TestReady() bool { return m.Ready() && !m.config.Debug }
+func (m *Module) SimulatesDelivery() bool { return m.Ready() && m.config.Debug }
 
 func (m *Module) SendHTML(ctx context.Context, recipient, subject, plain, html string) error {
     return m.send(ctx, recipient, subject, plain, html)

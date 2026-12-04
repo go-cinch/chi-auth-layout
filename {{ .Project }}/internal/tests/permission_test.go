@@ -528,7 +528,7 @@ func TestFinalizedSeedBindingsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rows.Close()
-	count := 0
+	counts := make(map[string]int)
 	for rows.Next() {
 		var word, group string
 		var rawConfig []byte
@@ -567,13 +567,13 @@ func TestFinalizedSeedBindingsPostgres(t *testing.T) {
 				t.Errorf("seed %s has stale projections", word)
 			}
 		}
-		count++
+		counts[parts[0]]++
 	}
 	if err := rows.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if count != 35 {
-		t.Fatalf("seed action count = %d, want 35", count)
+	if !reflect.DeepEqual(counts, map[string]int{"admin": 35, "h5": 35}) {
+		t.Fatalf("unexpected scoped seed action counts: %v", counts)
 	}
 	feature := catalog.ResourceCatalog.Buttons["admin:system:developer:publish"]
 	found := false
@@ -646,12 +646,15 @@ func TestDefaultRoleProfilesPostgres(t *testing.T) {
 	} {
 		t.Run(test.word, func(t *testing.T) {
 			var roleID int64
-			var assigned string
-			if err := store.DB.QueryRowContext(t.Context(), `SELECT id,action FROM t_role WHERE word=$1`, test.word).Scan(&roleID, &assigned); err != nil {
+			var assigned int
+			if err := store.DB.QueryRowContext(t.Context(), `SELECT r.id, (
+			    SELECT COUNT(*) FROM t_action a
+			    WHERE a.scope = 'admin' AND a.code = ANY(string_to_array(r.action, ','))
+			) FROM t_role r WHERE r.word=$1`, test.word).Scan(&roleID, &assigned); err != nil {
 				t.Fatal(err)
 			}
-			if len(strings.Split(assigned, ",")) != test.codes {
-				t.Fatalf("%s codes = %s", test.word, assigned)
+			if assigned != test.codes {
+				t.Fatalf("%s admin code count = %d, want %d", test.word, assigned, test.codes)
 			}
 			var seededRoleID int64
 			if err := store.DB.QueryRowContext(t.Context(), `SELECT role_id FROM t_user WHERE username=$1`, test.word).Scan(&seededRoleID); err != nil {
@@ -694,6 +697,21 @@ func TestDefaultRoleProfilesPostgres(t *testing.T) {
 			all := info.Permission.PermissionScope == "*"
 			if all != test.all {
 				t.Fatalf("%s all=%v", test.word, all)
+			}
+			h5Context := authn.WithPermissionScope(ctx, "h5")
+			mobile, err := policy.Info(h5Context, "h5")
+			if err != nil || mobile.Scope != "h5" {
+				t.Fatalf("%s H5 info: %v", test.word, err)
+			}
+			h5Paths := map[string]bool{}
+			for _, menu := range mobile.Permission.Menus {
+				if !strings.HasPrefix(menu.MenuKey, "h5:menu:") {
+					t.Fatalf("non-H5 grant in H5 navigation: %s", menu.MenuKey)
+				}
+				h5Paths[menu.MenuPath] = true
+			}
+			if h5Paths["/system/developer"] != test.developer || h5Paths["/system/user"] != test.users || !h5Paths["/dashboard/workspace"] || (mobile.Permission.PermissionScope == "*") != test.all {
+				t.Fatalf("%s H5 role projection = %v, all = %s", test.word, h5Paths, mobile.Permission.PermissionScope)
 			}
 			if err := policy.RequireCatalogAdministration(ctx); (err == nil) != test.developer {
 				t.Fatalf("%s catalog authority: %v", test.word, err)

@@ -37,7 +37,7 @@ func (m *Module) guardDictionaryMutation(ctx context.Context, ids []int64, input
 	}
 	keys := []string{LocalizationKey}
 	if protectedFields {
-		keys = append(keys, UIPreferenceDictionaryKey)
+		keys = append(keys, UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, ShadcnPreferenceDictionaryKey, TailPreferenceDictionaryKey)
 	}
 	var protected bool
 	if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM t_dictionary WHERE id = ANY($1) AND dictionary_key = ANY($2) FOR UPDATE)`, pq.Array(ids), pq.Array(keys)).Scan(&protected); err != nil {

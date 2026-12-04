@@ -14,7 +14,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
 )
 
-var infoFields = []string{"id", "username", "code", "role", "scope", "permission", "email", "email_verified_at", "email_binding_required", "metadata", "totp", "ui_preferences"}
+var infoFields = []string{"id", "username", "code", "created_at", "role", "scope", "permission", "email", "email_verified_at", "email_binding_required", "metadata", "totp", "ui_preferences"}
 
 func (value UserInfo) MarshalJSON() ([]byte, error) {
 	type plain UserInfo
@@ -29,7 +29,7 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 	if len(clients) > 0 {
 		client = clients[0]
 	}
-	if fields != nil && fields.Has("ui_preferences") && client != dictionary.UIPreferenceClient {
+	if fields != nil && fields.Has("ui_preferences") && !dictionary.SupportsPreferenceClient(client) {
 		return nil, ErrInvalid
 	}
 	if fields == nil {
@@ -52,6 +52,7 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 	projection.Add("id", "u.id", &value.ID)
 	projection.Add("username", "u.username", &value.Username)
 	projection.Add("code", "u.code", &value.Code)
+	projection.Add("created_at", "u.created_at", &value.CreatedAt)
 	projection.Add("email_verified_at", "u.email_verified_at", &value.EmailVerifiedAt)
 	if fields.Has("email") || fields.Has("email_binding_required") {
 		projection.Require("COALESCE(u.email, '')", &value.Email)
@@ -68,8 +69,10 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 		projection.Require(`u.metadata @> '{"totp_enrollment_skipped":true}'::jsonb`, &value.Metadata.TOTPEnrollmentSkipped)
 		projection.Require(`u.metadata @> '{"password_reset_skipped":true}'::jsonb`, &value.Metadata.PasswordResetSkipped)
 	}
+	args := []any{identity.UserID, identity.Code}
 	if fields.Has("ui_preferences") {
-		projection.Require(`COALESCE(u.metadata #> '{ui_preferences,vben_pc}', '{}'::jsonb)`, &uiOverrides)
+		args = append(args, client)
+		projection.Require(`COALESCE(u.metadata->'ui_preferences'->($3::text), '{}'::jsonb)`, &uiOverrides)
 	}
 	if fields.Has("totp") {
 		value.TOTP = &TOTPInfo{}
@@ -84,7 +87,7 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 		projection.Require("r.name", &roleName)
 		projection.Require("r.word", &roleWord)
 	}
-	err := m.store.SQL(ctx).QueryRowContext(ctx, projection.SQL(from)+" WHERE u.id = $1 AND u.code = $2", identity.UserID, identity.Code).Scan(projection.Targets...)
+	err := m.store.SQL(ctx).QueryRowContext(ctx, projection.SQL(from)+" WHERE u.id = $1 AND u.code = $2", args...).Scan(projection.Targets...)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrUnauthorized
 	}
@@ -98,7 +101,7 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 		}
 		var overrides dictionary.UIPreferences
 		_ = json.Unmarshal(uiOverrides, &overrides)
-		value.UIPreferences = map[string]dictionary.UIPreferences{client: dictionary.MergeUIPreferences(defaults, overrides)}
+		value.UIPreferences = map[string]dictionary.UIPreferences{client: dictionary.MergeUIPreferences(defaults, overrides, client)}
 	}
 	if roleID.Valid {
 		value.Role = &UserRole{ID: roleID.Int64, Name: roleName.String, Word: roleWord.String}
@@ -124,7 +127,7 @@ func (m *Module) userInfoPermission(ctx context.Context, id int64, scope string)
 		return Permission{}, err
 	}
 	p.projectNavigation(catalog.ResourceCatalog, scope)
-	if scope == "admin" {
+	if scope == "admin" || scope == "h5" {
 		post := func(path string) bool {
 			return m.allowsTarget(p, PermissionTarget{Method: "POST", Path: m.httpPath + path}, scope, catalog.ResourceCatalog)
 		}

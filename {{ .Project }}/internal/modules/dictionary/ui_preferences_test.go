@@ -79,7 +79,7 @@ func dictionarySeed(t *testing.T, tag string) []byte {
 		t.Fatal(err)
 	}
 	parts := strings.Split(string(raw), "$"+tag+"$")
-	if len(parts) != 3 {
+	if len(parts) < 3 || len(parts)%2 == 0 {
 		t.Fatalf("missing %s seed", tag)
 	}
 	return []byte(parts[1])
@@ -128,5 +128,15 @@ func TestUIPreferenceDefaults(t *testing.T) {
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestShadcnPreferencePaletteIsClientSpecific(t *testing.T) {
+	patch := UIPreferences{"theme": map[string]any{"builtin_type": "discord"}}
+	if ValidateUIPreferencePatch(patch, ShadcnPreferenceClient) != nil || ValidateUIPreferencePatch(patch, UIPreferenceClient) == nil {
+		t.Fatal("palette validation lost client scope")
+	}
+	if preferenceDictionaryKey(ShadcnPreferenceClient) != ShadcnPreferenceDictionaryKey {
+		t.Fatal("wrong dictionary")
 	}
 }

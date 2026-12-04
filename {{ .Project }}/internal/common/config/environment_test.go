@@ -99,7 +99,7 @@ func TestNestedListsAndSensitiveOverrides(t *testing.T) {
 	dir := t.TempDir()
 	data := `custom:
   labels: [first, second]
-  ports: [8080, 8081]
+  ports: [8080, 8082]
   enabled: [false, true]
   matrix:
     - [{token: original, retries: 1}]
@@ -134,7 +134,7 @@ func TestNestedListsAndSensitiveOverrides(t *testing.T) {
 		t.Fatal(err)
 	}
 	custom := cfg.Custom
-	if custom.Labels[0] != "first" || custom.Labels[1] != "new label" || custom.Ports[0] != 9090 || custom.Ports[1] != 8081 || !custom.Enabled[0] || !custom.Enabled[1] || len(custom.Empty) != 0 {
+	if custom.Labels[0] != "first" || custom.Labels[1] != "new label" || custom.Ports[0] != 9090 || custom.Ports[1] != 8082 || !custom.Enabled[0] || !custom.Enabled[1] || len(custom.Empty) != 0 {
 		t.Fatalf("lists: %#v", custom)
 	}
 	if custom.Matrix[0][0].Token != "abcdefghijk" || custom.Matrix[0][0].Retries != 3 {

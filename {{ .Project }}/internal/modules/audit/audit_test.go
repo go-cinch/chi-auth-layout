@@ -234,6 +234,24 @@ func TestFilters(t *testing.T) {
 	}
 }
 
+func TestAuditOldestAndMFAChallengeFilters(t *testing.T) {
+	f, err := normalize(Filter{Kind: "login", Result: "mfa_challenge", Sort: "oldest"}, config.DefaultAudit())
+	if err != nil {
+		t.Fatal(err)
+	}
+	clause, _ := where(f)
+	if !strings.Contains(clause, " AND "+challengeSQL) {
+		t.Fatal(clause)
+	}
+	if got := order(f); got != " ORDER BY occurred_at ASC,id ASC" {
+		t.Fatalf("unexpected oldest ordering: %s", got)
+	}
+	f.Kind = "operation"
+	if _, err := normalize(f, config.DefaultAudit()); !errors.Is(err, ErrFilter) {
+		t.Fatalf("operation audit accepted an MFA challenge filter: %v", err)
+	}
+}
+
 func TestInvestigationFilters(t *testing.T) {
 	day, hour := int32(0), int32(8)
 	actorID := int64(17)

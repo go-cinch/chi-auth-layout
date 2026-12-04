@@ -391,14 +391,16 @@ func TestAuthSeedSelectionPostgres(t *testing.T) {
 {{ else }}
 	assertCounts(8, 5, 3, 3)
 {{ end }}
-	var superHasAll bool
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT EXISTS (
+	for _, scope := range []string{"admin", "h5"} {
+		var superHasAll bool
+		if err := store.DB.QueryRowContext(t.Context(), `SELECT EXISTS (
     SELECT 1 FROM t_user u JOIN t_role r ON r.id = u.role_id
-    JOIN t_action a ON a.code = r.action
+    JOIN t_action a ON a.code = ANY(string_to_array(r.action, ','))
     WHERE u.username = 'super' AND r.word = 'super'
-        AND a.scope = 'admin' AND a.config->>'permission_scope' = '*'
-)`).Scan(&superHasAll); err != nil || !superHasAll {
-		t.Fatal("super lost its all permission", superHasAll, err)
+        AND a.scope = $1 AND a.config->>'permission_scope' = '*'
+)`, scope).Scan(&superHasAll); err != nil || !superHasAll {
+			t.Fatal("super lost its all permission for scope", scope, superHasAll, err)
+		}
 	}
 	for _, test := range []struct {
 		query string
@@ -473,7 +475,7 @@ func TestResourcePermissionMigrationsAreReversible(t *testing.T) {
 		t.Fatal("reapplying the baseline changed the resource catalog")
 	}
 	var users, actions int
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM t_user),(SELECT COUNT(*) FROM t_action)`).Scan(&users, &actions); err != nil || users != {{ if .Computed.only_super_final }}1{{ else }}8{{ end }} || actions != 35 {
+	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM t_user),(SELECT COUNT(*) FROM t_action)`).Scan(&users, &actions); err != nil || users != {{ if .Computed.only_super_final }}1{{ else }}8{{ end }} || actions != 70 {
 		t.Fatalf("seed restoration: users=%d actions=%d err=%v", users, actions, err)
 	}
 }

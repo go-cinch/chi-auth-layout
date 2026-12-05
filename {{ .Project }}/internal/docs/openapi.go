@@ -34,7 +34,7 @@ func renderOpenAPI(data []byte, servers []config.HTTPDocsServersItemConfig, conf
 	return output, nil
 }
 
-// Update only schemas carrying a docsgen pagination marker.
+// Update only schemas carrying a pagination marker.
 func applyPagination(node any, limits pagination.Limits) {
 	switch value := node.(type) {
 	case map[string]any:

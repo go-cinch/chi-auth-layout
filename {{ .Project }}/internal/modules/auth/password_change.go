@@ -2,12 +2,13 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
@@ -40,6 +41,43 @@ func (e *passwordChangeFailure) Unwrap() error { return e.cause }
 func requiresPasswordChangeCaptcha(err error) bool {
 	var failure *passwordChangeFailure
 	return errors.As(err, &failure) && failure.captchaRequired
+}
+
+func (m *Module) AuthenticatedChallenge(ctx context.Context, purpose string) (*CredentialChallenge, error) {
+	identity, ok := authn.FromContext(ctx)
+	if purpose == "totp_setup" {
+		if !m.totpEnabled() {
+			return nil, ErrVerificationUnavailable
+		}
+		return m.credentials.TOTPSetupChallenge(ctx, identity.UserID)
+	}
+	required, err := m.totpEnrollmentRequired(ctx, identity)
+	if err != nil {
+		return nil, err
+	}
+	if required && purpose != "sensitive" {
+		return nil, ErrTOTPEnrollmentRequired
+	}
+	switch purpose {
+	case "sensitive":
+		if !ok || identity.SessionID == "" {
+			return nil, ErrUnauthorized
+		}
+		return m.credentials.challenge(ctx, sensitiveScope(identity), identity.UserID)
+	case "email_bind":
+		return m.credentials.EmailBindChallenge(ctx, identity.UserID)
+	case "email_unbind":
+		return m.credentials.challenge(ctx, unlinkCredentialType, identity.UserID)
+	case "password_reset":
+		return m.PasswordResetChallenge(ctx)
+	case challengePurposePasswordChange:
+		if identity.PasswordResetRequired {
+			return nil, authn.ErrPasswordResetRequired
+		}
+		return m.PasswordChangeChallenge(ctx)
+	default:
+		return nil, apperror.PasswordPurpose
+	}
 }
 
 func (m *Module) PasswordChangeChallenge(ctx context.Context) (*CredentialChallenge, error) {
@@ -133,8 +171,8 @@ func (m *Module) ChangePassword(ctx context.Context, input PasswordChangeInput) 
 	err = m.store.MutationTx(ctx, func(ctx context.Context) error {
 		var currentPasswordHash string
 		var credentialVersion int64
-		err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT password, credential_version FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&currentPasswordHash, &credentialVersion)
-		if errors.Is(err, sql.ErrNoRows) {
+		err := m.store.SQL(ctx).QueryRow(ctx, `SELECT password, credential_version FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&currentPasswordHash, &credentialVersion)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnauthorized
 		}
 		if err != nil {
@@ -154,14 +192,11 @@ func (m *Module) ChangePassword(ctx context.Context, input PasswordChangeInput) 
 			return fmt.Errorf("hash changed password: %w", err)
 		}
 		now := time.Now().UnixMilli()
-		result, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user SET password = $1, credential_version = credential_version + 1, wrong = 0, updated_at = $2 WHERE id = $3 AND code = $4`, string(passwordHash), now, identity.UserID, identity.Code)
+		result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET password = $1, credential_version = credential_version + 1, wrong = 0, updated_at = $2 WHERE id = $3 AND code = $4`, string(passwordHash), now, identity.UserID, identity.Code)
 		if err != nil {
 			return fmt.Errorf("update current password: %w", err)
 		}
-		updated, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("update current password result: %w", err)
-		}
+		updated := result.RowsAffected()
 		if updated != 1 {
 			return ErrUnauthorized
 		}
@@ -199,8 +234,8 @@ func (m *Module) passwordChangeLocked(ctx context.Context, identity authn.Identi
 		ELSE false
 	END FROM t_user WHERE id = $1 AND code = $2`
 	var locked bool
-	err := m.store.SQL(ctx).QueryRowContext(ctx, query, identity.UserID, identity.Code, m.passwordGuard.LockThreshold()).Scan(&locked)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.Code, m.passwordGuard.LockThreshold()).Scan(&locked)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrUnauthorized
 	}
 	if err != nil {
@@ -211,15 +246,12 @@ func (m *Module) passwordChangeLocked(ctx context.Context, identity authn.Identi
 
 func (m *Module) persistPasswordChangeLock(ctx context.Context, identity authn.Identity) error {
 	now := time.Now().UnixMilli()
-	result, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user SET metadata = jsonb_set(metadata, '{password_change_failures}', to_jsonb($1::bigint), true), updated_at = $2 WHERE id = $3 AND code = $4`,
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET metadata = jsonb_set(metadata, '{password_change_failures}', to_jsonb($1::bigint), true), updated_at = $2 WHERE id = $3 AND code = $4`,
 		m.passwordGuard.LockThreshold(), now, identity.UserID, identity.Code)
 	if err != nil {
 		return fmt.Errorf("persist password change lock: %w", err)
 	}
-	updated, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("persist password change lock result: %w", err)
-	}
+	updated := result.RowsAffected()
 	if updated != 1 {
 		return ErrUnauthorized
 	}

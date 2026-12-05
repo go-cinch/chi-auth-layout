@@ -2,11 +2,12 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/url"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
 )
@@ -85,9 +86,9 @@ func (m *Module) UpdateUIPreferences(ctx context.Context, changes map[string]dic
 			return err
 		}
 		var raw []byte
-		err = m.store.SQL(txCtx).QueryRowContext(txCtx, `SELECT COALESCE(metadata->'ui_preferences'->($5::text), '{}'::jsonb)
+		err = m.store.SQL(txCtx).QueryRow(txCtx, `SELECT COALESCE(metadata->'ui_preferences'->($5::text), '{}'::jsonb)
             FROM t_user WHERE id=$1 AND code=$2 AND credential_version=$3 AND status=$4 FOR UPDATE`, identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive, client).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnauthorized
 		}
 		if err != nil {
@@ -108,7 +109,7 @@ func (m *Module) UpdateUIPreferences(ctx context.Context, changes map[string]dic
 		if err != nil {
 			return err
 		}
-		_, err = m.store.SQL(txCtx).ExecContext(txCtx, `UPDATE t_user SET metadata = jsonb_set(metadata, '{ui_preferences}',
+		_, err = m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET metadata = jsonb_set(metadata, '{ui_preferences}',
             (CASE WHEN jsonb_typeof(metadata->'ui_preferences')='object' THEN metadata->'ui_preferences' ELSE '{}'::jsonb END - ($5::text)) || $1::jsonb), updated_at=$2
             WHERE id=$3 AND code=$4`, string(encoded), time.Now().UnixMilli(), identity.UserID, identity.Code, client)
 		return err

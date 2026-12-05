@@ -1,7 +1,6 @@
 package user
 
 import (
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,12 +9,10 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"{{ .Computed.module_name_final }}/internal/common/report"
 
-	"github.com/DATA-DOG/go-sqlmock"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
 const zeroCreationCounts = `[0,0,0,0,0,0,0,0,0,0,0,0,0,0]`
@@ -73,7 +70,7 @@ func TestCreationBuckets(t *testing.T) {
 
 type captureSummaryInstant struct{ target *int64 }
 
-func (a captureSummaryInstant) Match(value driver.Value) bool {
+func (a captureSummaryInstant) Match(value any) bool {
 	instant, ok := value.(int64)
 	if ok {
 		*a.target = instant
@@ -83,18 +80,18 @@ func (a captureSummaryInstant) Match(value driver.Value) bool {
 
 type summaryCutoffMatchesInstant struct{ instant *int64 }
 
-func (a summaryCutoffMatchesInstant) Match(value driver.Value) bool {
+func (a summaryCutoffMatchesInstant) Match(value any) bool {
 	cutoff, ok := value.(int64)
 	return ok && cutoff == *a.instant+1
 }
 
 func TestUserSummary(t *testing.T) {
 	m, mock := newTestModule(t)
-	row := func(trend string) *sqlmock.Rows {
-		return sqlmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(4, 1, 2, 1, 3, trend, `[1,0,0,0,0,0,0,0,0,0,0,0,0,2]`)
+	row := func(trend string) *pgxmock.Rows {
+		return pgxmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(4, 1, 2, 1, 3, trend, `[1,0,0,0,0,0,0,0,0,0,0,0,0,2]`)
 	}
 	var capturedInstant int64
-	mock.ExpectQuery("WITH effective AS").WithArgs(captureSummaryInstant{&capturedInstant}, sqlmock.AnyArg(), summaryCutoffMatchesInstant{&capturedInstant}).WillReturnRows(row(`[0,0,0,0,0,0,0,0,0,0,0,0,0,4]`))
+	mock.ExpectQuery("WITH effective AS").WithArgs(captureSummaryInstant{&capturedInstant}, pgxmock.AnyArg(), summaryCutoffMatchesInstant{&capturedInstant}).WillReturnRows(row(`[0,0,0,0,0,0,0,0,0,0,0,0,0,4]`))
 	value, err := m.Summary(t.Context(), SummaryInput{TimeZone: "Asia/Shanghai"})
 	if err != nil || value.Total != 4 || value.Counts["active"] != 2 || value.Counts["recent_logged_in_users"] != 3 || len(value.Trend) != 14 || value.Trend[13].Count != 4 || value.Trend[0].RecentLoggedInUsers != 1 || value.Trend[13].RecentLoggedInUsers != 2 || value.Groups == nil {
 		t.Fatalf("%#v %v", value, err)
@@ -108,12 +105,12 @@ func TestUserSummary(t *testing.T) {
 	if _, err := m.Summary(t.Context(), SummaryInput{Days: 2}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("WITH effective AS").WillReturnError(sqlmock.ErrCancelled)
-	if _, err := m.Summary(t.Context(), SummaryInput{}); !errors.Is(err, sqlmock.ErrCancelled) {
+	mock.ExpectQuery("WITH effective AS").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
+	if _, err := m.Summary(t.Context(), SummaryInput{}); !errors.Is(err, pgconn.ErrConnClosed) {
 		t.Fatal(err)
 	}
 	for _, broken := range []string{`invalid`, `[]`} {
-		mock.ExpectQuery("WITH effective AS").WillReturnRows(row(broken))
+		mock.ExpectQuery("WITH effective AS").WithArgs(anySQLArgs{}).WillReturnRows(row(broken))
 		if _, err := m.Summary(t.Context(), SummaryInput{}); err == nil {
 			t.Fatalf("accepted %s", broken)
 		}
@@ -122,13 +119,7 @@ func TestUserSummary(t *testing.T) {
 
 func TestUserSummaryHTTP(t *testing.T) {
 	m, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	request := func(target string, want int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -141,23 +132,23 @@ func TestUserSummaryHTTP(t *testing.T) {
 	for _, q := range []string{"f=", "f=unknown", "f=total&f=counts", "f=total,total", "days=0", "days=15", "days=a", "days=14&days=30", "time_zone=", "time_zone=Local", "time_zone=Not/A_Zone", "x=y", "days=%zz"} {
 		request("/summary?"+q, 400)
 	}
-	mock.ExpectQuery("WITH effective AS").WillReturnRows(sqlmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(0, 0, 0, 0, 0, zeroCreationCounts, zeroCreationCounts))
+	mock.ExpectQuery("WITH effective AS").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(0, 0, 0, 0, 0, zeroCreationCounts, zeroCreationCounts))
 	if body := request("/summary?days=14&time_zone=Asia%2FShanghai", 200); !strings.Contains(body, `"pending":0`) || strings.Count(body, `"recent_logged_in_users":0`) != 15 || !strings.Contains(body, `"groups":[]`) {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery("WITH effective AS").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("WITH effective AS").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	request("/summary", 500)
 	for _, q := range []string{"created_from=", "created_from=-1", "created_to=9007199254740992", "created_to=no", "created_from=1&created_from=2", "created_from=2&created_to=2"} {
 		request("/?"+q, 400)
 	}
-	mock.ExpectQuery("SELECT COUNT.*created_at >=.*created_at <").WithArgs(int64(100), int64(200)).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*created_at >=.*created_at <").WithArgs(int64(100), int64(200)).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request("/?created_from=100&created_to=200", 200)
 }
 
 func TestUserCreationRange(t *testing.T) {
 	m, mock := newTestModule(t)
 	start, end := int64(100), int64(200)
-	mock.ExpectQuery("SELECT COUNT.*created_at >=.*created_at <").WithArgs(start, end).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*created_at >=.*created_at <").WithArgs(start, end).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	if value, err := m.List(t.Context(), ListUsersInput{CreatedFrom: &start, CreatedTo: &end}); err != nil || value.Total != 0 {
 		t.Fatalf("%#v %v", value, err)
 	}
@@ -172,9 +163,9 @@ func TestUserCreationRange(t *testing.T) {
 // This also ensures recent users are counted once per row, never by login_count.
 func TestRecentLoggedInUsersSummarySQL(t *testing.T) {
 	m, mock := newTestModule(t)
-	mock.ExpectQuery(`COUNT\(\*\) FILTER \(WHERE last_logged_in_at > 0 AND last_logged_in_at >= \(\$2::bigint\[\]\)\[1\] AND last_logged_in_at < \$3\)`).
-		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(12, 0, 12, 0, 5, `[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]`, `[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4]`))
+	mock.ExpectQuery(`COUNT\(\*\) FILTER \(WHERE last_logged_in_at > 0 AND last_logged_in_at >= \(\$2::bigint\[\]\)\[1\] AND last_logged_in_at < \$3\)`).WithArgs(anySQLArgs{}).
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), pgxmock.AnyArg()).
+		WillReturnRows(pgxmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(12, 0, 12, 0, 5, `[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]`, `[1,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,4]`))
 	value, err := m.Summary(t.Context(), SummaryInput{Days: 30, TimeZone: "America/New_York"})
 	if err != nil || value.Counts["recent_logged_in_users"] != 5 || len(value.Trend) != 30 || value.Trend[0].RecentLoggedInUsers != 1 || value.Trend[29].RecentLoggedInUsers != 4 {
 		t.Fatalf("recent logged-in users: %#v %v", value, err)
@@ -183,14 +174,8 @@ func TestRecentLoggedInUsersSummarySQL(t *testing.T) {
 
 func TestRecentLoggedInUsersSummaryHTTP(t *testing.T) {
 	m, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
-	mock.ExpectQuery("WITH effective AS.*last_logged_in_at").WillReturnRows(sqlmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(8, 1, 6, 1, 3, zeroCreationCounts, `[1,0,0,0,0,0,0,0,0,0,0,0,0,2]`))
+	mock.ExpectQuery("WITH effective AS.*last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(8, 1, 6, 1, 3, zeroCreationCounts, `[1,0,0,0,0,0,0,0,0,0,0,0,0,2]`))
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/summary?days=14&time_zone=Asia%2FShanghai", nil))
 	if w.Code != 200 || !strings.Contains(w.Body.String(), `"recent_logged_in_users":3`) {
@@ -201,7 +186,7 @@ func TestRecentLoggedInUsersSummaryHTTP(t *testing.T) {
 func TestUserSummaryRejectsInvalidLoginBuckets(t *testing.T) {
 	m, mock := newTestModule(t)
 	for _, broken := range []string{`invalid`, `[]`} {
-		mock.ExpectQuery("WITH effective AS").WillReturnRows(sqlmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(0, 0, 0, 0, 0, zeroCreationCounts, broken))
+		mock.ExpectQuery("WITH effective AS").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "pending", "active", "locked", "recent_logged_in_users", "trend", "login_trend"}).AddRow(0, 0, 0, 0, 0, zeroCreationCounts, broken))
 		if _, err := m.Summary(t.Context(), SummaryInput{}); err == nil {
 			t.Fatalf("accepted latest-login buckets %s", broken)
 		}
@@ -210,7 +195,7 @@ func TestUserSummaryRejectsInvalidLoginBuckets(t *testing.T) {
 
 func TestSelectedUserSummary(t *testing.T) {
 	m, mock := newTestModule(t)
-	mock.ExpectQuery("^" + regexp.QuoteMeta("SELECT COUNT(*) FROM t_user") + "$").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("^" + regexp.QuoteMeta("SELECT COUNT(*) FROM t_user") + "$").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	value, err := m.Summary(t.Context(), SummaryInput{Fields: report.Fields{"total"}})
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +207,7 @@ func TestSelectedUserSummary(t *testing.T) {
 	if _, err := m.Summary(t.Context(), SummaryInput{Fields: report.Fields{"unknown"}}); err == nil {
 		t.Fatal("accepted unknown field")
 	}
-	mock.ExpectQuery(`WITH effective AS \(SELECT .* FROM t_user\) SELECT COUNT\(\*\) FILTER`).WillReturnRows(sqlmock.NewRows([]string{"pending", "active", "locked", "recent"}).AddRow(0, 2, 0, 1))
+	mock.ExpectQuery(`WITH effective AS \(SELECT .* FROM t_user\) SELECT COUNT\(\*\) FILTER`).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"pending", "active", "locked", "recent"}).AddRow(0, 2, 0, 1))
 	value, err = m.Summary(t.Context(), SummaryInput{Fields: report.Fields{"counts"}})
 	if err != nil || value.Counts["active"] != 2 {
 		t.Fatal(value, err)

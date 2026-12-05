@@ -1,9 +1,6 @@
 package server
 
 import (
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ end }}
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -80,18 +77,11 @@ func (t applicationTranslator) Translate(locale, code, fallback string) string {
 }
 
 func TestApplicationTranslatorIsScopedToRouter(t *testing.T) {
-{{ if eq .Computed.http_router_final "gin" }}
-	newHandler := func(translator applicationTranslator) http.Handler {
-		router := gin.New()
-		router.Use(Locale(translator))
-		router.GET("/", func(c *gin.Context) { WriteError(c.Writer, c.Request, 404, apperror.NotFound) })
-		return router
-	}
-{{ else }}
+
 	newHandler := func(translator applicationTranslator) http.Handler {
 		return Locale(translator)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { WriteError(w, r, 404, apperror.NotFound) }))
 	}
-{{ end }}
+
 	for _, translator := range []applicationTranslator{ {locale: "fr-FR", message: "Introuvable"}, {locale: "de-DE", message: "Nicht gefunden"}} {
 		response := httptest.NewRecorder()
 		newHandler(translator).ServeHTTP(response, httptest.NewRequest("GET", "/", nil))

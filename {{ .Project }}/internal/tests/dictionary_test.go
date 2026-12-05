@@ -14,9 +14,6 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/rds"
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
@@ -69,14 +66,8 @@ func TestDictionaryCommittedWritesAndCacheTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
-	handler := m.HTTP()
-{{ end -}}
-	value, err := m.Create(ctx, dictionary.CreateDictionaryInput{Key: "CACHE_TEST", Name: "Cache test", Value: json.RawMessage(`[1]`)})
+handler := m.HTTP()
+value, err := m.Create(ctx, dictionary.CreateDictionaryInput{Key: "CACHE_TEST", Name: "Cache test", Value: json.RawMessage(`[1]`)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -121,7 +112,7 @@ func TestDictionaryCommittedWritesAndCacheTTL(t *testing.T) {
 		t.Fatalf("invalidation attempts: %d", cache.attempts)
 	}
 	var saved string
-	if err := store.DB.QueryRowContext(ctx, `SELECT value FROM t_dictionary WHERE id=$1`, value.ID).Scan(&saved); err != nil || saved != `[2]` {
+	if err := store.DB.QueryRow(ctx, `SELECT value FROM t_dictionary WHERE id=$1`, value.ID).Scan(&saved); err != nil || saved != `[2]` {
 		t.Fatalf("database: %s %v", saved, err)
 	}
 	read("1", `[1]`, http.StatusOK) // Accepted stale read until TTL expires.

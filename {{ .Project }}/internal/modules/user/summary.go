@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
@@ -37,7 +36,7 @@ func (m *Module) Summary(ctx context.Context, input SummaryInput) (*report.Manag
 	value := report.New("pending", "active", "locked", "recent_logged_in_users")
 	value.Fields = input.Fields
 	if !input.Fields.Has("counts") && !input.Fields.Has("trend") {
-		err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM t_user").Scan(&value.Total)
+		err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_user").Scan(&value.Total)
 		return value, err
 	}
 	var pending, active, locked, recentLoggedInUsers int64
@@ -64,7 +63,7 @@ func (m *Module) Summary(ctx context.Context, input SummaryInput) (*report.Manag
 		from = ""
 	}
 	query := prefix + " " + projection.SQL(from)
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, query, now.UnixMilli(), pq.Array(starts), cutoff).Scan(projection.Targets...); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query, now.UnixMilli(), starts, cutoff).Scan(projection.Targets...); err != nil {
 		return nil, fmt.Errorf("summarize users: %w", err)
 	}
 	value.Counts["pending"], value.Counts["active"], value.Counts["locked"] = pending, active, locked

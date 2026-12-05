@@ -9,10 +9,6 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 
 	"{{ .Computed.module_name_final }}/internal/common/idempotency"
-{{- if eq .Computed.http_router_final "gin" }}
-
-	"github.com/gin-gonic/gin"
-{{- end }}
 )
 
 const IdempotencyHeader = "X-Idempotent"
@@ -28,18 +24,6 @@ func Idempotency(store idempotency.Store, ttl time.Duration, transactionalPaths 
 	}
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func GinIdempotency(store idempotency.Store, ttl time.Duration, transactionalPaths ...string) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if !claimIdempotency(c.Writer, c.Request, store, ttl, transactionalPaths...) {
-			c.Abort()
-			return
-		}
-		c.Next()
-	}
-}
-
-{{ end -}}
 func claimIdempotency(w http.ResponseWriter, r *http.Request, store idempotency.Store, ttl time.Duration, transactionalPaths ...string) bool {
 	if r.Method != http.MethodPost {
 		return true

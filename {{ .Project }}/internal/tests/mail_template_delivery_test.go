@@ -2,10 +2,10 @@ package tests
 
 import (
 	"context"
- "crypto/hmac"
- "crypto/sha256"
- "encoding/hex"
- "encoding/json"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -32,7 +32,7 @@ func TestPublishedEmailDeliveryUsesLatestSnapshot(t *testing.T) {
 	module := mailtemplate.New(store, limits)
 	ctx := t.Context()
 	var id int64
-	if err := store.DB.QueryRowContext(ctx, `SELECT id FROM t_mail_template WHERE template_id='auth.sign_in_code'`).Scan(&id); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT id FROM t_mail_template WHERE template_id='auth.sign_in_code'`).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
 	values := map[string]string{"account": "<owner>", "code": "765432", "expires_at": "2030-01-01T00:00:00Z"}
@@ -77,8 +77,8 @@ func TestPublishedEmailDeliveryUsesLatestSnapshot(t *testing.T) {
 // Exercise every seeded template through the real outbox/River worker. The sink
 // rejects incomplete MIME inputs and verifies delivery is finalized only afterward.
 type templateDeliverySink struct {
- emailSink
- language string
+	emailSink
+	language string
 }
 
 func (s *templateDeliverySink) SendHTML(ctx context.Context, recipient, subject, plain, html string) error {
@@ -98,8 +98,12 @@ func testAuthEmailLanguageThroughRiver(t *testing.T, metadata string) {
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	language := "zh-CN"
-	if strings.Contains(metadata, "en-US") { language = "en-US" }
-	if _, err := store.DB.ExecContext(ctx, `UPDATE t_user SET metadata=$1::jsonb WHERE id=1`, metadata); err != nil { t.Fatal(err) }
+	if strings.Contains(metadata, "en-US") {
+		language = "en-US"
+	}
+	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET metadata=$1::jsonb WHERE id=1`, metadata); err != nil {
+		t.Fatal(err)
+	}
 	sink := &templateDeliverySink{language: language}
 	codes, err := newTemplateEmailCodes(store, sink, auth.EmailConfig{UnlinkURL: "https://example.test/auth/unbind-email", CodeTTL: time.Minute, ResendInterval: time.Minute, MaxAttempts: 3, SendLimit: 1, SensitiveLifetime: 10 * time.Minute}, strings.Repeat("k", 64))
 	if err != nil {
@@ -107,12 +111,12 @@ func testAuthEmailLanguageThroughRiver(t *testing.T, metadata string) {
 	}
 	purposes := []string{"login", "bind", "sensitive", "totp_reset", "unlink", "unlink_notice", "email_linked", "totp_bound", "totp_rebound", "sensitive_notice"}
 	for _, purpose := range purposes {
-		_, err = store.DB.ExecContext(ctx, `INSERT INTO t_auth_email_code(verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts,notice_detail) VALUES($1,'',$2,'',1,'sink@example.test',1,'',$3,0,'3 sensitive operations within 5m')`, "template-"+purpose, purpose, time.Now().Add(time.Minute).UnixMilli())
+		_, err = store.DB.Exec(ctx, `INSERT INTO t_auth_email_code(verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts,notice_detail) VALUES($1,'',$2,'',1,'sink@example.test',1,'',$3,0,'3 sensitive operations within 5m')`, "template-"+purpose, purpose, time.Now().Add(time.Minute).UnixMilli())
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	sealFixtureEmails(t,store)
+	sealFixtureEmails(t, store)
 	stop, err := codes.StartWorkers(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -120,7 +124,7 @@ func testAuthEmailLanguageThroughRiver(t *testing.T, metadata string) {
 	defer stop()
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		var count int
-		if err = store.DB.QueryRowContext(ctx, `SELECT count(*) FROM t_auth_email_code WHERE verification_id LIKE 'template-%' AND delivered`).Scan(&count); err != nil {
+		if err = store.DB.QueryRow(ctx, `SELECT count(*) FROM t_auth_email_code WHERE verification_id LIKE 'template-%' AND delivered`).Scan(&count); err != nil {
 			t.Fatal(err)
 		}
 		if count == len(purposes) {
@@ -133,22 +137,35 @@ func testAuthEmailLanguageThroughRiver(t *testing.T, metadata string) {
 
 // Sign synthetic renderer fixtures using their known test key. Production writes
 // seal in the insertion transaction; this helper is never available to the app.
-func sealFixtureEmails(t *testing.T,store *db.Store) {
- t.Helper()
- rows,err:=store.DB.QueryContext(t.Context(),`SELECT t.verification_id,COALESCE(t.user_id,0),t.recipient,t.purpose,t.created_at,t.expired_at,t.notice_detail,u.username,COALESCE(u.metadata->>'language','') FROM t_auth_email_code t JOIN t_user u ON u.id=t.user_id WHERE t.verification_id LIKE 'template-%'`)
- if err!=nil{t.Fatal(err)}
- type fixture struct{id,account,language,signature string}
- var fixtures []fixture
- for rows.Next(){
-  var f fixture;var uid,created,expires int64;var recipient,purpose,detail string
-  if err=rows.Scan(&f.id,&uid,&recipient,&purpose,&created,&expires,&detail,&f.account,&f.language);err!=nil{t.Fatal(err)}
-  raw,_:=json.Marshal([]any{f.id,uid,recipient,purpose,created,expires,detail,f.account,f.language})
-  mac:=hmac.New(sha256.New,[]byte(strings.Repeat("k",64)))
-  mac.Write([]byte("auth-email\x00delivery-v1\x00"+string(raw)))
-  f.signature=hex.EncodeToString(mac.Sum(nil));fixtures=append(fixtures,f)
- }
- err=rows.Err();rows.Close();if err!=nil{t.Fatal(err)}
- for _,f:=range fixtures{
-  if _,err=store.DB.ExecContext(t.Context(),`UPDATE t_auth_email_code SET delivery_account=$2,delivery_language=$3,delivery_mac=$4 WHERE verification_id=$1`,f.id,f.account,f.language,f.signature);err!=nil{t.Fatal(err)}
- }
+func sealFixtureEmails(t *testing.T, store *db.Store) {
+	t.Helper()
+	rows, err := store.DB.Query(t.Context(), `SELECT t.verification_id,COALESCE(t.user_id,0),t.recipient,t.purpose,t.created_at,t.expired_at,t.notice_detail,u.username,COALESCE(u.metadata->>'language','') FROM t_auth_email_code t JOIN t_user u ON u.id=t.user_id WHERE t.verification_id LIKE 'template-%'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type fixture struct{ id, account, language, signature string }
+	var fixtures []fixture
+	for rows.Next() {
+		var f fixture
+		var uid, created, expires int64
+		var recipient, purpose, detail string
+		if err = rows.Scan(&f.id, &uid, &recipient, &purpose, &created, &expires, &detail, &f.account, &f.language); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal([]any{f.id, uid, recipient, purpose, created, expires, detail, f.account, f.language})
+		mac := hmac.New(sha256.New, []byte(strings.Repeat("k", 64)))
+		mac.Write([]byte("auth-email\x00delivery-v1\x00" + string(raw)))
+		f.signature = hex.EncodeToString(mac.Sum(nil))
+		fixtures = append(fixtures, f)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range fixtures {
+		if _, err = store.DB.Exec(t.Context(), `UPDATE t_auth_email_code SET delivery_account=$2,delivery_language=$3,delivery_mac=$4 WHERE verification_id=$1`, f.id, f.account, f.language, f.signature); err != nil {
+			t.Fatal(err)
+		}
+	}
 }

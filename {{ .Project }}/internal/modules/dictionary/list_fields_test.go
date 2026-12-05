@@ -7,26 +7,23 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ end }}
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 func TestListFieldProjection(t *testing.T) {
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer mock.Close()
 	// Nil association modules make accidental enrichment fail immediately.
-	m := &Module{store: &db.Store{DB: database}, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
+	m := &Module{store: &db.Store{DB: mock}, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
 	input := ListDictionariesInput{Fields: report.Fields{"key"}}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT dictionary_key FROM t_dictionary")).WillReturnRows(sqlmock.NewRows([]string{"key"}).AddRow(""))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT dictionary_key FROM t_dictionary")).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"key"}).AddRow(""))
 	value, err := m.List(t.Context(), input)
 	if err != nil {
 		t.Fatal(err)
@@ -48,13 +45,9 @@ func TestListFieldProjection(t *testing.T) {
 			t.Fatal("accepted invalid selector")
 		}
 	}
-{{ if eq .Computed.http_router_final "gin" }}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else }}
+
 	handler := m.HTTP()
-{{ end }}
+
 	for _, query := range []string{"f=", "f=unknown", "f=key,key", "f=key,", "f=key&f=key", "f=Key"} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
@@ -64,7 +57,7 @@ func TestListFieldProjection(t *testing.T) {
 	}
 	// An empty selected page retains the normal pagination envelope.
 	input.Fields = report.Fields{"key"}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 
 	value, err = m.List(t.Context(), input)
 	if err != nil {
@@ -82,8 +75,8 @@ func TestListFieldProjection(t *testing.T) {
 func TestDictionarySelectedValuePreservesJSON(t *testing.T) {
 	m, _, mock := newTestModule(t)
 	for _, raw := range []string{`null`, `{"nested":[false,0,""]}`} {
-		mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
-		mock.ExpectQuery("SELECT value FROM t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow([]byte(raw)))
+		mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
+		mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"value"}).AddRow([]byte(raw)))
 		value, err := m.List(t.Context(), ListDictionariesInput{Fields: report.Fields{"value"}})
 		if err != nil {
 			t.Fatal(err)

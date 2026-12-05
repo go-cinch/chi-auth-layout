@@ -2,12 +2,14 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
@@ -79,16 +81,16 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 		projection.Require("EXISTS (SELECT 1 FROM t_user_totp f WHERE f.user_id = u.id)", &value.TOTP.Bound)
 	}
 	from := "t_user AS u"
-	var roleID sql.NullInt64
-	var roleName, roleWord sql.NullString
+	var roleID pgtype.Int8
+	var roleName, roleWord pgtype.Text
 	if fields.Has("role") {
 		from += " LEFT JOIN t_role AS r ON r.id = u.role_id"
 		projection.Require("r.id", &roleID)
 		projection.Require("r.name", &roleName)
 		projection.Require("r.word", &roleWord)
 	}
-	err := m.store.SQL(ctx).QueryRowContext(ctx, projection.SQL(from)+" WHERE u.id = $1 AND u.code = $2", args...).Scan(projection.Targets...)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL(from)+" WHERE u.id = $1 AND u.code = $2", args...).Scan(projection.Targets...)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrUnauthorized
 	}
 	if err != nil {
@@ -160,17 +162,16 @@ func (m *Module) SkipEmailBinding(ctx context.Context) error {
 	if m.requiresEmailBinding() {
 		return ErrEmailBindingRequired
 	}
-	result, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user
 		SET metadata = jsonb_set(metadata, '{email_binding_skipped}', 'true'::jsonb), updated_at = $1
 		WHERE id = $2 AND code = $3`, time.Now().UnixMilli(), identity.UserID, identity.Code)
 	if err != nil {
 		return err
 	}
-	rows, err := result.RowsAffected()
-	if err == nil && rows == 0 {
+	if result.RowsAffected() == 0 {
 		return ErrUnauthorized
 	}
-	return err
+	return nil
 }
 
 // UpdateLanguage changes only the current user's language, preserving other metadata.
@@ -199,18 +200,17 @@ func (m *Module) UpdateLanguage(ctx context.Context, language string) error {
 	if !enabled {
 		return ErrInvalid
 	}
-	result, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user
         SET metadata = jsonb_set(metadata, '{language}', to_jsonb($1::text)), updated_at = $2
         WHERE id = $3 AND code = $4 AND credential_version = $5 AND status = $6`,
 		language, time.Now().UnixMilli(), identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive)
 	if err != nil {
 		return err
 	}
-	rows, err := result.RowsAffected()
-	if err == nil && rows == 0 {
+	if result.RowsAffected() == 0 {
 		return ErrUnauthorized
 	}
-	return err
+	return nil
 }
 
 // UpdateTimezone stores an IANA timezone independently of client UI overrides.
@@ -235,16 +235,15 @@ func (m *Module) UpdateTimezone(ctx context.Context, timezone string) error {
 	if _, err := time.LoadLocation(timezone); err != nil {
 		return ErrInvalid
 	}
-	result, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user
         SET metadata = jsonb_set(metadata, '{timezone}', to_jsonb($1::text)), updated_at = $2
         WHERE id = $3 AND code = $4 AND credential_version = $5 AND status = $6`,
 		timezone, time.Now().UnixMilli(), identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive)
 	if err != nil {
 		return err
 	}
-	rows, err := result.RowsAffected()
-	if err == nil && rows == 0 {
+	if result.RowsAffected() == 0 {
 		return ErrUnauthorized
 	}
-	return err
+	return nil
 }

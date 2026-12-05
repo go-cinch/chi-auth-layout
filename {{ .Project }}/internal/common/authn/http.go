@@ -7,13 +7,13 @@ import (
 )
 
 const (
-	VerificationRequiredHeader     = "X-Verification-Required"
-	MFATicketHeader       = "X-MFA-Ticket"
-	MFAExpiresAtHeader    = "X-MFA-Expires-At"
-	StepUpChallengeHeader    = "X-Step-Up-Challenge"
-	StepUpCredentialHeader   = "X-Step-Up-Credential"
-	TOTPCodeHeader         = "X-TOTP-Code"
-	RecoveryCodeHeader = "X-Recovery-Code"
+	VerificationRequiredHeader = "X-Verification-Required"
+	MFATicketHeader            = "X-MFA-Ticket"
+	MFAExpiresAtHeader         = "X-MFA-Expires-At"
+	StepUpChallengeHeader      = "X-Step-Up-Challenge"
+	StepUpCredentialHeader     = "X-Step-Up-Credential"
+	TOTPCodeHeader             = "X-TOTP-Code"
+	RecoveryCodeHeader         = "X-Recovery-Code"
 )
 
 func (m *Manager) AuthenticateRequest(r *http.Request) (*http.Request, error) {

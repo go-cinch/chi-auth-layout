@@ -100,7 +100,7 @@ func (value *Action) localizeName(catalog localization.Catalog, locale string) {
 func (m *Module) nameFilterLabels(ctx context.Context, executor db.SQLExecutor, input ListActionsInput, labels actionNameLabels, groupLabels map[string]string) (map[string]string, error) {
 	input.Q, input.Name = "", ""
 	where, args := actionFilters(input, nil, groupLabels)
-	rows, err := executor.QueryContext(ctx, "SELECT word, config - 'ui' - 'endpoints' FROM t_action"+where, args...)
+	rows, err := executor.Query(ctx, "SELECT word, config - 'ui' - 'endpoints' FROM t_action"+where, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -2,16 +2,18 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/DATA-DOG/go-sqlmock"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/server"
@@ -46,9 +48,9 @@ func TestIdentityValidator(t *testing.T) {
 					status, version, username, code := userStatusActive, int64(1), "readonly", "EXP78RGH"
 					switch scenario {
 					case "missing":
-						query.WillReturnError(sql.ErrNoRows)
+						query.WillReturnError(pgx.ErrNoRows)
 					case "database failure":
-						query.WillReturnError(sqlmock.ErrCancelled)
+						query.WillReturnError(pgconn.ErrConnClosed)
 					default:
 						switch scenario {
 						case "stale":
@@ -66,7 +68,7 @@ func TestIdentityValidator(t *testing.T) {
 						if scenario == "reset required" {
 							count = 0
 						}
-						query.WillReturnRows(sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow(username, code, status, version, count))
+						query.WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow(username, code, status, version, count))
 					}
 				}
 				manager, err := authn.New("test", authTestKey, time.Hour, NewIdentityValidator(m.store, m.sessions))
@@ -130,7 +132,7 @@ func TestIdentityValidatorRequiresFirstLoginPasswordReset(t *testing.T) {
 	}
 	identity.SessionID = issued.SessionID
 	mock.ExpectQuery("SELECT username, code, status, credential_version").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-		sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)),
+		pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)),
 	)
 	validator := NewIdentityValidator(m.store, m.sessions)
 	resolved, err := validator.ResolveIdentity(t.Context(), identity)

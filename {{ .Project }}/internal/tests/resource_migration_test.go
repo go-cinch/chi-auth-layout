@@ -54,7 +54,7 @@ func TestCatalogResourceMoveCommitsAndRollsBackAcrossModules(t *testing.T) {
 	const newKey = "admin:people:person"
 	var dictionaryID int64
 	var before json.RawMessage
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT id,value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&dictionaryID, &before); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT id,value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&dictionaryID, &before); err != nil {
 		t.Fatal(err)
 	}
 	after := json.RawMessage(strings.ReplaceAll(strings.ReplaceAll(string(before), oldKey+`"`, newKey+`"`), oldKey+":", newKey+":"))
@@ -73,7 +73,7 @@ func TestCatalogResourceMoveCommitsAndRollsBackAcrossModules(t *testing.T) {
 	var key, group, code string
 	read := func() {
 		t.Helper()
-		if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT config->'bindings'->0->>'resource_key',action_group,code FROM t_action WHERE word='admin:read:system:user'`).Scan(&key, &group, &code); err != nil {
+		if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT config->'bindings'->0->>'resource_key',action_group,code FROM t_action WHERE word='admin:read:system:user'`).Scan(&key, &group, &code); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -82,7 +82,7 @@ func TestCatalogResourceMoveCommitsAndRollsBackAcrossModules(t *testing.T) {
 		t.Fatalf("action escaped rollback: %s %s", key, group)
 	}
 	var unchanged bool
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT value=$2::jsonb FROM t_dictionary WHERE id=$1`, dictionaryID, string(before)).Scan(&unchanged); err != nil || !unchanged {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT value=$2::jsonb FROM t_dictionary WHERE id=$1`, dictionaryID, string(before)).Scan(&unchanged); err != nil || !unchanged {
 		t.Fatal("dictionary escaped rollback", err)
 	}
 	stableCode := code
@@ -121,7 +121,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 	actions.SetPermissionAdministration(policy)
 	dictionaries.SetPermissionAdministration(policy)
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=1`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=1`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	token, _, err := manager.Issue(identity)
@@ -148,7 +148,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 		return w.Body.Bytes()
 	}
 	var before json.RawMessage
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&before); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	c := localizer.Current()
@@ -177,7 +177,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"expected_value": before, "value": json.RawMessage(after)})
 	var preferenceID int64
 	var preferenceValue, preferencePatch json.RawMessage
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT id, value,
+	if err := store.DB.QueryRow(t.Context(), `SELECT id, value,
 		jsonb_build_object('value', jsonb_set(value, '{custom,report_title}', '"Edited report title"'))
 		FROM t_dictionary WHERE dictionary_key=$1`, dictionary.UIPreferenceDictionaryKey).Scan(&preferenceID, &preferenceValue, &preferencePatch); err != nil {
 		t.Fatal(err)
@@ -204,7 +204,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 	request("GET", "/dictionary/1", nil, 200)
 	request("PATCH", preferencePath, []byte(`{"description":"Updated description"}`), 200)
 	var intact bool
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT enabled AND value=$2::jsonb AND name <> 'blocked mixed update' AND description='Updated description' FROM t_dictionary WHERE dictionary_key=$1`, dictionary.UIPreferenceDictionaryKey, string(preferenceValue)).Scan(&intact); err != nil || !intact {
+	if err := store.DB.QueryRow(t.Context(), `SELECT enabled AND value=$2::jsonb AND name <> 'blocked mixed update' AND description='Updated description' FROM t_dictionary WHERE dictionary_key=$1`, dictionary.UIPreferenceDictionaryKey, string(preferenceValue)).Scan(&intact); err != nil || !intact {
 		t.Fatalf("protected preference defaults: intact=%t err=%v", intact, err)
 	}
 	request("PATCH", "/dictionary/catalog", []byte(`{"value":{},"expected_value":{},"enabled":false}`), 400)
@@ -212,7 +212,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 	dictionaries.SetResourcePermissions(resourcePermissionWriter{actions: actions, failure: errors.New("rollback projection writes")})
 	request("PATCH", "/dictionary/catalog", body, 500)
 	var unchanged bool
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT value=$1::jsonb FROM t_dictionary WHERE id=3`, string(before)).Scan(&unchanged); err != nil || !unchanged {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT value=$1::jsonb FROM t_dictionary WHERE id=3`, string(before)).Scan(&unchanged); err != nil || !unchanged {
 		t.Fatal("failed publication escaped rollback", err)
 	}
 	dictionaries.SetResourcePermissions(actions)
@@ -235,7 +235,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 		}
 	}
 	var stored action.Config
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT config FROM t_action WHERE id=4`).Scan(&stored); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT config FROM t_action WHERE id=4`).Scan(&stored); err != nil {
 		t.Fatal(err)
 	}
 	for _, endpoint := range stored.Endpoints {
@@ -253,7 +253,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 		t.Fatal(string(raw), err)
 	}
 	// Recreate a stale pre-fix projection; snapshot-based filters must still match the displayed route.
-	if _, err := store.SQL(t.Context()).ExecContext(t.Context(), `UPDATE t_action SET config=jsonb_set(config,'{endpoints}','[]'::jsonb),updated_at=updated_at+1 WHERE id=4`); err != nil {
+	if _, err := store.SQL(t.Context()).Exec(t.Context(), `UPDATE t_action SET config=jsonb_set(config,'{endpoints}','[]'::jsonb),updated_at=updated_at+1 WHERE id=4`); err != nil {
 		t.Fatal(err)
 	}
 	raw = request("GET", "/action?f=id,resource&word=admin:read:system:user&group_exact=admin:system:user&resource="+url.QueryEscape("/review-users"), nil, 200)
@@ -262,7 +262,7 @@ func TestDeveloperPublishRefreshesFiltersAndStoredProjections(t *testing.T) {
 		t.Fatal(string(raw), err)
 	}
 	// Exercise the same authenticated PATCH used by the developer workbench.
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT value FROM t_dictionary WHERE id=3`).Scan(&before); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT value FROM t_dictionary WHERE id=3`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	emptyCatalog := localizer.Current()
@@ -294,7 +294,7 @@ func TestPublishEmptyResourcesKeepsAssociations(t *testing.T) {
 	dictionaries.SetResourcePermissions(actions)
 	var before json.RawMessage
 	var dictionaryID int64
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT id,value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&dictionaryID, &before); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT id,value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&dictionaryID, &before); err != nil {
 		t.Fatal(err)
 	}
 	catalog := localizer.Current()
@@ -312,7 +312,7 @@ func TestPublishEmptyResourcesKeepsAssociations(t *testing.T) {
 		t.Fatalf("publish empty resources: %v", err)
 	}
 	var saved json.RawMessage
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT value FROM t_dictionary WHERE id=$1`, dictionaryID).Scan(&saved); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT value FROM t_dictionary WHERE id=$1`, dictionaryID).Scan(&saved); err != nil {
 		t.Fatal(err)
 	}
 	persisted, err := localization.Parse(saved)
@@ -335,7 +335,7 @@ func TestAuthSeedSelectionPostgres(t *testing.T) {
 	assertCounts := func(users, roles, groups, relations int) {
 		t.Helper()
 		var gotUsers, gotRoles, gotGroups, gotRelations, statuses int
-		err := store.DB.QueryRowContext(t.Context(), `SELECT
+		err := store.DB.QueryRow(t.Context(), `SELECT
     (SELECT COUNT(*) FROM t_user), (SELECT COUNT(*) FROM t_role),
     (SELECT COUNT(*) FROM t_user_group), (SELECT COUNT(*) FROM t_user_user_group_relation),
     (SELECT COUNT(*) FROM t_user_msg_status)`).Scan(&gotUsers, &gotRoles, &gotGroups, &gotRelations, &statuses)
@@ -361,10 +361,10 @@ func TestAuthSeedSelectionPostgres(t *testing.T) {
 		t.Fatal("auth seed migration missing Down")
 	}
 	// An unrelated sequence must not be reset by rolling back account seeds.
-	if _, err := store.DB.ExecContext(t.Context(), `SELECT setval(pg_get_serial_sequence('t_msg', 'id'), 7, TRUE)`); err != nil {
+	if _, err := store.DB.Exec(t.Context(), `SELECT setval(pg_get_serial_sequence('t_msg', 'id'), 7, TRUE)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.DB.ExecContext(t.Context(), down); err != nil {
+	if _, err := store.DB.Exec(t.Context(), down); err != nil {
 		t.Fatal("roll back auth seeds", err)
 	}
 	assertCounts(0, 0, 0, 0)
@@ -372,7 +372,7 @@ func TestAuthSeedSelectionPostgres(t *testing.T) {
 		var lastValue int64
 		var isCalled bool
 		// Table names are fixed test constants.
-		if err := store.DB.QueryRowContext(t.Context(), "SELECT last_value, is_called FROM "+table+"_id_seq").Scan(&lastValue, &isCalled); err != nil {
+		if err := store.DB.QueryRow(t.Context(), "SELECT last_value, is_called FROM "+table+"_id_seq").Scan(&lastValue, &isCalled); err != nil {
 			t.Fatal(err)
 		}
 		wantValue, wantCalled := int64(1), false
@@ -383,7 +383,7 @@ func TestAuthSeedSelectionPostgres(t *testing.T) {
 			t.Fatalf("%s sequence after rollback = (%d, %t), want (%d, %t)", table, lastValue, isCalled, wantValue, wantCalled)
 		}
 	}
-	if _, err := store.DB.ExecContext(t.Context(), up); err != nil {
+	if _, err := store.DB.Exec(t.Context(), up); err != nil {
 		t.Fatal("restore auth seeds", err)
 	}
 {{ if .Computed.only_super_final }}
@@ -393,7 +393,7 @@ func TestAuthSeedSelectionPostgres(t *testing.T) {
 {{ end }}
 	for _, scope := range []string{"admin", "h5"} {
 		var superHasAll bool
-		if err := store.DB.QueryRowContext(t.Context(), `SELECT EXISTS (
+		if err := store.DB.QueryRow(t.Context(), `SELECT EXISTS (
     SELECT 1 FROM t_user u JOIN t_role r ON r.id = u.role_id
     JOIN t_action a ON a.code = ANY(string_to_array(r.action, ','))
     WHERE u.username = 'super' AND r.word = 'super'
@@ -411,7 +411,7 @@ func TestAuthSeedSelectionPostgres(t *testing.T) {
 		{`INSERT INTO t_user_group (name, word) VALUES ('New group', 'new-group') RETURNING id`, {{ if .Computed.only_super_final }}1{{ else }}4{{ end }}},
 	} {
 		var id int
-		if err := store.DB.QueryRowContext(t.Context(), test.query).Scan(&id); err != nil || id != test.want {
+		if err := store.DB.QueryRow(t.Context(), test.query).Scan(&id); err != nil || id != test.want {
 			t.Fatalf("next seed id = %d, want %d: %v", id, test.want, err)
 		}
 	}
@@ -422,7 +422,7 @@ func TestResourcePermissionMigrationsAreReversible(t *testing.T) {
 	readCatalog := func() string {
 		t.Helper()
 		var value string
-		if err := store.DB.QueryRowContext(t.Context(), "SELECT value::text FROM t_dictionary WHERE dictionary_key = 'I18N_CATALOG'").Scan(&value); err != nil {
+		if err := store.DB.QueryRow(t.Context(), "SELECT value::text FROM t_dictionary WHERE dictionary_key = 'I18N_CATALOG'").Scan(&value); err != nil {
 			t.Fatal(err)
 		}
 		return value
@@ -449,7 +449,7 @@ func TestResourcePermissionMigrationsAreReversible(t *testing.T) {
 	}
 	if err := store.Tx(t.Context(), func(ctx context.Context) error {
 		for i := len(files) - 1; i >= 0; i-- {
-			if _, err := store.SQL(ctx).ExecContext(ctx, sqlPart(files[i], true)); err != nil {
+			if _, err := store.SQL(ctx).Exec(ctx, sqlPart(files[i], true)); err != nil {
 				return err
 			}
 		}
@@ -458,12 +458,12 @@ func TestResourcePermissionMigrationsAreReversible(t *testing.T) {
 		t.Fatalf("rollback auth migrations: %v", err)
 	}
 	var removed bool
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT to_regclass('t_user') IS NULL AND to_regclass('t_action') IS NULL AND to_regclass('t_dictionary') IS NULL`).Scan(&removed); err != nil || !removed {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT to_regclass('t_user') IS NULL AND to_regclass('t_action') IS NULL AND to_regclass('t_dictionary') IS NULL`).Scan(&removed); err != nil || !removed {
 		t.Fatalf("schema was not removed: %v", err)
 	}
 	if err := store.Tx(t.Context(), func(ctx context.Context) error {
 		for _, file := range files {
-			if _, err := store.SQL(ctx).ExecContext(ctx, sqlPart(file, false)); err != nil {
+			if _, err := store.SQL(ctx).Exec(ctx, sqlPart(file, false)); err != nil {
 				return err
 			}
 		}
@@ -475,7 +475,7 @@ func TestResourcePermissionMigrationsAreReversible(t *testing.T) {
 		t.Fatal("reapplying the baseline changed the resource catalog")
 	}
 	var users, actions int
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT (SELECT COUNT(*) FROM t_user),(SELECT COUNT(*) FROM t_action)`).Scan(&users, &actions); err != nil || users != {{ if .Computed.only_super_final }}1{{ else }}8{{ end }} || actions != 70 {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT (SELECT COUNT(*) FROM t_user),(SELECT COUNT(*) FROM t_action)`).Scan(&users, &actions); err != nil || users != {{ if .Computed.only_super_final }}1{{ else }}8{{ end }} || actions != 70 {
 		t.Fatalf("seed restoration: users=%d actions=%d err=%v", users, actions, err)
 	}
 }

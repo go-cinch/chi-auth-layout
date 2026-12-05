@@ -2,10 +2,10 @@ package msg
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // UnreadStatus is a compact snapshot, independent of inbox pagination. The same
@@ -36,7 +36,7 @@ func (m *Module) Status(ctx context.Context, userID int64) (*UnreadStatus, error
 	if err == nil && !due {
 		return value, nil
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
 	}
 	err = m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
@@ -51,9 +51,9 @@ func (m *Module) Status(ctx context.Context, userID int64) (*UnreadStatus, error
 
 func (m *Module) storedStatus(ctx context.Context, userID int64) (*UnreadStatus, bool, error) {
 	value := &UnreadStatus{UserID: userID}
-	var latest, expiry sql.NullInt64
+	var latest, expiry pgtype.Int8
 	var observed int64
-	err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT unread_count, latest_unread_at, next_refresh_at, `+messageTime+` FROM t_user_msg_status WHERE user_id = $1`, userID).Scan(&value.Count, &latest, &expiry, &observed)
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT unread_count, latest_unread_at, next_refresh_at, `+messageTime+` FROM t_user_msg_status WHERE user_id = $1`, userID).Scan(&value.Count, &latest, &expiry, &observed)
 	value.ObservedAt = observed
 	if latest.Valid {
 		at := latest.Int64
@@ -72,27 +72,24 @@ func (m *Module) statusTx(ctx context.Context, users []int64, change func(contex
 		if users == nil {
 			lock = `SELECT pg_advisory_xact_lock(1735290211, 1)`
 		}
-		if _, err := m.store.SQL(ctx).ExecContext(ctx, lock); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, lock); err != nil {
 			return err
 		}
 		// An epoch deadline marks a newly initialized row for recalculation.
-		if _, err := m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_user_msg_status(user_id, next_refresh_at)
+		if _, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user_msg_status(user_id, next_refresh_at)
  SELECT id, 0 FROM t_user WHERE $1 OR id = ANY($2) ORDER BY id
- ON CONFLICT (user_id) DO NOTHING`, users == nil, pq.Array(users)); err != nil {
+ ON CONFLICT (user_id) DO NOTHING`, users == nil, users); err != nil {
 			return err
 		}
-		rows, err := m.store.SQL(ctx).QueryContext(ctx, `SELECT user_id FROM t_user_msg_status WHERE $1 OR user_id = ANY($2) ORDER BY user_id FOR UPDATE`, users == nil, pq.Array(users))
+		rows, err := m.store.SQL(ctx).Query(ctx, `SELECT user_id FROM t_user_msg_status WHERE $1 OR user_id = ANY($2) ORDER BY user_id FOR UPDATE`, users == nil, users)
 		if err != nil {
 			return err
 		}
 		for rows.Next() {
 			// Exhaust the cursor so every selected row is locked before writing.
 		}
-		err = rows.Err()
-		if closeErr := rows.Close(); err == nil {
-			err = closeErr
-		}
-		if err != nil {
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return err
 		}
 		return change(ctx)
@@ -100,7 +97,7 @@ func (m *Module) statusTx(ctx context.Context, users []int64, change func(contex
 }
 
 func (m *Module) refreshStatus(ctx context.Context, users []int64, dueOnly bool) error {
-	_, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user_msg_status s SET
+	_, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user_msg_status s SET
  unread_count = v.n, latest_unread_at = v.latest, next_refresh_at = v.expiry, updated_at = `+messageTime+`
  FROM (SELECT state.user_id, aggregate.* FROM t_user_msg_status state
  CROSS JOIN LATERAL (
@@ -114,24 +111,24 @@ func (m *Module) refreshStatus(ctx context.Context, users []int64, dueOnly bool)
  WHERE (m.expired_at IS NULL OR m.expired_at > `+messageTime+`)
  AND r.read_at IS NULL AND r.deleted_at IS NULL
  ) aggregate WHERE ($1 OR state.user_id = ANY($2)) AND (NOT $3 OR state.next_refresh_at <= `+messageTime+`)
- ) v WHERE s.user_id = v.user_id`, users == nil, pq.Array(users), dueOnly)
+ ) v WHERE s.user_id = v.user_id`, users == nil, users, dueOnly)
 	return err
 }
 
 // Sending increments persisted statistics without rescanning every recipient's
 // message history. Only overdue/new rows need repair before this increment.
 func (m *Module) addStatus(ctx context.Context, users []int64, published int64, expiry any) error {
-	_, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user_msg_status s SET
+	_, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user_msg_status s SET
  unread_count = unread_count + 1, latest_unread_at = GREATEST(latest_unread_at, $3),
  next_refresh_at = LEAST(next_refresh_at, $4::bigint), updated_at = `+messageTime+`
- FROM t_user u WHERE u.id = s.user_id AND ($1 AND u.created_at <= $3 OR s.user_id = ANY($2))`, users == nil, pq.Array(users), published, expiry)
+ FROM t_user u WHERE u.id = s.user_id AND ($1 AND u.created_at <= $3 OR s.user_id = ANY($2))`, users == nil, users, published, expiry)
 	return err
 }
 
 // ExpireStatus bounds each background sweep for publication and expiry deadlines.
 // Status also repairs on access, so callers never depend on the worker's timing.
 func (m *Module) ExpireStatus(ctx context.Context) error {
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, `SELECT user_id FROM t_user_msg_status WHERE next_refresh_at <= `+messageTime+` ORDER BY next_refresh_at, user_id LIMIT 100`)
+	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT user_id FROM t_user_msg_status WHERE next_refresh_at <= `+messageTime+` ORDER BY next_refresh_at, user_id LIMIT 100`)
 	if err != nil {
 		return err
 	}
@@ -139,13 +136,13 @@ func (m *Module) ExpireStatus(ctx context.Context) error {
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			_ = rows.Close()
+			rows.Close()
 			return err
 		}
 		users = append(users, id)
 	}
+	rows.Close()
 	err = rows.Err()
-	_ = rows.Close()
 	if err != nil || len(users) == 0 {
 		return err
 	}

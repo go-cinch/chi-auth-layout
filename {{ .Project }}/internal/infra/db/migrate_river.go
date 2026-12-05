@@ -2,17 +2,22 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 
-	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivermigrate"
 )
 
 // Serialize each River migration across replicas. PostgreSQL requires a commit
 // between adding an enum value and using it in a subsequent migration.
-func migrateRiver(ctx context.Context, database *sql.DB) error {
-	migrator, err := rivermigrate.New(riverdatabasesql.New(database), nil)
+func migrateRiver(ctx context.Context, database Pool) error {
+	var rawPool *pgxpool.Pool
+	if pooled, ok := database.(*pgxpool.Pool); ok {
+		rawPool = pooled
+	}
+	migrator, err := rivermigrate.New(riverpgxv5.New(rawPool), nil)
 	if err != nil {
 		return err
 	}
@@ -20,8 +25,8 @@ func migrateRiver(ctx context.Context, database *sql.DB) error {
 	for {
 		var done bool
 		err := store.Tx(ctx, func(ctx context.Context) error {
-			tx := store.SQL(ctx).(*sql.Tx)
-			if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock(1735290211, 5)"); err != nil {
+			tx := store.SQL(ctx).(pgx.Tx)
+			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1735290211, 5)"); err != nil {
 				return err
 			}
 			result, err := migrator.MigrateTx(ctx, tx, rivermigrate.DirectionUp, &rivermigrate.MigrateOpts{MaxSteps: 1})

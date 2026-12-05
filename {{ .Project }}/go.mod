@@ -4,7 +4,7 @@ go 1.27.3
 
 require (
 	github.com/riverqueue/river v0.51.2
-	github.com/riverqueue/river/riverdriver/riverdatabasesql v0.51.2
+	github.com/riverqueue/river/riverdriver/riverpgxv5 v0.51.2
 	github.com/wneessen/go-mail v0.8.1
 	golang.org/x/net v0.60.0 // indirect
 	golang.org/x/text v0.41.0
@@ -12,12 +12,7 @@ require (
 	google.golang.org/grpc v1.83.2
 	google.golang.org/protobuf v1.36.12
 {{- end }}
-{{- if eq .Computed.http_router_final "gin" }}
-	github.com/gin-gonic/gin v1.12.0
-	github.com/quic-go/quic-go v0.59.1 // indirect
-{{- else }}
 	github.com/go-chi/chi/v5 v5.3.2
-{{- end }}
 	github.com/knadh/koanf/parsers/yaml v1.1.0
 	github.com/knadh/koanf/providers/file v1.2.1
 	github.com/knadh/koanf/v2 v2.3.5
@@ -25,10 +20,10 @@ require (
 	github.com/twpayne/go-jsonstruct/v3 v3.3.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/go-jose/go-jose/v4 v4.1.5
-	github.com/DATA-DOG/go-sqlmock v1.5.2
-	github.com/lib/pq v1.12.3
+	github.com/pashagolub/pgxmock/v5 v5.2.0
+	github.com/jackc/pgx/v5 v5.11.0
 {{- if .Computed.enable_trace_final }}
-	github.com/XSAM/otelsql v0.42.0
+	github.com/exaring/otelpgx v0.14.0
 {{- end }}
 	github.com/rubenv/sql-migrate v1.8.1
 {{- if .Computed.enable_redis_final }}

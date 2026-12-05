@@ -5,27 +5,24 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
 )
 
 func TestPublicLocalizationHTTP(t *testing.T) {
 	m, _, _ := newAuthTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	request := func(method, target, body string, want int) string {
 		t.Helper()
 		out := httptest.NewRecorder()
 		handler.ServeHTTP(out, httptest.NewRequest(method, target, strings.NewReader(body)))
-		if out.Code != want { t.Fatalf("%s %s: got %d: %s", method, target, out.Code, out.Body.String()) }
-		if want == http.StatusOK && out.Header().Get("Cache-Control") != "no-cache" { t.Fatal("catalog must revalidate") }
-		if strings.Contains(out.Body.String(), `"resource_catalog"`) { t.Fatal("public response exposed management mappings") }
+		if out.Code != want {
+			t.Fatalf("%s %s: got %d: %s", method, target, out.Code, out.Body.String())
+		}
+		if want == http.StatusOK && out.Header().Get("Cache-Control") != "no-cache" {
+			t.Fatal("catalog must revalidate")
+		}
+		if strings.Contains(out.Body.String(), `"resource_catalog"`) {
+			t.Fatal("public response exposed management mappings")
+		}
 		return out.Body.String()
 	}
 	if body := request(http.MethodGet, "/pub/i18n", "", http.StatusOK); !strings.Contains(body, `"default_locale"`) || !strings.Contains(body, `"locales"`) || strings.Contains(body, `"messages"`) {

@@ -2,8 +2,12 @@ package db
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log/slog"
 	"path"
@@ -13,7 +17,8 @@ import (
 	"time"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jackc/pgx/v5"
+	"github.com/pashagolub/pgxmock/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -84,17 +89,19 @@ func TestDefaultCatalogIncludesCurrentTOTPEndpoints(t *testing.T) {
 }
 
 func TestMigrateUpPreservesDatabaseError(t *testing.T) {
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer mock.Close()
+	pool := migrationMockPool{PgxPoolIface: mock}
+	sqlDB := openMigrationMockSQL(t, pool)
 	failure := errors.New("migration table unavailable")
 	mock.ExpectBegin()
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("TableExists").WillReturnError(failure)
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	mock.ExpectQuery("TableExists").WithArgs(pgxmock.AnyArg()).WillReturnError(failure)
 	mock.ExpectRollback()
-	if err := MigrateUp(t.Context(), database); !errors.Is(err, failure) {
+	if err := migrateUp(t.Context(), pool, sqlDB); !errors.Is(err, failure) {
 		t.Fatalf("migration database failure = %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -107,32 +114,34 @@ func TestMigrateUpDoesNotReplayAppliedMigrations(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer mock.Close()
+	pool := migrationMockPool{PgxPoolIface: mock}
+	sqlDB := openMigrationMockSQL(t, pool)
 	files, err := fs.Glob(SQLFiles, SQLRoot+"/*.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows := sqlmock.NewRows([]string{"id", "applied_at"})
+	rows := mock.NewRows([]string{"id", "applied_at"})
 	for _, name := range files {
 		rows.AddRow(path.Base(name), time.Unix(1, 0))
 	}
 	mock.ExpectBegin()
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("TableExists").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery("ColumnExists").WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	versions := sqlmock.NewRows([]string{"line", "version", "created_at"})
-	for version := 1; version <= 8; version++ {
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(pgxmock.NewResult("SELECT", 1))
+	mock.ExpectQuery("TableExists").WithArgs(pgxmock.AnyArg()).WillReturnRows(mock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectQuery("ColumnExists").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(mock.NewRows([]string{"exists"}).AddRow(true))
+	versions := mock.NewRows([]string{"line", "version", "created_at"})
+	for version := int64(1); version <= 8; version++ {
 		versions.AddRow("main", version, time.Unix(1, 0))
 	}
-	mock.ExpectQuery("RiverMigrationGetByLine").WillReturnRows(versions)
+	mock.ExpectQuery("RiverMigrationGetByLine").WithArgs(pgxmock.AnyArg()).WillReturnRows(versions)
 	mock.ExpectCommit()
-	mock.ExpectExec(`(?i)create table if not exists "schema_migrations"`).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec(`(?i)create table if not exists "schema_migrations"`).WillReturnResult(pgxmock.NewResult("CREATE TABLE", 0))
 	mock.ExpectQuery(`SELECT \* FROM "schema_migrations"`).WillReturnRows(rows)
-	if err := MigrateUp(t.Context(), database); err != nil {
+	if err := migrateUp(t.Context(), pool, sqlDB); err != nil {
 		t.Fatalf("already migrated database: %v", err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -142,9 +151,113 @@ func TestMigrateUpDoesNotReplayAppliedMigrations(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
 		t.Fatal(err)
 	}
-	if record["msg"] != "database migrations applied: 0" || record["operation"] != "database_migrate" || record["outcome"] != "success" || record["driver"] != "postgres" || record["applied"] != float64(0) {
+	if record["msg"] != "database migrations applied: 0" || record["operation"] != "database_migrate" || record["outcome"] != "success" || record["driver"] != "pgx" || record["applied"] != float64(0) {
 		t.Fatalf("migration log = %#v", record)
 	}
+}
+
+type migrationMockPool struct{ pgxmock.PgxPoolIface }
+
+func (p migrationMockPool) Begin(ctx context.Context) (pgx.Tx, error) {
+	tx, err := p.PgxPoolIface.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return migrationMockTx{Tx: tx}, nil
+}
+
+type migrationMockTx struct{ pgx.Tx }
+
+func (migrationMockTx) Conn() *pgx.Conn { return nil }
+
+type migrationMockConnector struct{ pool Pool }
+
+func openMigrationMockSQL(t *testing.T, pool Pool) *sql.DB {
+	t.Helper()
+	database := sql.OpenDB(migrationMockConnector{pool: pool})
+	t.Cleanup(func() { _ = database.Close() })
+	return database
+}
+
+func (c migrationMockConnector) Connect(context.Context) (driver.Conn, error) {
+	return migrationMockConn{pool: c.pool}, nil
+}
+
+func (c migrationMockConnector) Driver() driver.Driver { return migrationMockDriver{pool: c.pool} }
+
+type migrationMockDriver struct{ pool Pool }
+
+func (d migrationMockDriver) Open(string) (driver.Conn, error) {
+	return migrationMockConn{pool: d.pool}, nil
+}
+
+type migrationMockConn struct{ pool Pool }
+
+func (migrationMockConn) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("not supported")
+}
+
+func (migrationMockConn) Close() error { return nil }
+
+func (migrationMockConn) Begin() (driver.Tx, error) {
+	return nil, errors.New("not supported")
+}
+
+func (c migrationMockConn) ExecContext(ctx context.Context, query string, named []driver.NamedValue) (driver.Result, error) {
+	args := make([]any, len(named))
+	for index, item := range named {
+		args[index] = item.Value
+	}
+	tag, err := c.pool.Exec(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return driver.RowsAffected(tag.RowsAffected()), nil
+}
+
+func (c migrationMockConn) QueryContext(ctx context.Context, query string, named []driver.NamedValue) (driver.Rows, error) {
+	args := make([]any, len(named))
+	for index, item := range named {
+		args[index] = item.Value
+	}
+	rows, err := c.pool.Query(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	cols := make([]string, len(rows.FieldDescriptions()))
+	for index, fd := range rows.FieldDescriptions() {
+		cols[index] = fd.Name
+	}
+	return &migrationMockRows{rows: rows, cols: cols}, nil
+}
+
+type migrationMockRows struct {
+	rows pgx.Rows
+	cols []string
+}
+
+func (r *migrationMockRows) Columns() []string { return r.cols }
+
+func (r *migrationMockRows) Close() error {
+	r.rows.Close()
+	return r.rows.Err()
+}
+
+func (r *migrationMockRows) Next(dest []driver.Value) error {
+	if !r.rows.Next() {
+		if err := r.rows.Err(); err != nil {
+			return err
+		}
+		return io.EOF
+	}
+	values, err := r.rows.Values()
+	if err != nil {
+		return err
+	}
+	for index, value := range values {
+		dest[index] = value
+	}
+	return nil
 }
 
 func TestDefaultUserPasswordsMatchUsernames(t *testing.T) {
@@ -414,8 +527,8 @@ func TestMailTemplateBaselineJSON(t *testing.T) {
 			if item.Subject == "" || item.HTML == "" || item.Text == "" {
 				t.Fatal("incomplete seed translation", index, locale)
 			}
-			if !strings.Contains(item.HTML, "data:image/png;base64,") {
-				t.Fatal("embedded raster brand logo missing", index, locale)
+			if !strings.Contains(item.HTML, `src="{{ .Computed.email_logo_url_final }}"`) {
+				t.Fatal("brand logo URL missing", index, locale)
 			}
 		}
 	}

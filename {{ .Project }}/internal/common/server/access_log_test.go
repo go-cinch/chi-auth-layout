@@ -11,12 +11,8 @@ import (
 	"testing"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 
-	"{{ .Computed.module_name_final }}/internal/common/redact"
-{{ if eq .Computed.http_router_final "gin" -}}
-	"github.com/gin-gonic/gin"
-{{ else -}}
 	"github.com/go-chi/chi/v5"
-{{ end -}}
+	"{{ .Computed.module_name_final }}/internal/common/redact"
 )
 
 func TestAccessLogRedactsPath(t *testing.T) {
@@ -24,18 +20,6 @@ func TestAccessLogRedactsPath(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-{{ if eq .Computed.http_router_final "gin" -}}
-	r := gin.New()
-	r.HandleMethodNotAllowed = true
-	r.Use(AccessLog(redact.New()), Recoverer())
-	r.NoRoute(func(c *gin.Context) { WriteError(c.Writer, c.Request, 404, apperror.NotFound) })
-	r.NoMethod(func(c *gin.Context) { WriteError(c.Writer, c.Request, 405, apperror.MethodNotAllowed) })
-	r.GET("/reset/:token", func(c *gin.Context) { c.Status(204) })
-	r.GET("/user/:id", func(c *gin.Context) { WriteOK(c.Writer, map[string]string{"id": c.Param("id")}) })
-	r.GET("/plain", func(*gin.Context) {})
-	r.GET("/panic", func(c *gin.Context) { panic("boom") })
-	resetRoute, userRoute := "/reset/:token", "/user/:id"
-{{ else -}}
 	r := chi.NewRouter()
 	r.Use(AccessLog(redact.New()), Recoverer())
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) { WriteError(w, r, 404, apperror.NotFound) })
@@ -48,7 +32,6 @@ func TestAccessLogRedactsPath(t *testing.T) {
 	r.Get("/assets/*", func(http.ResponseWriter, *http.Request) {})
 	r.Get("/panic", func(http.ResponseWriter, *http.Request) { panic("boom") })
 	resetRoute, userRoute := "/reset/{token}", "/user/{id}"
-{{ end -}}
 	for _, test := range []struct {
 		method, path, route, loggedPath string
 		status                          int
@@ -64,10 +47,8 @@ func TestAccessLogRedactsPath(t *testing.T) {
 		{"GET", "/missing", "-", "-", 404},
 		{"GET", "/plain", "/plain", "/plain", 200},
 		{"GET", "/panic", "/panic", "/panic", 500},
-{{ if ne .Computed.http_router_final "gin" -}}
 		{"GET", "/files-secret-token-value", "/files*", "-", 200},
 		{"GET", "/assets/secret-token-value", "/assets/*", "-", 200},
-{{ end -}}
 	} {
 		output.Reset()
 		request := httptest.NewRequest(test.method, test.path, nil)
@@ -126,11 +107,7 @@ func TestAccessLogRedactsPath(t *testing.T) {
 		}
 	}
 	request := httptest.NewRequest(http.MethodGet, "/plain", nil)
-{{ if eq .Computed.http_router_final "gin" -}}
-	path := redactedPath(request, nil, "", redact.New())
-{{ else -}}
 	path := redactedPath(request, redact.New())
-{{ end -}}
 	if path != "-" {
 		t.Fatalf("unmatched path: %s", path)
 	}
@@ -141,14 +118,6 @@ func TestAccessLogRedactsRejectedChildRoute(t *testing.T) {
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	router.Use(AccessLog(redact.New()), Recoverer())
-	group := router.Group("/private")
-	group.Use(func(c *gin.Context) { c.AbortWithStatus(http.StatusUnauthorized) })
-	group.GET("/reset/:token", func(*gin.Context) { t.Fatal("rejected handler ran") })
-	wantPath := "/private/reset/sec***lue"
-{{ else -}}
 	router := chi.NewRouter()
 	router.Use(AccessLog(redact.New()), Recoverer())
 	child := chi.NewRouter()
@@ -161,7 +130,6 @@ func TestAccessLogRedactsRejectedChildRoute(t *testing.T) {
 		child.ServeHTTP(w, r)
 	}))
 	wantPath := "-"
-{{ end -}}
 	response := httptest.NewRecorder()
 	router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/private/reset/secret-token-value", nil))
 	if response.Code != http.StatusUnauthorized || strings.Contains(output.String(), "secret-token-value") {
@@ -186,9 +154,6 @@ func TestAccessLogAbortedRequest(t *testing.T) {
 		selectStatus, committed bool
 	}{
 		{"before_response", false, false},
-{{ if eq .Computed.http_router_final "gin" -}}
-		{"pending_status", true, false},
-{{ end -}}
 		{"after_response", true, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -196,19 +161,6 @@ func TestAccessLogAbortedRequest(t *testing.T) {
 			previous := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 			t.Cleanup(func() { slog.SetDefault(previous) })
-{{ if eq .Computed.http_router_final "gin" -}}
-			router := gin.New()
-			router.Use(AccessLog(redact.New()), Recoverer())
-			router.GET("/abort", func(c *gin.Context) {
-				if test.selectStatus {
-					c.Status(http.StatusAccepted)
-				}
-				if test.committed {
-					_, _ = c.Writer.Write([]byte("partial"))
-				}
-				panic(http.ErrAbortHandler)
-			})
-{{ else -}}
 			router := chi.NewRouter()
 			router.Use(AccessLog(redact.New()), Recoverer())
 			router.Get("/abort", func(w http.ResponseWriter, _ *http.Request) {
@@ -218,7 +170,6 @@ func TestAccessLogAbortedRequest(t *testing.T) {
 				}
 				panic(http.ErrAbortHandler)
 			})
-{{ end -}}
 			response := httptest.NewRecorder()
 			response.Code = 0
 			var propagated any
@@ -266,15 +217,9 @@ func TestAccessLogAbortedRequest(t *testing.T) {
 }
 
 func TestAccessLogPropagatesUnhandledPanic(t *testing.T) {
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	router.Use(AccessLog(redact.New()))
-	router.GET("/panic", func(*gin.Context) { panic("outside recoverer") })
-{{ else -}}
 	router := chi.NewRouter()
 	router.Use(AccessLog(redact.New()))
 	router.Get("/panic", func(http.ResponseWriter, *http.Request) { panic("outside recoverer") })
-{{ end -}}
 	defer func() {
 		if got := recover(); got != "outside recoverer" {
 			t.Fatalf("panic = %v", got)

@@ -15,7 +15,7 @@ import (
 func TestOptionalOnboardingPersistsAndReenforcesPolicy(t *testing.T) {
 	store := permissionDatabase(t)
 	ctx := t.Context()
-	if _, err := store.DB.ExecContext(ctx, `INSERT INTO t_user (id,username,code,password,status) VALUES (101,'onboarding-user','ONBOARD1','unchanged-password-hash',1)`); err != nil {
+	if _, err := store.DB.Exec(ctx, `INSERT INTO t_user (id,username,code,password,status) VALUES (101,'onboarding-user','ONBOARD1','unchanged-password-hash',1)`); err != nil {
 		t.Fatal(err)
 	}
 	memory := auth.NewMemorySessionStore()
@@ -29,7 +29,7 @@ func TestOptionalOnboardingPersistsAndReenforcesPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := auth.VerificationConfig{TOTPEnabled: true, TOTPEnrollmentOptional: true, Issuer: "onboarding-test", SigningKey: key, LoginTicketTTL: time.Minute, TOTPPeriod: 30 * time.Second, TOTPEnrollmentTTL: time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: time.Minute, RateLimitMaxAttempts: 10}
+	cfg := auth.VerificationConfig{TOTPEnabled: true, TOTPEnrollmentOptional: true, Issuer: "onboarding-test", EncryptionKey: testEncryptionKey, LoginTicketTTL: time.Minute, TOTPPeriod: 30 * time.Second, TOTPEnrollmentTTL: time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: time.Minute, RateLimitMaxAttempts: 10}
 	factor, err := auth.NewVerification(store, nil, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +93,7 @@ func TestOptionalOnboardingPersistsAndReenforcesPolicy(t *testing.T) {
 	}
 	var count, version int64
 	var hash string
-	if err := store.DB.QueryRowContext(ctx, `SELECT login_count,credential_version,password FROM t_user WHERE id=101`).Scan(&count, &version, &hash); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT login_count,credential_version,password FROM t_user WHERE id=101`).Scan(&count, &version, &hash); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 || version != 1 || hash != "unchanged-password-hash" {

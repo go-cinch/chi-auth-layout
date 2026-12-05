@@ -2,13 +2,13 @@ package mailtemplate
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"regexp"
 	"strings"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
@@ -171,7 +171,7 @@ func readRecord(row scanner, content bool) (Record, error) {
 		targets = append(targets, &raw)
 	}
 	err := row.Scan(targets...)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
 	if err == nil && content {
@@ -185,7 +185,7 @@ func (m *Module) Get(ctx context.Context, id int64) (Record, error) {
 	if id <= 0 {
 		return Record{}, ErrInvalid
 	}
-	return readRecord(m.store.SQL(ctx).QueryRowContext(ctx, "SELECT "+recordColumns+", content FROM t_mail_template WHERE id=$1", id), true)
+	return readRecord(m.store.SQL(ctx).QueryRow(ctx, "SELECT "+recordColumns+", content FROM t_mail_template WHERE id=$1", id), true)
 }
 
 func (m *Module) List(ctx context.Context, input ListInput) (Page, error) {
@@ -200,10 +200,10 @@ func (m *Module) List(ctx context.Context, input ListInput) (Page, error) {
 	q := strings.TrimSpace(input.Q)
 	q = strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(q)
 	where := ` FROM t_mail_template WHERE ($1='' OR name ILIKE '%'||$1||'%' OR template_id ILIKE '%'||$1||'%') AND ($2='' OR category=$2)`
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT count(*)"+where, q, input.Category).Scan(&result.T); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT count(*)"+where, q, input.Category).Scan(&result.T); err != nil {
 		return result, err
 	}
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, "SELECT "+recordColumns+where+" ORDER BY id DESC LIMIT $3 OFFSET $4", q, input.Category, s, int64(p-1)*int64(s))
+	rows, err := m.store.SQL(ctx).Query(ctx, "SELECT "+recordColumns+where+" ORDER BY id DESC LIMIT $3 OFFSET $4", q, input.Category, s, int64(p-1)*int64(s))
 	if err != nil {
 		return result, err
 	}
@@ -235,10 +235,10 @@ func (m *Module) Create(ctx context.Context, input CreateInput) (Record, error) 
 	var result Record
 	err = m.store.MutationTx(ctx, func(tx context.Context) error {
 		var insertErr error
-		result, insertErr = readRecord(m.store.SQL(tx).QueryRowContext(tx, "INSERT INTO t_mail_template(template_id,name,category,content) VALUES($1,$2,$3,$4) RETURNING "+recordColumns+",content", input.TemplateID, input.Name, input.Category, raw), true)
+		result, insertErr = readRecord(m.store.SQL(tx).QueryRow(tx, "INSERT INTO t_mail_template(template_id,name,category,content) VALUES($1,$2,$3,$4::jsonb) RETURNING "+recordColumns+",content", input.TemplateID, input.Name, input.Category, string(raw)), true)
 		return insertErr
 	})
-	var duplicate *pq.Error
+	var duplicate *pgconn.PgError
 	if errors.As(err, &duplicate) && duplicate.Code == "23505" {
 		return Record{}, ErrDuplicate
 	}
@@ -262,7 +262,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateInput) (Recor
 	}
 	var result Record
 	err := m.store.MutationTx(ctx, func(tx context.Context) error {
-		current, err := readRecord(m.store.SQL(tx).QueryRowContext(tx, "SELECT "+recordColumns+",content FROM t_mail_template WHERE id=$1 FOR UPDATE", id), true)
+		current, err := readRecord(m.store.SQL(tx).QueryRow(tx, "SELECT "+recordColumns+",content FROM t_mail_template WHERE id=$1 FOR UPDATE", id), true)
 		if err != nil {
 			return err
 		}
@@ -282,7 +282,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateInput) (Recor
 				return err
 			}
 			// Keep the current template identity and immutable publication history.
-			result, err = readRecord(m.store.SQL(tx).QueryRowContext(tx, "UPDATE t_mail_template SET name=$2,category=$3,content=$4,revision=revision+1,has_draft=FALSE,updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint WHERE id=$1 RETURNING "+recordColumns+",content", id, published.Name, published.Category, raw), true)
+			result, err = readRecord(m.store.SQL(tx).QueryRow(tx, "UPDATE t_mail_template SET name=$2,category=$3,content=$4::jsonb,revision=revision+1,has_draft=FALSE,updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint WHERE id=$1 RETURNING "+recordColumns+",content", id, published.Name, published.Category, string(raw)), true)
 			return err
 		}
 		if input.TemplateID != nil {
@@ -305,10 +305,10 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateInput) (Recor
 		if err != nil {
 			return err
 		}
-		result, err = readRecord(m.store.SQL(tx).QueryRowContext(tx, "UPDATE t_mail_template SET name=$2,category=$3,content=$4,template_id=$5,revision=revision+1,has_draft=TRUE,updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint WHERE id=$1 RETURNING "+recordColumns+",content", id, current.Name, current.Category, raw, current.TemplateID), true)
+		result, err = readRecord(m.store.SQL(tx).QueryRow(tx, "UPDATE t_mail_template SET name=$2,category=$3,content=$4::jsonb,template_id=$5,revision=revision+1,has_draft=TRUE,updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint WHERE id=$1 RETURNING "+recordColumns+",content", id, current.Name, current.Category, string(raw), current.TemplateID), true)
 		return err
 	})
-	var duplicate *pq.Error
+	var duplicate *pgconn.PgError
 	if errors.As(err, &duplicate) && duplicate.Code == "23505" {
 		return Record{}, ErrDuplicate
 	}
@@ -323,7 +323,7 @@ func (m *Module) Publish(ctx context.Context, id int64, input PublishInput) (Rec
 	identity, _ := authn.FromContext(ctx)
 	var result Record
 	err := m.store.MutationTx(ctx, func(tx context.Context) error {
-		current, err := readRecord(m.store.SQL(tx).QueryRowContext(tx, "SELECT "+recordColumns+",content FROM t_mail_template WHERE id=$1 FOR UPDATE", id), true)
+		current, err := readRecord(m.store.SQL(tx).QueryRow(tx, "SELECT "+recordColumns+",content FROM t_mail_template WHERE id=$1 FOR UPDATE", id), true)
 		if err != nil {
 			return err
 		}
@@ -341,10 +341,10 @@ func (m *Module) Publish(ctx context.Context, id int64, input PublishInput) (Rec
 		if err != nil {
 			return err
 		}
-		if _, err = m.store.SQL(tx).ExecContext(tx, "INSERT INTO t_mail_template_version(template_pk,version,name,category,content,published_by) VALUES($1,$2,$3,$4,$5,$6)", id, current.PublishedVersion+1, current.Name, current.Category, raw, identity.UserID); err != nil {
+		if _, err = m.store.SQL(tx).Exec(tx, "INSERT INTO t_mail_template_version(template_pk,version,name,category,content,published_by) VALUES($1,$2,$3,$4,$5::jsonb,$6)", id, current.PublishedVersion+1, current.Name, current.Category, string(raw), identity.UserID); err != nil {
 			return err
 		}
-		result, err = readRecord(m.store.SQL(tx).QueryRowContext(tx, "UPDATE t_mail_template SET published_version=published_version+1,revision=revision+1,has_draft=FALSE,updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint WHERE id=$1 RETURNING "+recordColumns+",content", id), true)
+		result, err = readRecord(m.store.SQL(tx).QueryRow(tx, "UPDATE t_mail_template SET published_version=published_version+1,revision=revision+1,has_draft=FALSE,updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp())*1000)::bigint WHERE id=$1 RETURNING "+recordColumns+",content", id), true)
 		return err
 	})
 	return result, err
@@ -355,15 +355,14 @@ func (m *Module) Delete(ctx context.Context, id int64) error {
 		return ErrInvalid
 	}
 	return m.store.MutationTx(ctx, func(tx context.Context) error {
-		result, err := m.store.SQL(tx).ExecContext(tx, "DELETE FROM t_mail_template WHERE id=$1", id)
+		result, err := m.store.SQL(tx).Exec(tx, "DELETE FROM t_mail_template WHERE id=$1", id)
 		if err != nil {
 			return err
 		}
-		count, err := result.RowsAffected()
-		if err == nil && count == 0 {
+		if result.RowsAffected() == 0 {
 			return ErrNotFound
 		}
-		return err
+		return nil
 	})
 }
 
@@ -372,13 +371,13 @@ func (m *Module) Versions(ctx context.Context, id int64) ([]Version, error) {
 		return nil, ErrInvalid
 	}
 	var exists bool
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM t_mail_template WHERE id=$1)", id).Scan(&exists); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT EXISTS(SELECT 1 FROM t_mail_template WHERE id=$1)", id).Scan(&exists); err != nil {
 		return nil, err
 	}
 	if !exists {
 		return nil, ErrNotFound
 	}
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, "SELECT id,created_at,version,name,category,published_by FROM t_mail_template_version WHERE template_pk=$1 ORDER BY version DESC", id)
+	rows, err := m.store.SQL(ctx).Query(ctx, "SELECT id,created_at,version,name,category,published_by FROM t_mail_template_version WHERE template_pk=$1 ORDER BY version DESC", id)
 	if err != nil {
 		return nil, err
 	}
@@ -400,8 +399,8 @@ func (m *Module) GetVersion(ctx context.Context, id, version int64) (Version, er
 	}
 	var result Version
 	var raw []byte
-	err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT id,created_at,version,name,category,published_by,content FROM t_mail_template_version WHERE template_pk=$1 AND version=$2", id, version).Scan(&result.ID, &result.CreatedAt, &result.Version, &result.Name, &result.Category, &result.PublishedBy, &raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, "SELECT id,created_at,version,name,category,published_by,content FROM t_mail_template_version WHERE template_pk=$1 AND version=$2", id, version).Scan(&result.ID, &result.CreatedAt, &result.Version, &result.Name, &result.Category, &result.PublishedBy, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return result, ErrNotFound
 	}
 	if err == nil {

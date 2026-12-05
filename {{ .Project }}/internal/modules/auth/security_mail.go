@@ -2,16 +2,15 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"path"
 	"strings"
 	"time"
-	"{{ .Computed.module_name_final }}/internal/modules/action"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"{{ .Computed.module_name_final }}/internal/modules/action"
 )
 
 type AlertTier struct {
@@ -35,11 +34,11 @@ func (e *EmailCodes) recordSensitiveOperation(tx context.Context, userID int64, 
 	}
 	conn := e.store.SQL(tx)
 	// Order each actor's events by commit, with no contention between different users.
-	if _, err := conn.ExecContext(tx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 75016))`, fmt.Sprint(userID)); err != nil {
+	if _, err := conn.Exec(tx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 75016))`, fmt.Sprint(userID)); err != nil {
 		return err
 	}
 	kind, permissionRelated := sensitiveOperationCategory(operation)
-	_, err := conn.ExecContext(tx, `INSERT INTO t_sensitive_operation(user_id,operation_kind,permission_related) VALUES($1,$2,$3)`, userID, kind, permissionRelated || action.IsPermissionMutation(tx))
+	_, err := conn.Exec(tx, `INSERT INTO t_sensitive_operation(user_id,operation_kind,permission_related) VALUES($1,$2,$3)`, userID, kind, permissionRelated || action.IsPermissionMutation(tx))
 	return err
 }
 
@@ -53,7 +52,7 @@ func (m *Module) enrollmentNotice(ctx context.Context, uid int64) error {
 	if err != nil {
 		return err
 	}
-	_, err = m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_auth_email_code
+	_, err = m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_auth_email_code
         (verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts)
         SELECT $1,'',CASE WHEN totp_recovery_pending THEN 'totp_rebound' ELSE 'totp_bound' END,'',id,email,credential_version,'',$2,0
         FROM t_user WHERE id=$3 AND email IS NOT NULL AND email_verified_at IS NOT NULL`, id, time.Now().Add(24*time.Hour).UnixMilli(), uid)
@@ -68,7 +67,7 @@ func (e *EmailCodes) unlinkNotice(ctx context.Context, uid, version int64, addre
 	if err != nil {
 		return err
 	}
-	_, err = e.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_auth_email_code
+	_, err = e.store.SQL(ctx).Exec(ctx, `INSERT INTO t_auth_email_code
         (verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts)
         VALUES ($1,'','unlink_notice','',$2,$3,$4,'',$5,0)`, id, uid, address, version, time.Now().Add(24*time.Hour).UnixMilli())
 	if err != nil {
@@ -81,12 +80,16 @@ func (e *EmailCodes) unlinkNotice(ctx context.Context, uid, version int64, addre
 // verified persisted address. Workers cannot send it before that transaction commits.
 func (e *EmailCodes) emailLinkedNotice(ctx context.Context, uid int64) error {
 	id, err := randomSessionValue()
-	if err != nil { return err }
-	_, err = e.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_auth_email_code
+	if err != nil {
+		return err
+	}
+	_, err = e.store.SQL(ctx).Exec(ctx, `INSERT INTO t_auth_email_code
         (verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts)
         SELECT $1,'','email_linked','',id,email,credential_version,'',$2,0
         FROM t_user WHERE id=$3 AND email IS NOT NULL AND email_verified_at IS NOT NULL`, id, time.Now().Add(24*time.Hour).UnixMilli(), uid)
-	if err != nil { return err }
+	if err != nil {
+		return err
+	}
 	return e.sealEmail(ctx, id)
 }
 
@@ -105,13 +108,13 @@ func (e *EmailCodes) ScanSensitiveOperations(ctx context.Context) error {
 	return e.store.Tx(ctx, func(tx context.Context) error {
 		db := e.store.SQL(tx)
 		var acquired bool
-		if err := db.QueryRowContext(tx, `SELECT pg_try_advisory_xact_lock(1735290211, 4)`).Scan(&acquired); err != nil || !acquired {
+		if err := db.QueryRow(tx, `SELECT pg_try_advisory_xact_lock(1735290211, 4)`).Scan(&acquired); err != nil || !acquired {
 			return err
 		}
 		var scanID int64
-		err := db.QueryRowContext(tx, `INSERT INTO t_sensitive_scan(slot) VALUES (floor(extract(epoch FROM statement_timestamp())/600)::bigint)
+		err := db.QueryRow(tx, `INSERT INTO t_sensitive_scan(slot) VALUES (floor(extract(epoch FROM statement_timestamp())/600)::bigint)
             ON CONFLICT(slot) DO NOTHING RETURNING id`).Scan(&scanID)
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
@@ -121,7 +124,7 @@ func (e *EmailCodes) ScanSensitiveOperations(ctx context.Context) error {
 		// The ID cutoff separately orders events sharing the same millisecond.
 		// Stop counting after threshold+1 even for a large burst. Count == threshold is a new crossing. While a higher tier is active,
 		// a lower crossing is suppressed. ID breaks timestamp ties for bursts.
-		rows, err := db.QueryContext(tx, `WITH pending AS (
+		rows, err := db.Query(tx, `WITH pending AS (
             UPDATE t_sensitive_operation SET scan_id=$1,updated_at=floor(extract(epoch FROM statement_timestamp())*1000)::bigint
             WHERE scan_id IS NULL RETURNING id,user_id,created_at
         ), tiers AS (SELECT * FROM unnest($2::bigint[], $3::bigint[]) WITH ORDINALITY AS t(ms,minimum,rank)),
@@ -163,7 +166,7 @@ func (e *EmailCodes) ScanSensitiveOperations(ctx context.Context) error {
             WHERE h.user_id=x.user_id AND h.created_at>=x.ended_at-x.ms AND h.created_at<x.ended_at
                 AND (h.created_at,h.id)<=(x.ended_at-1,x.end_id)
         ) summary
-        WHERE u.email_verified_at IS NOT NULL AND u.email IS NOT NULL RETURNING verification_id`, scanID, pq.Array(windows), pq.Array(counts))
+        WHERE u.email_verified_at IS NOT NULL AND u.email IS NOT NULL RETURNING verification_id`, scanID, windows, counts)
 		if err != nil {
 			return err
 		}
@@ -186,7 +189,7 @@ func (e *EmailCodes) ScanSensitiveOperations(ctx context.Context) error {
 				return err
 			}
 		}
-		_, err = db.ExecContext(tx, `DELETE FROM t_sensitive_operation WHERE scan_id IS NOT NULL AND created_at <
+		_, err = db.Exec(tx, `DELETE FROM t_sensitive_operation WHERE scan_id IS NOT NULL AND created_at <
             LEAST(floor(extract(epoch FROM statement_timestamp())*1000)::bigint,
                   COALESCE((SELECT min(created_at) FROM t_sensitive_operation WHERE scan_id IS NULL),9223372036854775807))-$1`, windows[len(windows)-1])
 		return err

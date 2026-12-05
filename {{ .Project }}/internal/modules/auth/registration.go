@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/lib/pq"
 	"strconv"
 	"strings"
+
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/code"
@@ -50,7 +51,7 @@ func (m *Module) Register(ctx context.Context, input RegisterInput) error {
 		if err != nil {
 			return err
 		}
-		if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT nextval('t_user_id_seq')`).Scan(&id); err != nil {
+		if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT nextval('t_user_id_seq')`).Scan(&id); err != nil {
 			return fmt.Errorf("allocate registered user id: %w", err)
 		}
 		// Broadcast eligibility compares this timestamp with database publication time.
@@ -59,19 +60,16 @@ func (m *Module) Register(ctx context.Context, input RegisterInput) error {
 			if err != nil {
 				return fmt.Errorf("create registered user code: %w", err)
 			}
-			result, err := m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, action, username, code, password, status, wrong) VALUES ($1, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, NULL, $5, $2, $3, $4, 0, 0) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
+			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, action, username, code, password, status, wrong) VALUES ($1, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, NULL, $5, $2, $3, $4, 0, 0) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
 				id, input.Username, userCode, string(passwordHash), strings.Join(codes, ","))
 			if err != nil {
-				var postgresError *pq.Error
-				if errors.As(err, &postgresError) && postgresError.Code == "23505" && (postgresError.Constraint == "uk_user_username" || postgresError.Constraint == "uk_user_login_alias") {
+				var postgresError *pgconn.PgError
+				if errors.As(err, &postgresError) && postgresError.Code == "23505" && (postgresError.ConstraintName == "uk_user_username" || postgresError.ConstraintName == "uk_user_login_alias") {
 					return ErrUsernameExists
 				}
 				return fmt.Errorf("create registered user: %w", err)
 			}
-			inserted, err := result.RowsAffected()
-			if err != nil {
-				return fmt.Errorf("create registered user result: %w", err)
-			}
+			inserted := result.RowsAffected()
 			if inserted == 1 {
 				return nil
 			}
@@ -95,7 +93,7 @@ func (m *Module) UsernameAvailability(ctx context.Context, username string) (*Us
 	if m.emailCodes != nil {
 		query = `SELECT EXISTS(SELECT 1 FROM t_user WHERE username = $1 OR email = LOWER(TRIM($1)))`
 	}
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, query, username).Scan(&exists); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query, username).Scan(&exists); err != nil {
 		return nil, fmt.Errorf("check username availability: %w", err)
 	}
 	return &UsernameAvailability{Available: !exists}, nil

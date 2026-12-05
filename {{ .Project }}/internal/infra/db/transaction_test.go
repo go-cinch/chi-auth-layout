@@ -2,23 +2,23 @@ package db
 
 import (
 	"context"
-	"database/sql"
-	"database/sql/driver"
 	"errors"
 	"io"
-	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestTransactions(t *testing.T) {
 	state := &transactionState{}
-	store := &Store{DB: openTransactionDB(t, state)}
+	store := &Store{DB: &transactionPool{state: state}}
 	if store.SQL(t.Context()) != store.DB {
 		t.Fatal("SQL() did not return the database")
 	}
 	if err := store.Tx(t.Context(), func(ctx context.Context) error {
-		if _, ok := store.SQL(ctx).(*sql.Tx); !ok {
+		if _, ok := store.SQL(ctx).(pgx.Tx); !ok {
 			t.Fatal("SQL() did not return the transaction")
 		}
 		return nil
@@ -35,15 +35,15 @@ func TestTransactions(t *testing.T) {
 	if state.rollbacks != 1 {
 		t.Fatalf("rollbacks = %d", state.rollbacks)
 	}
-	rollbackStore := &Store{DB: openTransactionDB(t, &transactionState{rollbackErr: errors.New("rollback failed")})}
+	rollbackStore := &Store{DB: &transactionPool{state: &transactionState{rollbackErr: errors.New("rollback failed")}}}
 	if err := rollbackStore.Tx(t.Context(), func(context.Context) error { return handlerErr }); err == nil || !strings.Contains(err.Error(), "rollback failed") {
 		t.Fatalf("rollback error = %v", err)
 	}
-	beginStore := &Store{DB: openTransactionDB(t, &transactionState{beginErr: errors.New("begin failed")})}
+	beginStore := &Store{DB: &transactionPool{state: &transactionState{beginErr: errors.New("begin failed")}}}
 	if err := beginStore.Tx(t.Context(), func(context.Context) error { return nil }); err == nil {
 		t.Fatal("begin error was ignored")
 	}
-	commitStore := &Store{DB: openTransactionDB(t, &transactionState{commitErr: errors.New("commit failed")})}
+	commitStore := &Store{DB: &transactionPool{state: &transactionState{commitErr: errors.New("commit failed")}}}
 	if err := commitStore.Tx(t.Context(), func(context.Context) error { return nil }); err == nil {
 		t.Fatal("commit error was ignored")
 	}
@@ -59,7 +59,7 @@ func TestTransactionPanicRollsBack(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			state := &transactionState{rollbackErr: tc.rollbackErr}
-			store := &Store{DB: openTransactionDB(t, state)}
+			store := &Store{DB: &transactionPool{state: state}}
 			panicValue := errors.New("handler panicked")
 			var recovered any
 			func() {
@@ -74,60 +74,72 @@ func TestTransactionPanicRollsBack(t *testing.T) {
 			if state.rollbacks != 1 || state.commits != 0 {
 				t.Fatalf("rollbacks = %d, commits = %d; want 1, 0", state.rollbacks, state.commits)
 			}
-			if inUse := store.DB.Stats().InUse; inUse != 0 {
-				t.Fatalf("connections still in use after panic = %d", inUse)
+			if state.inUse != 0 {
+				t.Fatalf("connections still in use after panic = %d", state.inUse)
 			}
 		})
 	}
 }
 
-type transactionDriver struct{ state *transactionState }
 type transactionState struct {
 	beginErr    error
 	commitErr   error
 	rollbackErr error
 	commits     int
 	rollbacks   int
-}
-type transactionConn struct{ state *transactionState }
-type transactionTx struct{ state *transactionState }
-
-func (d transactionDriver) Open(string) (driver.Conn, error) {
-	return &transactionConn{state: d.state}, nil
+	inUse       int
 }
 
-func (*transactionConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not supported") }
-
-func (*transactionConn) Close() error { return nil }
-
-func (c *transactionConn) Begin() (driver.Tx, error) { return c.begin() }
-
-func (c *transactionConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
-	return c.begin()
+type transactionPool struct {
+	state *transactionState
 }
 
-func (c *transactionConn) begin() (driver.Tx, error) {
-	if c.state.beginErr != nil {
-		return nil, c.state.beginErr
+type transactionTx struct {
+	pgx.Tx
+	state  *transactionState
+	closed bool
+}
+
+func (p *transactionPool) Begin(context.Context) (pgx.Tx, error) {
+	if p.state.beginErr != nil {
+		return nil, p.state.beginErr
 	}
-	return &transactionTx{state: c.state}, nil
+	p.state.inUse++
+	return &transactionTx{state: p.state}, nil
 }
 
-func (tx *transactionTx) Commit() error { tx.state.commits++; return tx.state.commitErr }
+func (*transactionPool) Exec(context.Context, string, ...any) (pgconn.CommandTag, error) {
+	return pgconn.CommandTag{}, nil
+}
 
-func (tx *transactionTx) Rollback() error { tx.state.rollbacks++; return tx.state.rollbackErr }
+func (*transactionPool) Query(context.Context, string, ...any) (pgx.Rows, error) {
+	return nil, nil
+}
 
-var transactionDriverSequence int
+func (*transactionPool) QueryRow(context.Context, string, ...any) pgx.Row {
+	return nil
+}
 
-func openTransactionDB(t *testing.T, state *transactionState) *sql.DB {
-	t.Helper()
-	transactionDriverSequence++
-	name := "chi-layout-transaction-" + strconv.Itoa(transactionDriverSequence)
-	sql.Register(name, transactionDriver{state: state})
-	database, err := sql.Open(name, "")
-	if err != nil {
-		t.Fatal(err)
+func (*transactionPool) Ping(context.Context) error { return nil }
+
+func (*transactionPool) Close() {}
+
+func (tx *transactionTx) Commit(context.Context) error {
+	if tx.closed {
+		return pgx.ErrTxClosed
 	}
-	t.Cleanup(func() { _ = database.Close() })
-	return database
+	tx.closed = true
+	tx.state.inUse--
+	tx.state.commits++
+	return tx.state.commitErr
+}
+
+func (tx *transactionTx) Rollback(context.Context) error {
+	if tx.closed {
+		return pgx.ErrTxClosed
+	}
+	tx.closed = true
+	tx.state.inUse--
+	tx.state.rollbacks++
+	return tx.state.rollbackErr
 }

@@ -4,9 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/lib/pq"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
@@ -20,7 +21,7 @@ func TestActionBuiltinOperationConstraintPostgres(t *testing.T) {
 		if builtinJSON != "" {
 			config = `{"ui":[],"endpoints":[],"builtin":` + builtinJSON + `}`
 		}
-		_, err := store.DB.ExecContext(t.Context(), `INSERT INTO t_action(action_group,code,word,config) VALUES($1,$2,$3,$4)`, scope+":system:access", fmt.Sprintf("BILT%04d", len(scope)), scope+":"+operation+":system:access", config)
+		_, err := store.DB.Exec(t.Context(), `INSERT INTO t_action(action_group,code,word,config) VALUES($1,$2,$3,$4)`, scope+":system:access", fmt.Sprintf("BILT%04d", len(scope)), scope+":"+operation+":system:access", config)
 		return err
 	}
 	for index, test := range []struct {
@@ -49,8 +50,8 @@ func TestActionBuiltinOperationConstraintPostgres(t *testing.T) {
 				}
 				return
 			}
-			var constraint *pq.Error
-			if !errors.As(err, &constraint) || constraint.Code != "23514" || constraint.Constraint != "ck_action_builtin" {
+			var constraint *pgconn.PgError
+			if !errors.As(err, &constraint) || constraint.Code != "23514" || constraint.ConstraintName != "ck_action_builtin" {
 				t.Fatalf("expected builtin constraint rejection, got %v", err)
 			}
 		})
@@ -80,7 +81,7 @@ func TestUpdateBuiltinAllPreservesStoredMarkerPostgres(t *testing.T) {
 		t.Fatal("read expansion or name update missing", value)
 	}
 	var raw []byte
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT config FROM t_action WHERE id=1`).Scan(&raw); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT config FROM t_action WHERE id=1`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	var config action.Config

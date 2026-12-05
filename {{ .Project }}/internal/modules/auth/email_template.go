@@ -15,7 +15,7 @@ type EmailTemplateRenderer interface {
 }
 
 type EmailTemplateIDs struct {
-	EmailLinked string
+	EmailLinked                                                                                                                                                                                    string
 	SignInCode, EmailBindingCode, SensitiveOperationCode, AuthenticatorResetCode, ConfirmEmailUnlinking, EmailUnlinked, AuthenticatorLinked, AuthenticatorRelinked, SensitiveOperationNotification string
 }
 
@@ -79,20 +79,29 @@ func (e *EmailCodes) deliveryMessage(ctx context.Context, id string, job emailAt
 
 // Use recipient-facing units rather than Go's duration notation in email copy.
 func emailAuthorizationDuration(duration time.Duration, language string) string {
-	if duration < time.Second { return duration.String() }
+	if duration < time.Second {
+		return duration.String()
+	}
 	seconds := int64((duration + time.Second - 1) / time.Second)
-	units := []struct { seconds int64; zh, en string }{
+	units := []struct {
+		seconds int64
+		zh, en  string
+	}{
 		{3600, "小时", "hour"}, {60, "分钟", "minute"}, {1, "秒", "second"},
 	}
 	parts := make([]string, 0, 3)
 	for _, unit := range units {
 		count := seconds / unit.seconds
 		seconds %= unit.seconds
-		if count == 0 { continue }
+		if count == 0 {
+			continue
+		}
 		label := unit.zh
 		if language == "en-US" {
 			label = unit.en
-			if count != 1 { label += "s" }
+			if count != 1 {
+				label += "s"
+			}
 		}
 		parts = append(parts, strconv.FormatInt(count, 10)+" "+label)
 	}

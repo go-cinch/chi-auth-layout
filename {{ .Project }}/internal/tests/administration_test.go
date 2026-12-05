@@ -21,14 +21,14 @@ func TestPermissionAdministrationPostgres(t *testing.T) {
 	localizer := testLocalization(t, store)
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.SQL(t.Context()).ExecContext(t.Context(), query, args...); err != nil {
+		if _, err := store.SQL(t.Context()).Exec(t.Context(), query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	code := func(word string) string {
 		t.Helper()
 		var value string
-		if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT code FROM t_action WHERE word=$1`, word).Scan(&value); err != nil {
+		if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT code FROM t_action WHERE word=$1`, word).Scan(&value); err != nil {
 			t.Fatal(err)
 		}
 		return value
@@ -43,7 +43,7 @@ func TestPermissionAdministrationPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	token, _, err := manager.Issue(identity)
@@ -138,7 +138,7 @@ func TestPermissionAdministrationPostgres(t *testing.T) {
 	for _, targetCode := range []string{allCode, grantCode, code("admin:default:system:default")} {
 		var id int64
 		var group string
-		if err := store.SQL(ctx).QueryRowContext(ctx, `SELECT id,action_group FROM t_action WHERE code=$1`, targetCode).Scan(&id, &group); err != nil {
+		if err := store.SQL(ctx).QueryRow(ctx, `SELECT id,action_group FROM t_action WHERE code=$1`, targetCode).Scan(&id, &group); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := actions.Update(ctx, id, action.UpdateActionInput{Group: &group}); err != nil {
@@ -168,15 +168,15 @@ func TestPermissionAdministrationPostgres(t *testing.T) {
 	}
 	assign("PARTIAL1")
 	exec(`UPDATE t_user SET action='' WHERE id=3`)
-	blocker, err := store.DB.BeginTx(t.Context(), nil)
+	blocker, err := store.DB.Begin(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer blocker.Rollback()
-	if _, err := blocker.ExecContext(t.Context(), `SELECT pg_advisory_xact_lock(73482301991337)`); err != nil {
+	defer func() { _ = blocker.Rollback(context.Background()) }()
+	if _, err := blocker.Exec(t.Context(), `SELECT pg_advisory_xact_lock(73482301991337)`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := blocker.ExecContext(t.Context(), `UPDATE t_user SET action='' WHERE id=2`); err != nil {
+	if _, err := blocker.Exec(t.Context(), `UPDATE t_user SET action='' WHERE id=2`); err != nil {
 		t.Fatal(err)
 	}
 	queued, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -188,14 +188,14 @@ func TestPermissionAdministrationPostgres(t *testing.T) {
 		t.Fatalf("mutation escaped permission lock: %v", err)
 	case <-time.After(50 * time.Millisecond):
 	}
-	if err := blocker.Commit(); err != nil {
+	if err := blocker.Commit(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if err := <-done; !errors.Is(err, authn.ErrPermissionGrantRequired) {
 		t.Fatalf("revoked permission reused: %v", err)
 	}
 	var assigned string
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), `SELECT action FROM t_user WHERE id=3`).Scan(&assigned); err != nil || assigned != "" {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), `SELECT action FROM t_user WHERE id=3`).Scan(&assigned); err != nil || assigned != "" {
 		t.Fatalf("denied assignment persisted: %q %v", assigned, err)
 	}
 }

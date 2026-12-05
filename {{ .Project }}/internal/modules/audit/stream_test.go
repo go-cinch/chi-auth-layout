@@ -2,11 +2,15 @@ package audit
 
 import (
 	"context"
-	"database/sql/driver"
 	"errors"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
+{{- if .Computed.enable_trace_final }}
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+{{- end }}
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
@@ -18,18 +22,18 @@ func TestDeliveryRetriesWholeTransaction(t *testing.T) {
 			name = "last retry commits"
 		}
 		t.Run(name, func(t *testing.T) {
-			database, mock, err := sqlmock.New()
+			mock, err := pgxmock.NewPool()
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer database.Close()
-			m := Module{store: &db.Store{DB: database}, settings: config.DefaultAudit()}
+			defer mock.Close()
+			m := Module{store: &db.Store{DB: mock}, settings: config.DefaultAudit()}
 			for attempt := 1; attempt <= 4; attempt++ {
 				mock.ExpectBegin()
-				mock.ExpectExec("INSERT INTO t_audit_event").WillReturnResult(driver.RowsAffected(1))
-				second := mock.ExpectExec("INSERT INTO t_audit_event")
+				mock.ExpectExec("INSERT INTO t_audit_event").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+				second := mock.ExpectExec("INSERT INTO t_audit_event").WithArgs(anySQLArgs{})
 				if recover && attempt == 4 {
-					second.WillReturnResult(driver.RowsAffected(1))
+					second.WillReturnResult(pgxmock.NewResult("EXEC", 1))
 					mock.ExpectCommit()
 				} else {
 					second.WillReturnError(errors.New("write interrupted"))
@@ -58,3 +62,48 @@ func TestInvalidOrCanceledDelivery(t *testing.T) {
 		t.Fatal("canceled wait did not stop")
 	}
 }
+{{- if .Computed.enable_trace_final }}
+
+func TestPersistDeliveryRecordsConsumerSpan(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		_ = provider.Shutdown(context.Background())
+	})
+
+	mock, err := pgxmock.NewPool()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mock.Close()
+	mock.ExpectBegin()
+	mock.ExpectExec("INSERT INTO t_audit_event").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectCommit()
+
+	m := Module{store: &db.Store{DB: mock}, settings: config.DefaultAudit()}
+	const traceID = "0123456789abcdef0123456789abcdef"
+	fields := map[string]any{"event": `{"kind":"login","status":200,"trace_id":"` + traceID + `"}`, "delivery_id": "id-1"}
+	if err := m.persistDelivery(t.Context(), fields); err != nil {
+		t.Fatal(err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+	ended := recorder.Ended()
+	if len(ended) != 1 || ended[0].Name() != "audit.persist_delivery" {
+		t.Fatalf("ended spans = %#v", ended)
+	}
+	var sawTraceAttr bool
+	for _, attr := range ended[0].Attributes() {
+		if string(attr.Key) == "audit.trace_id" && attr.Value.AsString() == traceID {
+			sawTraceAttr = true
+		}
+	}
+	if !sawTraceAttr {
+		t.Fatalf("audit.trace_id missing in %#v", ended[0].Attributes())
+	}
+}
+{{- end }}

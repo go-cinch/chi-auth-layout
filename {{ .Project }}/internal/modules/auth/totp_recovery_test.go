@@ -2,14 +2,14 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jackc/pgx/v5"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -50,13 +50,13 @@ func (s recoverySessionFailure) Create(context.Context, string, string, time.Tim
 	return s.err
 }
 
-func expectRecoveryMutation(mock sqlmock.Sqlmock, loginCount int64) {
+func expectRecoveryMutation(mock pgxmock.PgxPoolIface, loginCount int64) {
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT credential_version, status, login_count").WithArgs(int64(3), "EXP78RGH").WillReturnRows(sqlmock.NewRows([]string{"version", "status", "login_count"}).AddRow(int64(1), userStatusActive, loginCount))
-	mock.ExpectQuery("SELECT recovery.id").WithArgs(int64(3), recoveryDigest("recovery-code")).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
-	mock.ExpectExec("DELETE FROM t_user_recovery_code").WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 10))
-	mock.ExpectExec("DELETE FROM t_user_totp").WithArgs(int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE t_user SET credential_version").WithArgs(sqlmock.AnyArg(), int64(3),true).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT credential_version, status, login_count").WithArgs(int64(3), "EXP78RGH").WillReturnRows(pgxmock.NewRows([]string{"version", "status", "login_count"}).AddRow(int64(1), userStatusActive, loginCount))
+	mock.ExpectQuery("SELECT recovery.id").WithArgs(int64(3), recoveryDigest("recovery-code")).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(7))
+	mock.ExpectExec("DELETE FROM t_user_recovery_code").WithArgs(int64(3)).WillReturnResult(pgxmock.NewResult("EXEC", 10))
+	mock.ExpectExec("DELETE FROM t_user_totp").WithArgs(int64(3)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("UPDATE t_user SET credential_version").WithArgs(pgxmock.AnyArg(), int64(3), true).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 }
 
@@ -116,10 +116,10 @@ func TestRecoverTOTPLoginFailuresRollback(t *testing.T) {
 				t.Fatal(err)
 			}
 			mock.ExpectBegin()
-			query := mock.ExpectQuery("SELECT credential_version, status, login_count")
+			query := mock.ExpectQuery("SELECT credential_version, status, login_count").WithArgs(anySQLArgs{})
 			switch stage {
 			case "missing_user":
-				query.WillReturnError(sql.ErrNoRows)
+				query.WillReturnError(pgx.ErrNoRows)
 			case "user_query":
 				query.WillReturnError(failure)
 			default:
@@ -130,17 +130,17 @@ func TestRecoverTOTPLoginFailuresRollback(t *testing.T) {
 				if stage == "locked" {
 					status = userStatusLocked
 				}
-				query.WillReturnRows(sqlmock.NewRows([]string{"version", "status", "login_count"}).AddRow(version, status, 0))
+				query.WillReturnRows(pgxmock.NewRows([]string{"version", "status", "login_count"}).AddRow(version, status, 0))
 			}
 			if stage != "missing_user" && stage != "user_query" && stage != "stale" && stage != "locked" {
-				query = mock.ExpectQuery("SELECT recovery.id")
+				query = mock.ExpectQuery("SELECT recovery.id").WithArgs(anySQLArgs{})
 				switch stage {
 				case "invalid_code":
-					query.WillReturnError(sql.ErrNoRows)
+					query.WillReturnError(pgx.ErrNoRows)
 				case "code_query":
 					query.WillReturnError(failure)
 				default:
-					query.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
+					query.WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(7))
 				}
 				if stage == "ticket_take" {
 					m.verification.state = recoveryFailureState{VerificationStateStore: state, takeError: failure}
@@ -149,12 +149,12 @@ func TestRecoverTOTPLoginFailuresRollback(t *testing.T) {
 					statements := []string{"DELETE FROM t_user_recovery_code", "DELETE FROM t_user_totp", "UPDATE t_user SET credential_version"}
 					stages := []string{"delete_codes", "delete_factor", "version"}
 					for i, statement := range statements {
-						exec := mock.ExpectExec(statement)
+						exec := mock.ExpectExec(statement).WithArgs(anySQLArgs{})
 						if stage == stages[i] {
 							exec.WillReturnError(failure)
 							break
 						}
-						exec.WillReturnResult(sqlmock.NewResult(0, 1))
+						exec.WillReturnResult(pgxmock.NewResult("EXEC", 1))
 					}
 					if stage == "session" || stage == "grant" || stage == "commit" {
 						if stage == "session" {

@@ -32,7 +32,7 @@ func TestThousandMemberGroup(t *testing.T) {
 		`INSERT INTO t_user (id,username,code,password,status) SELECT i, 'member_'||i, 'M'||lpad(i::text,7,'0'), 'test',1 FROM generate_series(1001,2002) i`,
 		`INSERT INTO t_user_user_group_relation (user_group_id,user_id) SELECT 101,i FROM generate_series(1001,2000) i`,
 	} {
-		if _, err := store.DB.ExecContext(ctx, query); err != nil {
+		if _, err := store.DB.Exec(ctx, query); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -102,14 +102,14 @@ func TestThousandMemberGroup(t *testing.T) {
 		t.Fatalf("%+v %v", updated, err)
 	}
 	var count int
-	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t_user_user_group_relation WHERE user_group_id=101 AND user_id IN (2001,2002)`).Scan(&count); err != nil || count != 2 {
+	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_user_user_group_relation WHERE user_group_id=101 AND user_id IN (2001,2002)`).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("concurrent membership: %d %v", count, err)
 	}
 	add, remove := []int64{999999}, []int64{1003}
 	if _, err := groups.Update(ctx, 101, usergroup.UpdateUserGroupInput{AddUserIDs: &add, RemoveUserIDs: &remove}, "member_count"); err == nil {
 		t.Fatal("missing user accepted")
 	}
-	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t_user_user_group_relation WHERE user_group_id=101 AND user_id=1003`).Scan(&count); err != nil || count != 1 {
+	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_user_user_group_relation WHERE user_group_id=101 AND user_id=1003`).Scan(&count); err != nil || count != 1 {
 		t.Fatal(fmt.Sprintf("rollback: %d %v", count, err))
 	}
 	legacy, err := groups.Get(ctx, 101)
@@ -122,11 +122,11 @@ func TestGroupMemberPermissions(t *testing.T) {
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
 	_ = localizer
-	if _, err := store.DB.ExecContext(t.Context(), `UPDATE t_user SET role_id=NULL,action=(SELECT code FROM t_action WHERE word='admin:read:system:user-group'),login_count=1 WHERE id=2`); err != nil {
+	if _, err := store.DB.Exec(t.Context(), `UPDATE t_user SET role_id=NULL,action=(SELECT code FROM t_action WHERE word='admin:read:system:user-group'),login_count=1 WHERE id=2`); err != nil {
 		t.Fatal(err)
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	memorySessions := auth.NewMemorySessionStore()

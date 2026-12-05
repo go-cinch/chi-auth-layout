@@ -32,7 +32,7 @@ func (m *Module) Summary(ctx context.Context, fields ...string) (*report.Managem
 		from = ""
 	}
 	query := projection.SQL(from)
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, query).Scan(projection.Targets...); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query).Scan(projection.Targets...); err != nil {
 		return nil, fmt.Errorf("summarize usergroup: %w", err)
 	}
 	value.Counts["with_permissions"] = withPermissions

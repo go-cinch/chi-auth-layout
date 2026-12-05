@@ -20,8 +20,8 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
-	"{{ .Computed.module_name_final }}/internal/modules/auth"
 	"{{ .Computed.module_name_final }}/internal/modules/audit"
+	"{{ .Computed.module_name_final }}/internal/modules/auth"
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
 	"{{ .Computed.module_name_final }}/internal/modules/role"
 	"{{ .Computed.module_name_final }}/internal/modules/user"
@@ -31,7 +31,7 @@ type emailSink struct {
 	mu                           sync.Mutex
 	code                         string
 	unlinkRecipient, unlinkToken string
-	linkedRecipient, linkedBody string
+	linkedRecipient, linkedBody  string
 	sent                         int
 }
 
@@ -39,8 +39,12 @@ func (*emailSink) Ready() bool { return true }
 func (s *emailSink) SendHTML(_ context.Context, recipient, subject string, body, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if code := regexp.MustCompile(`[0-9]{6}`).FindString(body); code != "" { s.code = code }
-	if strings.Contains(subject, "邮箱已绑定") || strings.Contains(subject, "Email linked") { s.linkedRecipient, s.linkedBody = recipient, body }
+	if code := regexp.MustCompile(`[0-9]{6}`).FindString(body); code != "" {
+		s.code = code
+	}
+	if strings.Contains(subject, "邮箱已绑定") || strings.Contains(subject, "Email linked") {
+		s.linkedRecipient, s.linkedBody = recipient, body
+	}
 	if _, fragment, ok := strings.Cut(body, "#token="); ok {
 		s.unlinkRecipient = recipient
 		s.unlinkToken, _, _ = strings.Cut(fragment, "\n")
@@ -56,7 +60,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	localizer := testLocalization(t, store)
 	mustExec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -87,17 +91,23 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	}
 	module.SetEmailCodes(codes)
 
-    stopWorkers, err := codes.StartWorkers(t.Context())
-    if err != nil { t.Fatal(err) }
-    t.Cleanup(stopWorkers)
+	stopWorkers, err := codes.StartWorkers(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stopWorkers)
 	waitDelivered := func(id string) {
 		t.Helper()
-		deadline := time.Now().Add(5*time.Second)
+		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			var delivered bool
-			if err := store.DB.QueryRowContext(ctx, `SELECT delivered FROM t_auth_email_code WHERE verification_id=$1`, id).Scan(&delivered); err != nil { t.Fatal(err) }
-			if delivered { return }
-			time.Sleep(5*time.Millisecond)
+			if err := store.DB.QueryRow(ctx, `SELECT delivered FROM t_auth_email_code WHERE verification_id=$1`, id).Scan(&delivered); err != nil {
+				t.Fatal(err)
+			}
+			if delivered {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
 		}
 		t.Fatal("SMTP worker did not deliver ticket")
 	}
@@ -225,35 +235,53 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	}
 
 	var noticeID, noticeRecipient string
-	if err := store.DB.QueryRowContext(ctx, `SELECT verification_id,recipient FROM t_auth_email_code WHERE purpose='email_linked' AND user_id=102`).Scan(&noticeID,&noticeRecipient); err != nil { t.Fatal(err) }
-	if noticeRecipient != "bound@example.com" { t.Fatal("notice sent to an address other than the newly bound mailbox") }
+	if err := store.DB.QueryRow(ctx, `SELECT verification_id,recipient FROM t_auth_email_code WHERE purpose='email_linked' AND user_id=102`).Scan(&noticeID, &noticeRecipient); err != nil {
+		t.Fatal(err)
+	}
+	if noticeRecipient != "bound@example.com" {
+		t.Fatal("notice sent to an address other than the newly bound mailbox")
+	}
 	waitDelivered(noticeID)
 	sink.mu.Lock()
 	linkedRecipient, linkedBody := sink.linkedRecipient, sink.linkedBody
 	sink.mu.Unlock()
-	if linkedRecipient != noticeRecipient || !strings.Contains(linkedBody,"un***") || strings.Contains(linkedBody,"unboundtester") { t.Fatal("binding notice recipient or account masking incorrect") }
-	if _, err := module.BindEmail(authCtx, auth.EmailBindInput{Email:"bound@example.com", BrowserUUID:"c6eefc2b-1e8d-4446-9f69-3f2bd62d8a75", VerificationID:state.VerificationID, VerificationCode:sink.latest()}); err == nil { t.Fatal("replayed binding succeeded") }
+	if linkedRecipient != noticeRecipient || !strings.Contains(linkedBody, "un***") || strings.Contains(linkedBody, "unboundtester") {
+		t.Fatal("binding notice recipient or account masking incorrect")
+	}
+	if _, err := module.BindEmail(authCtx, auth.EmailBindInput{Email: "bound@example.com", BrowserUUID: "c6eefc2b-1e8d-4446-9f69-3f2bd62d8a75", VerificationID: state.VerificationID, VerificationCode: sink.latest()}); err == nil {
+		t.Fatal("replayed binding succeeded")
+	}
 	var noticeCount int
-	if err := store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM t_auth_email_code WHERE purpose='email_linked' AND user_id=102`).Scan(&noticeCount); err != nil || noticeCount != 1 { t.Fatal("duplicate binding notice",err) }
+	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_auth_email_code WHERE purpose='email_linked' AND user_id=102`).Scan(&noticeCount); err != nil || noticeCount != 1 {
+		t.Fatal("duplicate binding notice", err)
+	}
 
-	t.Run("notice failure rolls back binding and consumed proof",func(t *testing.T) {
+	t.Run("notice failure rolls back binding and consumed proof", func(t *testing.T) {
 		rollbackSession := passwordLogin("anotheruser")
 		rollbackContext := authenticate(rollbackSession.AccessToken)
 		mustExec(`DELETE FROM t_auth_email_cooldown`)
-		proof, err := codes.Send(rollbackContext,"e6eefc2b-1e8d-4446-9f69-3f2bd62d8a75","192.0.2.44","bind","rollback@example.test","rollback@example.test",103,1)
-		if err != nil { t.Fatal(err) }
+		proof, err := codes.Send(rollbackContext, "e6eefc2b-1e8d-4446-9f69-3f2bd62d8a75", "192.0.2.44", "bind", "rollback@example.test", "rollback@example.test", 103, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
 		waitDelivered(proof.VerificationID)
 		verification := sink.latest()
 		mustExec(`CREATE FUNCTION reject_email_linked_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.purpose='email_linked' THEN RAISE EXCEPTION 'notice storage unavailable'; END IF; RETURN NEW; END $$;
 		CREATE TRIGGER reject_email_linked_notice BEFORE INSERT ON t_auth_email_code FOR EACH ROW EXECUTE FUNCTION reject_email_linked_notice();`)
 		defer mustExec(`DROP TRIGGER reject_email_linked_notice ON t_auth_email_code; DROP FUNCTION reject_email_linked_notice();`)
-		_, err = module.BindEmail(rollbackContext,auth.EmailBindInput{Email:"rollback@example.test",BrowserUUID:"e6eefc2b-1e8d-4446-9f69-3f2bd62d8a75",VerificationID:proof.VerificationID,VerificationCode:verification})
-		if err == nil { t.Fatal("binding committed without its notification") }
+		_, err = module.BindEmail(rollbackContext, auth.EmailBindInput{Email: "rollback@example.test", BrowserUUID: "e6eefc2b-1e8d-4446-9f69-3f2bd62d8a75", VerificationID: proof.VerificationID, VerificationCode: verification})
+		if err == nil {
+			t.Fatal("binding committed without its notification")
+		}
 		var address string
 		var version int
 		var consumed bool
-		if err := store.DB.QueryRowContext(ctx,`SELECT COALESCE(email,''),credential_version FROM t_user WHERE id=103`).Scan(&address,&version); err != nil || address!="" || version!=1 { t.Fatal("binding was not rolled back",err) }
-		if err := store.DB.QueryRowContext(ctx,`SELECT consumed FROM t_auth_email_code WHERE verification_id=$1`,proof.VerificationID).Scan(&consumed); err != nil || consumed { t.Fatal("failed binding consumed verification proof",err) }
+		if err := store.DB.QueryRow(ctx, `SELECT COALESCE(email,''),credential_version FROM t_user WHERE id=103`).Scan(&address, &version); err != nil || address != "" || version != 1 {
+			t.Fatal("binding was not rolled back", err)
+		}
+		if err := store.DB.QueryRow(ctx, `SELECT consumed FROM t_auth_email_code WHERE verification_id=$1`, proof.VerificationID).Scan(&consumed); err != nil || consumed {
+			t.Fatal("failed binding consumed verification proof", err)
+		}
 	})
 	info, err = module.InfoSelected(authenticate(bound.AccessToken), "admin", report.Fields{"email", "email_verified_at", "email_binding_required"})
 	if err != nil || info.EmailBindingRequired || info.Email != "bound@example.com" || info.EmailVerifiedAt == nil || *info.EmailVerifiedAt <= 0 {
@@ -264,10 +292,10 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	if _, err := manager.AuthenticateRequest(req); err == nil {
 		t.Fatal("old session survived email credential version change")
 	}
-	if _, err := store.DB.ExecContext(ctx, `UPDATE t_user SET email = 'bound@example.com' WHERE id = 103`); err == nil {
+	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET email = 'bound@example.com' WHERE id = 103`); err == nil {
 		t.Fatal("duplicate email accepted")
 	}
-	if _, err := store.DB.ExecContext(ctx, `UPDATE t_user SET username = 'bound@example.com' WHERE id = 103`); err == nil {
+	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET username = 'bound@example.com' WHERE id = 103`); err == nil {
 		t.Fatal("cross-user login alias collision accepted")
 	}
 	t.Run("unlink targets the signed-in owner", func(t *testing.T) {
@@ -292,7 +320,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		if failed.Code != 400 {
 			t.Fatal("unexpected password-only account result", failed.Code)
 		}
-        sent := post("/email/unbind/request", `{"browser_uuid":"c6eefc2b-1e8d-4446-9f69-3f2bd62d8a75"}`, bound.AccessToken)
+		sent := post("/email/unbind/request", `{"browser_uuid":"c6eefc2b-1e8d-4446-9f69-3f2bd62d8a75"}`, bound.AccessToken)
 		var status auth.EmailCodeStatus
 		if sent.Code != 200 || json.Unmarshal(sent.Body.Bytes(), &status) != nil || status.VerificationID == "" {
 			t.Fatal("request unlink", sent.Code)
@@ -330,13 +358,13 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 			{"confirm_email_unlink", 409, 0, "", "AUTH_UNLINK_INVALID"},
 		} {
 			var count int
-			err := store.DB.QueryRowContext(ctx, `SELECT count(*) FROM t_audit_event WHERE kind='operation' AND module='auth' AND resource_type='user' AND operation=$1 AND status=$2 AND COALESCE(user_id,0)=$3 AND resource_id=$4 AND error_code=$5 AND request_params='null'::jsonb AND response_params='null'::jsonb AND COALESCE(header->>'X-Mfa-Code','[redacted]')='[redacted]' AND COALESCE(header->>'Authorization','[redacted]')='[redacted]'`, tc.operation, tc.status, tc.actor, tc.resource, tc.errorCode).Scan(&count)
+			err := store.DB.QueryRow(ctx, `SELECT count(*) FROM t_audit_event WHERE kind='operation' AND module='auth' AND resource_type='user' AND operation=$1 AND status=$2 AND COALESCE(user_id,0)=$3 AND resource_id=$4 AND error_code=$5 AND request_params='null'::jsonb AND response_params='null'::jsonb AND COALESCE(header->>'X-Mfa-Code','[redacted]')='[redacted]' AND COALESCE(header->>'Authorization','[redacted]')='[redacted]'`, tc.operation, tc.status, tc.actor, tc.resource, tc.errorCode).Scan(&count)
 			if err != nil || count != 1 {
 				t.Fatalf("audit %s/%d: rows=%d err=%v", tc.operation, tc.status, count, err)
 			}
 		}
 		var ownerUnbound, otherStillBound bool
-		err = store.DB.QueryRowContext(ctx, `SELECT (SELECT email IS NULL AND email_verified_at IS NULL FROM t_user WHERE id=102),(SELECT email='tester@example.com' AND email_verified_at IS NOT NULL FROM t_user WHERE id=101)`).Scan(&ownerUnbound, &otherStillBound)
+		err = store.DB.QueryRow(ctx, `SELECT (SELECT email IS NULL AND email_verified_at IS NULL FROM t_user WHERE id=102),(SELECT email='tester@example.com' AND email_verified_at IS NOT NULL FROM t_user WHERE id=101)`).Scan(&ownerUnbound, &otherStillBound)
 		if err != nil || !ownerUnbound || !otherStillBound {
 			t.Fatal("unlink changed the wrong binding", err)
 		}
@@ -376,15 +404,25 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	request.Header.Set("Content-Type", "application/json")
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != 200 { t.Fatalf("save preference: %d %s", response.Code, response.Body.String()) }
+	if response.Code != 200 {
+		t.Fatalf("save preference: %d %s", response.Code, response.Body.String())
+	}
 	var preserved bool
-	if err := store.DB.QueryRowContext(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true}'::jsonb FROM t_user WHERE id = 103`).Scan(&preserved); err != nil || !preserved {
+	if err := store.DB.QueryRow(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true}'::jsonb FROM t_user WHERE id = 103`).Scan(&preserved); err != nil || !preserved {
 		t.Fatal("preference update replaced unrelated metadata", err)
 	}
-    if err := module.UpdateLanguage(authenticate(another.AccessToken), "zh-CN"); err != nil { t.Fatal(err) }
-    if err := store.DB.QueryRowContext(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true,"language":"zh-CN"}'::jsonb FROM t_user WHERE id=103`).Scan(&preserved); err != nil || !preserved { t.Fatal("language replaced metadata", err) }
-    if err := module.UpdateTimezone(authenticate(another.AccessToken), "America/New_York"); err != nil { t.Fatal(err) }
-    if err := store.DB.QueryRowContext(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true,"language":"zh-CN","timezone":"America/New_York"}'::jsonb FROM t_user WHERE id=103`).Scan(&preserved); err != nil || !preserved { t.Fatal("timezone replaced metadata", err) }
+	if err := module.UpdateLanguage(authenticate(another.AccessToken), "zh-CN"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB.QueryRow(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true,"language":"zh-CN"}'::jsonb FROM t_user WHERE id=103`).Scan(&preserved); err != nil || !preserved {
+		t.Fatal("language replaced metadata", err)
+	}
+	if err := module.UpdateTimezone(authenticate(another.AccessToken), "America/New_York"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB.QueryRow(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true,"language":"zh-CN","timezone":"America/New_York"}'::jsonb FROM t_user WHERE id=103`).Scan(&preserved); err != nil || !preserved {
+		t.Fatal("timezone replaced metadata", err)
+	}
 	verifyUIPreferencePersistence(t, authenticate(another.AccessToken), store, module, dictionaries)
 	later := authenticate(passwordLogin("anotheruser").AccessToken)
 	module.SetEmailCodes(codes)
@@ -396,7 +434,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	// Exercise real binding against a concurrent resend foreign-key check and
 	// administrator rename. These operations must not form a row/advisory lock cycle.
 	var schema string
-	if err := store.DB.QueryRowContext(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT current_schema()`).Scan(&schema); err != nil {
 		t.Fatal(err)
 	}
 	waitForLock := func(pattern string) {
@@ -404,7 +442,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			var waiting bool
-			err := store.DB.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock' AND query LIKE $2)`, schema, pattern).Scan(&waiting)
+			err := store.DB.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock' AND query LIKE $2)`, schema, pattern).Scan(&waiting)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -430,14 +468,14 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		}
 		waitDelivered(state.VerificationID)
 		verification := sink.latest()
-		blocking, err := store.DB.BeginTx(ctx, nil)
+		blocking, err := store.DB.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer blocking.Rollback()
+		defer func() { _ = blocking.Rollback(context.Background()) }()
 		var locked string
-		if err := blocking.QueryRowContext(ctx, `SELECT verification_id FROM t_auth_email_code WHERE verification_id=$1 FOR UPDATE`, state.VerificationID).Scan(&locked); err != nil {
-			_ = blocking.Rollback()
+		if err := blocking.QueryRow(ctx, `SELECT verification_id FROM t_auth_email_code WHERE verification_id=$1 FOR UPDATE`, state.VerificationID).Scan(&locked); err != nil {
+			_ = blocking.Rollback(ctx)
 			t.Fatal(err)
 		}
 		done := make(chan error, 1)
@@ -448,9 +486,9 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		waitForLock("SELECT code_hash, attempts%")
 		if operation == "resend" {
 			short, cancel := context.WithTimeout(ctx, time.Second)
-			_, err = blocking.ExecContext(short, `INSERT INTO t_auth_email_code (verification_id,browser_uuid,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at) VALUES ('concurrent-resend',$1,'192.0.2.9','bind',$2,$3,$2,1,'unused',1)`, uuid, address, id)
+			_, err = blocking.Exec(short, `INSERT INTO t_auth_email_code (verification_id,browser_uuid,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at) VALUES ('concurrent-resend',$1,'192.0.2.9','bind',$2,$3,$2,1,'unused',1)`, uuid, address, id)
 			cancel()
-			_ = blocking.Rollback()
+			_ = blocking.Rollback(ctx)
 			bindErr := <-done
 			if err != nil || bindErr != nil {
 				t.Fatalf("binding/resend lock cycle: resend=%v bind=%v", err, bindErr)
@@ -458,11 +496,11 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		} else {
 			renamed := make(chan error, 1)
 			go func() {
-				_, err := store.DB.ExecContext(ctx, `UPDATE t_user SET username = $1 WHERE id = $2`, username+"-renamed", id)
+				_, err := store.DB.Exec(ctx, `UPDATE t_user SET username = $1 WHERE id = $2`, username+"-renamed", id)
 				renamed <- err
 			}()
 			waitForLock("UPDATE t_user SET username =%")
-			_ = blocking.Rollback()
+			_ = blocking.Rollback(ctx)
 			bindErr, renameErr := <-done, <-renamed
 			if bindErr != nil || renameErr != nil {
 				t.Fatalf("binding/rename lock cycle: bind=%v rename=%v", bindErr, renameErr)
@@ -481,9 +519,9 @@ func TestConcurrentUsernameAndEmailAliases(t *testing.T) {
 			<-start
 			var err error
 			if index == 0 {
-				_, err = store.DB.ExecContext(t.Context(), `INSERT INTO t_user (id, username, code, password, status) VALUES (301, 'collision@example.com', 'COLL0301', 'hash', 1)`)
+				_, err = store.DB.Exec(t.Context(), `INSERT INTO t_user (id, username, code, password, status) VALUES (301, 'collision@example.com', 'COLL0301', 'hash', 1)`)
 			} else {
-				_, err = store.DB.ExecContext(t.Context(), `INSERT INTO t_user (id, username, code, password, status, email, email_verified_at) VALUES (302, 'collision-user', 'COLL0302', 'hash', 1, 'collision@example.com', 1)`)
+				_, err = store.DB.Exec(t.Context(), `INSERT INTO t_user (id, username, code, password, status, email, email_verified_at) VALUES (302, 'collision-user', 'COLL0302', 'hash', 1, 'collision@example.com', 1)`)
 			}
 			results <- err
 		}(index)
@@ -499,7 +537,7 @@ func TestConcurrentUsernameAndEmailAliases(t *testing.T) {
 		t.Fatalf("concurrent alias writes: %d succeeded, want exactly one", successes)
 	}
 	var matches int
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT COUNT(*) FROM t_user WHERE username = 'collision@example.com' OR email = 'collision@example.com'`).Scan(&matches); err != nil || matches != 1 {
+	if err := store.DB.QueryRow(t.Context(), `SELECT COUNT(*) FROM t_user WHERE username = 'collision@example.com' OR email = 'collision@example.com'`).Scan(&matches); err != nil || matches != 1 {
 		t.Fatal("ambiguous alias committed", matches, err)
 	}
 }

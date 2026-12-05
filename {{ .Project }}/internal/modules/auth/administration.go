@@ -17,7 +17,7 @@ func (m *Module) LockPermissionMutation(ctx context.Context) error {
 	if !ok || identity.UserID <= 0 {
 		return authn.ErrPermissionAdministrationRequired
 	}
-	if _, err := m.store.SQL(ctx).ExecContext(ctx, `SELECT pg_advisory_xact_lock(73482301991337)`); err != nil {
+	if _, err := m.store.SQL(ctx).Exec(ctx, `SELECT pg_advisory_xact_lock(73482301991337)`); err != nil {
 		return fmt.Errorf("lock permission mutation: %w", err)
 	}
 	return nil

@@ -45,7 +45,7 @@ func (m *Module) permissionSources(ctx context.Context, userID int64) ([]Permiss
 		ON BTRIM(assigned.code) <> ''
 	LEFT JOIN t_action a ON a.code = BTRIM(assigned.code)
 	ORDER BY owners.source_order, owners.id, assigned.position`
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query, userID)
+	rows, err := m.store.SQL(ctx).Query(ctx, query, userID)
 	if err != nil {
 		return nil, fmt.Errorf("query user permission sources: %w", err)
 	}

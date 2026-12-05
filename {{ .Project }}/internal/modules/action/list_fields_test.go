@@ -6,12 +6,10 @@ import (
 	"net/http/httptest"
 	"regexp"
 	"testing"
+
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/DATA-DOG/go-sqlmock"
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ end }}
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -19,16 +17,16 @@ import (
 
 func TestListFieldProjection(t *testing.T) {
 	localizer := localization.New()
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer mock.Close()
 	// Nil association modules make accidental enrichment fail immediately.
-	m := &Module{store: &db.Store{DB: database}, catalogSource: localizer, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
+	m := &Module{store: &db.Store{DB: mock}, catalogSource: localizer, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
 	input := ListActionsInput{Fields: report.Fields{"resource"}}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_action").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT word, config FROM t_action")).WillReturnRows(sqlmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[],"ui":[],"endpoints":[]}`))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
+	mock.ExpectQuery(regexp.QuoteMeta("SELECT word, config FROM t_action")).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[],"ui":[],"endpoints":[]}`))
 	value, err := m.List(t.Context(), input)
 	if err != nil {
 		t.Fatal(err)
@@ -50,13 +48,9 @@ func TestListFieldProjection(t *testing.T) {
 			t.Fatal("accepted invalid selector")
 		}
 	}
-{{ if eq .Computed.http_router_final "gin" }}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else }}
+
 	handler := m.HTTP()
-{{ end }}
+
 	for _, query := range []string{"f=", "f=unknown", "f=resource,resource", "f=resource,", "f=resource&f=resource", "f=Key"} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
@@ -66,7 +60,7 @@ func TestListFieldProjection(t *testing.T) {
 	}
 	// An empty selected page retains the normal pagination envelope.
 	input.Fields = report.Fields{"resource"}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_action").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 
 	value, err = m.List(t.Context(), input)
 	if err != nil {
@@ -104,14 +98,14 @@ func TestListFieldSelectionUsesCurrentCatalog(t *testing.T) {
 	if err := localizer.Install(rawCatalog); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_action WHERE id").WithArgs(int64(4)).WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).AddRow(4, actionTestTime, actionTestTime, "ABCDEFGH", "admin:system:user", word, "admin", string(rawStored)))
+	mock.ExpectQuery("SELECT .* FROM t_action WHERE id").WithArgs(int64(4)).WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).AddRow(4, actionTestTime, actionTestTime, "ABCDEFGH", "admin:system:user", word, "admin", string(rawStored)))
 	detail, err := m.Get(t.Context(), 4)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, field := range []string{"config", "resource", "menu", "button"} {
-		mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-		mock.ExpectQuery("SELECT word, config FROM t_action").WillReturnRows(sqlmock.NewRows([]string{"word", "config"}).AddRow(word, string(rawStored)))
+		mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
+		mock.ExpectQuery("SELECT word, config FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow(word, string(rawStored)))
 		result, err := m.List(t.Context(), ListActionsInput{Fields: report.Fields{field}})
 		if err != nil {
 			t.Fatal(err)
@@ -142,8 +136,8 @@ func (unneededCatalogSource) Current() localization.Catalog { panic("unselected 
 func TestIdentityProjectionSkipsCatalogAndMappingDependencies(t *testing.T) {
 	m, mock := newTestModule(t)
 	m.catalogSource = unneededCatalogSource{}
-	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT id FROM t_action").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4))
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT id FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(4))
 	result, err := m.List(t.Context(), ListActionsInput{Fields: report.Fields{"id"}})
 	if err != nil {
 		t.Fatal(err)

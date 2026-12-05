@@ -3,14 +3,13 @@ package auth
 import (
 	"context"
 	"crypto/hmac"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -21,7 +20,7 @@ func (s *queuedTestSender) TestReady() bool { return s.Ready() }
 
 type signedTestArgs struct{ e *EmailCodes }
 
-func (a signedTestArgs) Match(value driver.Value) bool {
+func (a signedTestArgs) Match(value any) bool {
 	raw, ok := value.(string)
 	if !ok {
 		return false
@@ -35,8 +34,8 @@ func TestTestEmailEnqueuesBeforeSMTP(t *testing.T) {
 	sender := &queuedTestSender{}
 	e.sender = sender
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT nextval").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(42))
-	mock.ExpectExec("INSERT INTO river_job").WithArgs(int64(42), signedTestArgs{e}, e.config.SendLimit).WillReturnResult(sqlmock.NewResult(42, 1))
+	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(42))
+	mock.ExpectExec("INSERT INTO river_job").WithArgs(int64(42), signedTestArgs{e}, e.config.SendLimit).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	if err := e.EnqueueHTML(t.Context(), "owner@example.test", "subject", "actual", "<p>actual</p>"); err != nil {
 		t.Fatal(err)

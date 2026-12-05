@@ -26,7 +26,7 @@ func (m *Module) SentSummary(ctx context.Context, fields ...string) (*report.Man
 	projection.Add("counts", `COUNT(*) FILTER (WHERE scope = 'targeted')`, &targeted)
 	projection.Add("counts", `COALESCE(MAX(published_at), 0)`, &latestPublishedAt)
 	query := projection.SQL("t_msg")
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, query).Scan(projection.Targets...); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query).Scan(projection.Targets...); err != nil {
 		return nil, fmt.Errorf("summarize msg: %w", err)
 	}
 	value.Counts["notice"] = notices

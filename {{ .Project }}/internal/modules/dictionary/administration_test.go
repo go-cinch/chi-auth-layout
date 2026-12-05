@@ -6,8 +6,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/lib/pq"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -25,9 +24,9 @@ func (p *catalogAdministration) RequireAllPermissions(context.Context) error {
 
 func (p *catalogAdministration) LockPermissionMutation(context.Context) error { p.locks++; return nil }
 
-func expectCatalogTarget(mock sqlmock.Sqlmock, protected bool, ids ...int64) {
-	mock.ExpectQuery("SELECT EXISTS.*t_dictionary").WithArgs(pq.Array(ids), pq.Array([]string{LocalizationKey, UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, ShadcnPreferenceDictionaryKey, TailPreferenceDictionaryKey})).
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(protected))
+func expectCatalogTarget(mock pgxmock.PgxPoolIface, protected bool, ids ...int64) {
+	mock.ExpectQuery("SELECT EXISTS.*t_dictionary").WithArgs(ids, []string{LocalizationKey, UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, ShadcnPreferenceDictionaryKey, TailPreferenceDictionaryKey}).
+		WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(protected))
 }
 
 func TestProtectedDictionaryMutations(t *testing.T) {

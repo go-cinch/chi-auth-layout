@@ -19,6 +19,7 @@ CREDENTIAL_FIELDS = (
     "auth.session.jwt.key",
     "auth.session.jwt.issuer",
     "auth.verification.encryptionKeyFile",
+    "auth.verification.encryptionKey",
     "auth.totp.period",
     "auth.challengeEncryption.privateKeyFile",
     "auth.challengeEncryption.keyId",

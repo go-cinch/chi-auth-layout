@@ -1,7 +1,6 @@
 package server
 
 import (
-"{{ .Computed.module_name_final }}/internal/common/config"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -13,20 +12,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"{{ .Computed.module_name_final }}/internal/common/config"
 
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/redact"
-{{ if eq .Computed.http_router_final "gin" }}
-
-	"github.com/gin-gonic/gin"
-{{ end }}
 )
 
 type recordedAudit struct {
 	deadline time.Time
-	events []auditctx.Event
-	fail   bool
-	target auditctx.Target
+	events   []auditctx.Event
+	fail     bool
+	target   auditctx.Target
 }
 
 func (a *recordedAudit) AuditTarget(method, path string) auditctx.Target { return a.target }
@@ -45,18 +41,13 @@ func (a *recordedAudit) RecordHTTP(ctx context.Context, e auditctx.Event) error 
 
 func auditHandler(recorder *recordedAudit, handler http.HandlerFunc, configured ...config.AuditConfig) http.Handler {
 	policy := redact.New("tenantSecret")
- trusted, _ := parseTrustedProxies("127.0.0.0/8,::1/128")
+	trusted, _ := parseTrustedProxies("127.0.0.0/8,::1/128")
 	settings := config.DefaultAudit()
-	if len(configured)>0 {settings=configured[0]}
+	if len(configured) > 0 {
+		settings = configured[0]
+	}
 
-{{ if eq .Computed.http_router_final "gin" }}
-	router := gin.New()
-	router.Use(ClientIP(trusted...), Audit(recorder, policy, settings), Recoverer())
-	router.POST("/test", func(c *gin.Context) { handler(c.Writer, c.Request) })
-	return router
-{{ else }}
 	return ClientIP(trusted...)(Audit(recorder, policy, settings)(Recoverer()(handler)))
-{{ end }}
 
 }
 
@@ -235,18 +226,30 @@ func TestAuditFailureLogsStructuredContext(t *testing.T) {
 }
 
 func TestConfiguredAuditCaptureAndDeadline(t *testing.T) {
-    recorder:=&recordedAudit{target:auditctx.Target{Kind:"operation",Module:"probe",Operation:"update"}}
-    settings:=config.DefaultAudit();settings.PayloadLimit=128;settings.RecordTimeout=150*time.Millisecond
-    handler:=auditHandler(recorder,func(w http.ResponseWriter,r *http.Request){
-        _,_=io.Copy(io.Discard,r.Body)
-        WriteOK(w,map[string]string{"value":strings.Repeat("r",256)})
-    },settings)
-    request:=httptest.NewRequest("POST","/test?q="+strings.Repeat("q",256),strings.NewReader(`{"value":"`+strings.Repeat("x",256)+`"}`))
-    request.Header.Set("Content-Type","application/json")
-    request.Header.Set("X-Large",strings.Repeat("h",256))
-    started:=time.Now();out:=httptest.NewRecorder();handler.ServeHTTP(out,request)
-    if out.Code!=200 || len(recorder.events)!=1 {t.Fatal("capture changed business response")}
-    e:=recorder.events[0]
-    for _,data:=range [][]byte{e.Header,e.RequestParams,e.ResponseParams} {if !strings.Contains(string(data),"omitted") {t.Fatal("configured payload limit ignored",string(data))}}
-    if recorder.deadline.Before(started.Add(settings.RecordTimeout)) || recorder.deadline.After(time.Now().Add(settings.RecordTimeout)) {t.Fatal("audit persistence deadline ignored configuration")}
+	recorder := &recordedAudit{target: auditctx.Target{Kind: "operation", Module: "probe", Operation: "update"}}
+	settings := config.DefaultAudit()
+	settings.PayloadLimit = 128
+	settings.RecordTimeout = 150 * time.Millisecond
+	handler := auditHandler(recorder, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		WriteOK(w, map[string]string{"value": strings.Repeat("r", 256)})
+	}, settings)
+	request := httptest.NewRequest("POST", "/test?q="+strings.Repeat("q", 256), strings.NewReader(`{"value":"`+strings.Repeat("x", 256)+`"}`))
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("X-Large", strings.Repeat("h", 256))
+	started := time.Now()
+	out := httptest.NewRecorder()
+	handler.ServeHTTP(out, request)
+	if out.Code != 200 || len(recorder.events) != 1 {
+		t.Fatal("capture changed business response")
+	}
+	e := recorder.events[0]
+	for _, data := range [][]byte{e.Header, e.RequestParams, e.ResponseParams} {
+		if !strings.Contains(string(data), "omitted") {
+			t.Fatal("configured payload limit ignored", string(data))
+		}
+	}
+	if recorder.deadline.Before(started.Add(settings.RecordTimeout)) || recorder.deadline.After(time.Now().Add(settings.RecordTimeout)) {
+		t.Fatal("audit persistence deadline ignored configuration")
+	}
 }

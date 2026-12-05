@@ -63,7 +63,7 @@ func TestEmailQueuesRejectDatabaseTampering(t *testing.T) {
 					}
 				}
 				if query != "" {
-					if _, err = store.DB.ExecContext(ctx, query); err != nil {
+					if _, err = store.DB.Exec(ctx, query); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -75,9 +75,9 @@ func TestEmailQueuesRejectDatabaseTampering(t *testing.T) {
 				done := false
 				for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 					if kind == "auth" {
-						err = store.DB.QueryRowContext(ctx, `SELECT delivered OR consumed FROM t_auth_email_code WHERE verification_id=$1`, ticket).Scan(&done)
+						err = store.DB.QueryRow(ctx, `SELECT delivered OR consumed FROM t_auth_email_code WHERE verification_id=$1`, ticket).Scan(&done)
 					} else {
-						err = store.DB.QueryRowContext(ctx, `SELECT state IN ('completed','cancelled','discarded') FROM river_job WHERE kind='mail_template_test_deliver'`).Scan(&done)
+						err = store.DB.QueryRow(ctx, `SELECT state IN ('completed','cancelled','discarded') FROM river_job WHERE kind='mail_template_test_deliver'`).Scan(&done)
 					}
 					if err != nil {
 						t.Fatal(err)

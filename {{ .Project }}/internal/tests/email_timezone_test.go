@@ -22,20 +22,20 @@ func TestQueuedEmailReadsCurrentUserTimezone(t *testing.T) {
 			store := permissionDatabase(t)
 			ctx := t.Context()
 			expires := time.Now().Add(time.Hour).Truncate(time.Second)
-			if _, err := store.DB.ExecContext(ctx, `UPDATE t_user SET metadata='{"language":"en-US","timezone":"UTC"}'::jsonb WHERE id=1`); err != nil {
+			if _, err := store.DB.Exec(ctx, `UPDATE t_user SET metadata='{"language":"en-US","timezone":"UTC"}'::jsonb WHERE id=1`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.DB.ExecContext(ctx, `INSERT INTO t_auth_email_code(verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts) VALUES ('template-timezone','','login','',1,'timezone@example.test',1,'',$1,0)`, expires.UnixMilli()); err != nil {
+			if _, err := store.DB.Exec(ctx, `INSERT INTO t_auth_email_code(verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts) VALUES ('template-timezone','','login','',1,'timezone@example.test',1,'',$1,0)`, expires.UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 			sealFixtureEmails(t, store)
 			// Timezone follows the current account, independently of the signed language snapshot.
 			if zone == "" {
-				if _, err := store.DB.ExecContext(ctx, `UPDATE t_user SET metadata=metadata-'timezone' WHERE id=1`); err != nil {
+				if _, err := store.DB.Exec(ctx, `UPDATE t_user SET metadata=metadata-'timezone' WHERE id=1`); err != nil {
 					t.Fatal(err)
 				}
 			} else {
-				if _, err := store.DB.ExecContext(ctx, `UPDATE t_user SET metadata=jsonb_set(metadata,'{timezone}',to_jsonb($1::text)) WHERE id=1`, zone); err != nil {
+				if _, err := store.DB.Exec(ctx, `UPDATE t_user SET metadata=jsonb_set(metadata,'{timezone}',to_jsonb($1::text)) WHERE id=1`, zone); err != nil {
 					t.Fatal(err)
 				}
 			}

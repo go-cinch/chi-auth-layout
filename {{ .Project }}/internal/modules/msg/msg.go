@@ -2,14 +2,16 @@ package msg
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -113,7 +115,7 @@ type scanner interface{ Scan(...any) error }
 func scanMessage(row scanner) (Message, error) {
 	var value Message
 	var created, updated, published int64
-	var expired, read sql.NullInt64
+	var expired, read pgtype.Int8
 	err := row.Scan(&value.ID, &created, &updated, &value.Title, &value.Content, &value.Type, &value.Scope, &value.SenderID, &published, &expired, &read)
 	value.CreatedAt, value.UpdatedAt, value.PublishedAt = created, updated, published
 	if expired.Valid {
@@ -176,24 +178,21 @@ func (m *Module) Create(ctx context.Context, senderID int64, input CreateInput) 
 		executor := m.store.SQL(ctx)
 		var id int64
 		var now int64
-		err := executor.QueryRowContext(ctx, `INSERT INTO t_msg (created_at, updated_at, title, content, type, scope, sender_id, published_at, expired_at)
+		err := executor.QueryRow(ctx, `INSERT INTO t_msg (created_at, updated_at, title, content, type, scope, sender_id, published_at, expired_at)
  SELECT `+messageTime+`, `+messageTime+`, $1, $2, $3, $4, $5, `+messageTime+`, $6
  WHERE $6::bigint IS NULL OR $6 > `+messageTime+` RETURNING id, published_at`, input.Title, input.Content, input.Type, input.Scope, senderID, expiry).Scan(&id, &now)
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrInvalid
 		}
 		if err != nil {
 			return err
 		}
 		if input.Scope == "targeted" {
-			result, err := executor.ExecContext(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id) SELECT $1, id FROM t_user WHERE id = ANY($2)`, id, pq.Array(ids))
+			result, err := executor.Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id) SELECT $1, id FROM t_user WHERE id = ANY($2)`, id, ids)
 			if err != nil {
 				return err
 			}
-			count, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
+			count := result.RowsAffected()
 			if count != int64(len(ids)) {
 				return ErrRecipient
 			}
@@ -202,7 +201,7 @@ func (m *Module) Create(ctx context.Context, senderID int64, input CreateInput) 
 			return err
 		}
 		if input.requestKey != "" {
-			_, err = executor.ExecContext(ctx, `UPDATE t_msg_send_receipt SET msg_id = $3, updated_at = `+messageTime+` WHERE sender_id = $1 AND request_key = $2`, senderID, input.requestKey, id)
+			_, err = executor.Exec(ctx, `UPDATE t_msg_send_receipt SET msg_id = $3, updated_at = `+messageTime+` WHERE sender_id = $1 AND request_key = $2`, senderID, input.requestKey, id)
 			if err != nil {
 				return err
 			}
@@ -220,8 +219,8 @@ func (m *Module) Get(ctx context.Context, userID, id int64) (*Message, error) {
 	if userID <= 0 || id <= 0 {
 		return nil, ErrInvalid
 	}
-	value, err := scanMessage(m.store.SQL(ctx).QueryRowContext(ctx, `SELECT `+columns+`, r.read_at`+inboxFrom+` AND r.deleted_at IS NULL AND m.id = $2`, userID, id))
-	if errors.Is(err, sql.ErrNoRows) {
+	value, err := scanMessage(m.store.SQL(ctx).QueryRow(ctx, `SELECT `+columns+`, r.read_at`+inboxFrom+` AND r.deleted_at IS NULL AND m.id = $2`, userID, id))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -234,8 +233,8 @@ func (m *Module) GetSent(ctx context.Context, id int64) (*Message, error) {
 	if id <= 0 {
 		return nil, ErrInvalid
 	}
-	value, err := scanMessage(m.store.SQL(ctx).QueryRowContext(ctx, `SELECT `+columns+`, NULL::bigint FROM t_msg m WHERE m.id = $1`, id))
-	if errors.Is(err, sql.ErrNoRows) {
+	value, err := scanMessage(m.store.SQL(ctx).QueryRow(ctx, `SELECT `+columns+`, NULL::bigint FROM t_msg m WHERE m.id = $1`, id))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -306,7 +305,7 @@ func (m *Module) listMessages(ctx context.Context, userID int64, input ListInput
 		args = append(args, input.Scope)
 		from += fmt.Sprintf(" AND m.scope = $%d", len(args))
 	}
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT COUNT(*)`+from, args...).Scan(&value.Total); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT COUNT(*)`+from, args...).Scan(&value.Total); err != nil {
 		return nil, err
 	}
 	offset := int64(page-1) * int64(size)
@@ -327,7 +326,7 @@ func (m *Module) listMessages(ctx context.Context, userID int64, input ListInput
 		value.Items = items
 		return value, err
 	}
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, `SELECT `+selected+from+fmt.Sprintf(` ORDER BY m.published_at DESC, m.id DESC LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT `+selected+from+fmt.Sprintf(` ORDER BY m.published_at DESC, m.id DESC LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +351,7 @@ func (m *Module) Read(ctx context.Context, userID, id int64) error {
 		return ErrInvalid
 	}
 	return m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
-		result, err := m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, read_at)
+		result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, read_at)
  SELECT m.id, $1, `+messageTime+inboxFrom+` AND r.deleted_at IS NULL AND m.id = $2
  ON CONFLICT (msg_id, user_id) DO UPDATE SET read_at = COALESCE(t_msg_recipient.read_at, EXCLUDED.read_at), updated_at = EXCLUDED.read_at
  WHERE t_msg_recipient.deleted_at IS NULL`, userID, id)
@@ -368,7 +367,7 @@ func (m *Module) Delete(ctx context.Context, userID, id int64) error {
 		return ErrInvalid
 	}
 	return m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
-		result, err := m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, deleted_at)
+		result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, deleted_at)
  SELECT m.id, $1, `+messageTime+inboxFrom+` AND m.id = $2
  ON CONFLICT (msg_id, user_id) DO UPDATE SET deleted_at = COALESCE(t_msg_recipient.deleted_at, EXCLUDED.deleted_at), updated_at = EXCLUDED.deleted_at`, userID, id)
 		if err := affected(result, err); err != nil {
@@ -383,7 +382,7 @@ func (m *Module) ReadAll(ctx context.Context, userID int64) error {
 		return ErrInvalid
 	}
 	return m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
-		_, err := m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, read_at)
+		_, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, read_at)
  SELECT m.id, $1, `+messageTime+inboxFrom+` AND r.deleted_at IS NULL AND r.read_at IS NULL
  ON CONFLICT (msg_id, user_id) DO UPDATE SET read_at = COALESCE(t_msg_recipient.read_at, EXCLUDED.read_at), updated_at = EXCLUDED.read_at
  WHERE t_msg_recipient.deleted_at IS NULL`, userID)
@@ -401,7 +400,7 @@ func (m *Module) DeleteSent(ctx context.Context, id int64) error {
 		return ErrInvalid
 	}
 	return m.statusTx(ctx, nil, func(ctx context.Context) error {
-		result, err := m.store.SQL(ctx).ExecContext(ctx, `DELETE FROM t_msg WHERE id = $1`, id)
+		result, err := m.store.SQL(ctx).Exec(ctx, `DELETE FROM t_msg WHERE id = $1`, id)
 		if err := affected(result, err); err != nil {
 			return err
 		}
@@ -409,15 +408,11 @@ func (m *Module) DeleteSent(ctx context.Context, id int64) error {
 	})
 }
 
-func affected(result sql.Result, err error) error {
+func affected(result pgconn.CommandTag, err error) error {
 	if err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count == 0 {
+	if result.RowsAffected() == 0 {
 		return ErrNotFound
 	}
 	return nil
@@ -428,7 +423,7 @@ func (m *Module) RecipientOptions(ctx context.Context, query string) ([]Recipien
 	if utf8.RuneCountInString(query) > 200 {
 		return nil, ErrInvalid
 	}
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, `SELECT id, username FROM t_user WHERE position(lower($1) in lower(username)) > 0 ORDER BY id LIMIT 50`, query)
+	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT id, username FROM t_user WHERE position(lower($1) in lower(username)) > 0 ORDER BY id LIMIT 50`, query)
 	if err != nil {
 		return nil, err
 	}

@@ -1,12 +1,13 @@
 package auth
 
 import (
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/pashagolub/pgxmock/v5"
 )
 
-func expectEmailSeal(mock sqlmock.Sqlmock) {
-	mock.ExpectQuery("SELECT verification_id, COALESCE").WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "recipient", "purpose", "created_at", "expired_at", "notice_detail", "account", "language"}))
+func expectEmailSeal(mock pgxmock.PgxPoolIface) {
+	mock.ExpectQuery("SELECT verification_id, COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "user_id", "recipient", "purpose", "created_at", "expired_at", "notice_detail", "account", "language"}))
 }
 
 func TestEmailIntegrityCoversDeliveryInputs(t *testing.T) {

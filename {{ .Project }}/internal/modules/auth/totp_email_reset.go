@@ -2,17 +2,14 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/server"
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ end }}
 )
 
 func (m *Module) resetTicket(ctx context.Context, ticket string) (mfaPending, error) {
@@ -51,12 +48,7 @@ func (m *Module) readEmailReset(w http.ResponseWriter, r *http.Request) (string,
 	return tickets[0], p, input, err
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) sendResetCode(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) sendResetCode(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 
 	ticket, p, input, err := m.readEmailReset(w, r)
 	var state *EmailCodeStatus
@@ -75,9 +67,9 @@ func (m *Module) requestResetCode(ctx context.Context, ticket string, p mfaPendi
 		return nil, ErrInvalidCredential
 	}
 	var hash, address string
-	err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT u.password,u.email FROM t_user u JOIN t_user_totp f ON f.user_id=u.id
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT u.password,u.email FROM t_user u JOIN t_user_totp f ON f.user_id=u.id
         WHERE u.id=$1 AND u.credential_version=$2 AND u.status=$3 AND u.email_verified_at IS NOT NULL AND u.email IS NOT NULL`, p.Identity.UserID, p.Identity.CredentialVersion, userStatusActive).Scan(&hash, &address)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrEmailUnavailable
 	}
 	if err != nil {
@@ -103,12 +95,7 @@ func (m *Module) confirmEmailResetProof(ctx context.Context, ticket string, pend
 	})
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) confirmEmailReset(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) confirmEmailReset(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 
 	ticket, pending, input, err := m.readEmailReset(w, r)
 	if err != nil {

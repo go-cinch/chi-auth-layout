@@ -2,7 +2,6 @@ package tests
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,9 +12,10 @@ import (
 	"strings"
 	"testing"
 	"time"
-	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"{{ .Computed.module_name_final }}/internal/modules/localization"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/idempotency"
@@ -41,19 +41,20 @@ func migrationDatabase(t *testing.T) *db.Store {
 	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
 		t.Fatal("CHI_AUTH_TEST_DSN must be a PostgreSQL URL")
 	}
-	admin, err := sql.Open("postgres", dsn)
+	admin, err := pgx.Connect(t.Context(), dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = admin.Close() })
+	t.Cleanup(func() { _ = admin.Close(context.Background()) })
 	schema := fmt.Sprintf("permission_test_%d", time.Now().UnixNano())
-	if _, err := admin.ExecContext(t.Context(), "CREATE SCHEMA "+pq.QuoteIdentifier(schema)); err != nil {
+	ident := pgx.Identifier{schema}.Sanitize()
+	if _, err := admin.Exec(t.Context(), "CREATE SCHEMA "+ident); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		if _, err := admin.ExecContext(ctx, "DROP SCHEMA "+pq.QuoteIdentifier(schema)+" CASCADE"); err != nil {
+		if _, err := admin.Exec(ctx, "DROP SCHEMA "+ident+" CASCADE"); err != nil {
 			t.Error(err)
 		}
 	})
@@ -61,11 +62,11 @@ func migrationDatabase(t *testing.T) *db.Store {
 	query.Set("search_path", schema)
 	query.Set("application_name", schema)
 	parsed.RawQuery = query.Encode()
-	database, err := sql.Open("postgres", parsed.String())
+	database, err := pgxpool.New(t.Context(), parsed.String())
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = database.Close() })
+	t.Cleanup(database.Close)
 	if err := db.MigrateUp(t.Context(), database); err != nil {
 		t.Fatal(err)
 	}
@@ -79,7 +80,7 @@ func permissionDatabase(t *testing.T) *db.Store {
 	database := store.DB
 {{ if .Computed.only_super_final }}
 	// Business tests create their own participants when demo seeds are excluded.
-	if _, err := database.ExecContext(t.Context(), `
+	if _, err := database.Exec(t.Context(), `
 INSERT INTO t_user (id, username, code, password, status, action)
 SELECT id, username, 'TESTUSR' || id, 'unused', 1,
     (SELECT code FROM t_action WHERE word = 'admin:default:system:default')
@@ -93,7 +94,7 @@ SELECT setval(pg_get_serial_sequence('t_user_group', 'id'), (SELECT MAX(id) FROM
 		t.Fatal(err)
 	}
 {{ end }}
-	if _, err := database.ExecContext(t.Context(), `UPDATE t_user SET status=2, metadata='{"lock_expired_at":1790000000000}', last_logged_in_at=1788220800000 WHERE id=3`); err != nil {
+	if _, err := database.Exec(t.Context(), `UPDATE t_user SET status=2, metadata='{"lock_expired_at":1790000000000}', last_logged_in_at=1788220800000 WHERE id=3`); err != nil {
 		t.Fatal(err)
 	}
 	return &db.Store{DB: database}
@@ -105,14 +106,14 @@ func TestDefaultPermissionHTTP(t *testing.T) {
 	_ = localizer
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(t.Context(), query, args...); err != nil {
+		if _, err := store.DB.Exec(t.Context(), query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	// Defaults are assigned at account creation; authorization never adds them back.
 	exec(`UPDATE t_user SET role_id=NULL, action='', login_count=1 WHERE id=2`)
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT id, username, code, credential_version FROM t_user WHERE id=2`).Scan(
+	if err := store.DB.QueryRow(t.Context(), `SELECT id, username, code, credential_version FROM t_user WHERE id=2`).Scan(
 		&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion,
 	); err != nil {
 		t.Fatal(err)
@@ -161,7 +162,7 @@ func TestDefaultPermissionHTTP(t *testing.T) {
 		}
 	}
 	var defaultCode string
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT code FROM t_action WHERE config->>'builtin'='default' AND scope='admin'`).Scan(&defaultCode); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `SELECT code FROM t_action WHERE config->>'builtin'='default' AND scope='admin'`).Scan(&defaultCode); err != nil {
 		t.Fatal(err)
 	}
 	for _, restricted := range []bool{false, true} {
@@ -221,13 +222,13 @@ func TestPermissionSQL(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	var lockedAt int64
 	var loggedAt int64
-	if err := store.DB.QueryRowContext(ctx, `SELECT (metadata->>'lock_expired_at')::bigint, last_logged_in_at FROM t_user WHERE id=3`).Scan(&lockedAt, &loggedAt); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT (metadata->>'lock_expired_at')::bigint, last_logged_in_at FROM t_user WHERE id=3`).Scan(&lockedAt, &loggedAt); err != nil {
 		t.Fatal(err)
 	}
 	if lockedAt != 1790000000000 || loggedAt != time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC).UnixMilli() {
@@ -339,7 +340,7 @@ func TestPermissionSQL(t *testing.T) {
 	}
 	rollback := fmt.Errorf("rollback test")
 	err = store.Tx(ctx, func(txCtx context.Context) error {
-		_, err := store.SQL(txCtx).ExecContext(txCtx, `UPDATE t_user SET action='DIRECT01' WHERE id=101`)
+		_, err := store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET action='DIRECT01' WHERE id=101`)
 		if err != nil {
 			return err
 		}
@@ -364,7 +365,7 @@ func TestPermissionScopeAndOperationSQL(t *testing.T) {
 	_ = localizer
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(t.Context(), query, args...); err != nil {
+		if _, err := store.DB.Exec(t.Context(), query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -378,7 +379,7 @@ func TestPermissionScopeAndOperationSQL(t *testing.T) {
 	exec(`INSERT INTO t_action(action_group,code,word,config) VALUES ('mini:content:private','MINI0001','mini:read:content:private',$1)`, string(encodedMini))
 	exec(`UPDATE t_user SET role_id=NULL,action=(SELECT code FROM t_action WHERE config->>'permission_scope'='*' AND scope='admin') WHERE id=2`)
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	manager, err := authn.New("test", strings.Repeat("s", 32), time.Hour)
@@ -510,7 +511,7 @@ func TestFinalizedSeedBindingsPostgres(t *testing.T) {
 	localizer := testLocalization(t, store)
 	_ = localizer
 	var raw []byte
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&raw); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := localizer.Install(raw); err != nil {
@@ -523,7 +524,7 @@ func TestFinalizedSeedBindingsPostgres(t *testing.T) {
 			t.Fatalf("%s retains retired shared messages", locale)
 		}
 	}
-	rows, err := store.DB.QueryContext(t.Context(), `SELECT word, action_group, config FROM t_action ORDER BY id`)
+	rows, err := store.DB.Query(t.Context(), `SELECT word, action_group, config FROM t_action ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -647,7 +648,7 @@ func TestDefaultRoleProfilesPostgres(t *testing.T) {
 		t.Run(test.word, func(t *testing.T) {
 			var roleID int64
 			var assigned int
-			if err := store.DB.QueryRowContext(t.Context(), `SELECT r.id, (
+			if err := store.DB.QueryRow(t.Context(), `SELECT r.id, (
 			    SELECT COUNT(*) FROM t_action a
 			    WHERE a.scope = 'admin' AND a.code = ANY(string_to_array(r.action, ','))
 			) FROM t_role r WHERE r.word=$1`, test.word).Scan(&roleID, &assigned); err != nil {
@@ -657,7 +658,7 @@ func TestDefaultRoleProfilesPostgres(t *testing.T) {
 				t.Fatalf("%s admin code count = %d, want %d", test.word, assigned, test.codes)
 			}
 			var seededRoleID int64
-			if err := store.DB.QueryRowContext(t.Context(), `SELECT role_id FROM t_user WHERE username=$1`, test.word).Scan(&seededRoleID); err != nil {
+			if err := store.DB.QueryRow(t.Context(), `SELECT role_id FROM t_user WHERE username=$1`, test.word).Scan(&seededRoleID); err != nil {
 				t.Fatal(err)
 			}
 			if seededRoleID != roleID {
@@ -665,7 +666,7 @@ func TestDefaultRoleProfilesPostgres(t *testing.T) {
 			}
 			userID := int64(101 + index)
 			code := fmt.Sprintf("ROLE%04d", index)
-			if _, err := store.DB.ExecContext(t.Context(), `INSERT INTO t_user(id,role_id,username,code,password,status,login_count) VALUES($1,$2,$3,$4,'unused',1,1)`, userID, roleID, "role_profile_"+test.word, code); err != nil {
+			if _, err := store.DB.Exec(t.Context(), `INSERT INTO t_user(id,role_id,username,code,password,status,login_count) VALUES($1,$2,$3,$4,'unused',1,1)`, userID, roleID, "role_profile_"+test.word, code); err != nil {
 				t.Fatal(err)
 			}
 			identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID: userID, Username: "role_profile_" + test.word, Code: code, CredentialVersion: 1}
@@ -723,7 +724,7 @@ func TestDefaultRoleProfilesPostgres(t *testing.T) {
 			}
 			if !test.all && test.users {
 				var configRaw []byte
-				if err := store.DB.QueryRowContext(t.Context(), `SELECT config FROM t_action WHERE id=2`).Scan(&configRaw); err != nil {
+				if err := store.DB.QueryRow(t.Context(), `SELECT config FROM t_action WHERE id=2`).Scan(&configRaw); err != nil {
 					t.Fatal(err)
 				}
 				var defaultConfig action.Config
@@ -737,7 +738,7 @@ func TestDefaultRoleProfilesPostgres(t *testing.T) {
 			}
 			if test.word == "admin" || test.word == "developer" {
 				var raw json.RawMessage
-				if err := store.DB.QueryRowContext(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&raw); err != nil {
+				if err := store.DB.QueryRow(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&raw); err != nil {
 					t.Fatal(err)
 				}
 				var document map[string]any
@@ -771,7 +772,7 @@ func testLocalization(t *testing.T, store *db.Store) *localization.Module {
 	t.Helper()
 	localizer := localization.New(auth.AuthHTTPPaths(""))
 	var raw []byte
-	if err := store.SQL(t.Context()).QueryRowContext(t.Context(), "SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'").Scan(&raw); err != nil {
+	if err := store.SQL(t.Context()).QueryRow(t.Context(), "SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'").Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	if err := localizer.Install(raw); err != nil {

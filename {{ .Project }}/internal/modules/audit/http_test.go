@@ -1,18 +1,15 @@
 package audit
 
 import (
-	"database/sql"
-	"github.com/DATA-DOG/go-sqlmock"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ else }}
 	"github.com/go-chi/chi/v5"
-{{ end }}
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestHTTP(t *testing.T) {
@@ -21,13 +18,9 @@ func TestHTTP(t *testing.T) {
 		t.Fatal(m.Name())
 	}
 
-{{ if eq .Computed.http_router_final "gin" }}
-	router := gin.New()
-	m.HTTP(router.Group("/audit"))
-{{ else }}
 	router := chi.NewRouter()
 	router.Mount("/audit", m.HTTP())
-{{ end }}
+
 	handler := http.Handler(router)
 
 	call := func(target string, status int) string {
@@ -42,13 +35,17 @@ func TestHTTP(t *testing.T) {
 	for _, q := range []string{"p=", "p=1&p=2", "p=bad", "s=2147483648", "from=bad", "from=-1", "to=-1", "result=bad", "time_zone=missing", "q=%ZZ", "weekday=0", "hour=8", "weekday=0&hour=24", "weekday=7&hour=0", "weekday=0&weekday=1&hour=8", "hour=no&weekday=0", "sort=invalid", "username=a&username=b", "user_id=", "user_id=0", "user_id=-1", "user_id=bad", "user_id=9223372036854775808", "user_id=1&user_id=2"} {
 		call("/audit/login?"+q, 400)
 	}
+	call("/audit/operation?p=bad", 400)
+	call("/audit/operation?result=mfa_challenge", 400)
 	for _, route := range []string{"summary", "option", "export"} {
 		call("/audit/login/"+route+"?p=bad", 400)
+		call("/audit/operation/"+route+"?p=bad", 400)
 	}
 	for _, q := range []string{"f=", "f=metrics&f=trend", "f=unknown", "f=metrics,metrics", "f=metrics,", "f=%zz"} {
 		call("/audit/login/summary?"+q, 400)
 	}
-	mock.ExpectQuery("SELECT module").WillReturnRows(sqlmock.NewRows([]string{"name", "total", "failed"}))
+	call("/audit/operation/summary?f=unknown", 400)
+	mock.ExpectQuery("SELECT module").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"name", "total", "failed"}))
 	if body := call("/audit/operation/summary?f=modules", 200); !strings.Contains(body, `"modules":[]`) || strings.Contains(body, `"total":`) || strings.Contains(body, `"trend":`) {
 		t.Fatal(body)
 	}
@@ -58,32 +55,59 @@ func TestHTTP(t *testing.T) {
 	call("/audit/login/detail/abc", 400)
 	call("/audit/login/detail/0", 400)
 	call("/audit/login/missing", 404)
-	mock.ExpectQuery("SELECT .* WHERE .*kind=").WillReturnError(sql.ErrNoRows)
+	call("/audit/operation/detail/abc", 400)
+	call("/audit/operation/detail/1?f=unknown", 400)
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	call("/audit/login/detail/1", 404)
-	mock.ExpectQuery("SELECT .* WHERE .*kind=").WillReturnRows(detailRow())
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnRows(detailRow())
 	call("/audit/login/detail/1", 200)
-	mock.ExpectQuery("SELECT .* WHERE .*kind=").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	call("/audit/login/detail/1", 500)
-	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT .* ORDER BY").WillReturnRows(row())
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
+	call("/audit/operation/detail/1", 404)
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnRows(detailRow())
+	call("/audit/operation/detail/1", 200)
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
+	call("/audit/operation/detail/1", 500)
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT .* ORDER BY").WithArgs(anySQLArgs{}).WillReturnRows(row())
 	call("/audit/login?p=1&s=10", 200)
-	mock.ExpectQuery("SELECT COUNT").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	call("/audit/login", 500)
-	mock.ExpectQuery("SELECT DISTINCT").WillReturnRows(sqlmock.NewRows([]string{"username"}).AddRow("alice"))
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT .* ORDER BY").WithArgs(anySQLArgs{}).WillReturnRows(row())
+	call("/audit/operation?p=1&s=10", 200)
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
+	call("/audit/operation", 500)
+	mock.ExpectQuery("SELECT DISTINCT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username"}).AddRow("alice"))
 	call("/audit/login/option", 200)
-	mock.ExpectQuery("SELECT DISTINCT").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT DISTINCT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	call("/audit/login/option", 500)
+	mock.ExpectQuery("SELECT DISTINCT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username"}).AddRow("alice"))
+	call("/audit/operation/option", 200)
+	mock.ExpectQuery("SELECT DISTINCT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
+	call("/audit/operation/option", 500)
+	expectSummary(mock, -1)
+	call("/audit/login/summary", 200)
+	expectSummary(mock, 0)
+	call("/audit/login/summary", 500)
 	expectSummary(mock, -1)
 	call("/audit/operation/summary", 200)
 	expectSummary(mock, 0)
 	call("/audit/operation/summary", 500)
-	mock.ExpectQuery("SELECT .* LIMIT").WillReturnRows(row())
+	mock.ExpectQuery("SELECT .* LIMIT").WithArgs(anySQLArgs{}).WillReturnRows(row())
 	body := call("/audit/login/export", 200)
 	if !strings.Contains(body, "alice") || strings.Contains(body, "password") {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery("SELECT .* LIMIT").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT .* LIMIT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	call("/audit/login/export", 500)
+	mock.ExpectQuery("SELECT .* LIMIT").WithArgs(anySQLArgs{}).WillReturnRows(row())
+	if opBody := call("/audit/operation/export", 200); !strings.Contains(opBody, "alice") || strings.Contains(opBody, "outcome") {
+		t.Fatal(opBody)
+	}
+	mock.ExpectQuery("SELECT .* LIMIT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
+	call("/audit/operation/export", 500)
 	for _, s := range []string{"=SUM(1)", " +1", "-1", "@cmd"} {
 		if !strings.HasPrefix(csvSafe(s), "'") {
 			t.Fatal(s)
@@ -114,11 +138,11 @@ func TestAuditTargets(t *testing.T) {
 		{"PATCH", "/pub/totp/reset/confirm", "", "", ""},
 		{"POST", "/totp/recovery/email-code", "", "", ""},
 		{"POST", "/pub/totp/reset/email-code", "", "", ""},
-        {"POST", "/email/unbind/request", "operation", "request_email_unlink", ""},
-        {"POST", "/email/unbind", "operation", "unlink_email", ""},
-        {"POST", "/pub/email/unbind", "operation", "confirm_email_unlink", ""},
-        {"GET", "/email/unbind/status", "", "", ""},
-        {"PATCH", "/pub/email/unbind", "", "", ""},
+		{"POST", "/email/unbind/request", "operation", "request_email_unlink", ""},
+		{"POST", "/email/unbind", "operation", "unlink_email", ""},
+		{"POST", "/pub/email/unbind", "operation", "confirm_email_unlink", ""},
+		{"GET", "/email/unbind/status", "", "", ""},
+		{"PATCH", "/pub/email/unbind", "", "", ""},
 		{"POST", "/other", "", "", ""},
 		{"POST", "/user", "operation", "create", ""},
 		{"PATCH", "/user/2", "operation", "update", "2"},
@@ -150,7 +174,7 @@ func TestAuditClassificationUsesConfiguredAuthPath(t *testing.T) {
 				t.Fatalf("incorrect sensitive audit target: %s %+v", route, target)
 			}
 		}
-        login := m.AuditTarget("POST", prefix+"/pub/login")
+		login := m.AuditTarget("POST", prefix+"/pub/login")
 		if login.Kind != "login" || login.Operation != "login" {
 			t.Fatal(prefix, login)
 		}

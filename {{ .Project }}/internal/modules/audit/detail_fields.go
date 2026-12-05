@@ -2,8 +2,9 @@ package audit
 
 import (
 	"context"
-	"database/sql"
 	"errors"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
@@ -18,8 +19,8 @@ func (m *Module) GetSelected(ctx context.Context, kind string, id int64, fields 
 	}
 	var value Event
 	projection := detailProjection(&value, fields)
-	err := m.store.SQL(ctx).QueryRowContext(ctx, projection.SQL("t_audit_event")+kindWhere(kind)+" AND id=$2", kind, id).Scan(projection.Targets...)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL("t_audit_event")+kindWhere(kind)+" AND id=$2", kind, id).Scan(projection.Targets...)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {

@@ -21,13 +21,13 @@ func verifyUIPreferencePersistence(t *testing.T, ctx context.Context, store *db.
 	}
 	original, _ := json.Marshal(defaults)
 	defer func() {
-		if _, err := store.DB.ExecContext(context.Background(), `UPDATE t_dictionary SET value=$1::jsonb WHERE dictionary_key=$2`, string(original), dictionary.UIPreferenceDictionaryKey); err != nil {
+		if _, err := store.DB.Exec(context.Background(), `UPDATE t_dictionary SET value=$1::jsonb WHERE dictionary_key=$2`, string(original), dictionary.UIPreferenceDictionaryKey); err != nil {
 			t.Error(err)
 		}
 	}()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -45,7 +45,7 @@ func verifyUIPreferencePersistence(t *testing.T, ctx context.Context, store *db.
 	stored := func() map[string]any {
 		t.Helper()
 		var raw []byte
-		if err := store.DB.QueryRowContext(ctx, `SELECT metadata FROM t_user WHERE id=103`).Scan(&raw); err != nil {
+		if err := store.DB.QueryRow(ctx, `SELECT metadata FROM t_user WHERE id=103`).Scan(&raw); err != nil {
 			t.Fatal(err)
 		}
 		var value map[string]any
@@ -116,7 +116,9 @@ func verifyUIPreferencePersistence(t *testing.T, ctx context.Context, store *db.
 	// Tail has its own theme and keeps other clients and global fields intact.
 	tail := func() dictionary.UIPreferences {
 		result, err := module.InfoSelected(ctx, "admin", report.Fields{"ui_preferences"}, dictionary.TailPreferenceClient)
-		if err != nil { t.Fatal(err) }
+		if err != nil {
+			t.Fatal(err)
+		}
 		return result.UIPreferences[dictionary.TailPreferenceClient]
 	}
 	tailDefaults := tail()

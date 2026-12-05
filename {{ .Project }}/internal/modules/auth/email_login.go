@@ -2,9 +2,10 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strings"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -16,7 +17,7 @@ func (m *Module) resolveLoginUsername(ctx context.Context, identifier string) (s
 		return identifier, nil
 	}
 	email, _ := normalizeEmail(identifier)
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, `SELECT username FROM t_user WHERE username = $1 OR (email = NULLIF($2, '') AND email_verified_at IS NOT NULL) LIMIT 2`, identifier, email)
+	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT username FROM t_user WHERE username = $1 OR (email = NULLIF($2, '') AND email_verified_at IS NOT NULL) LIMIT 2`, identifier, email)
 	if err != nil {
 		return "", err
 	}
@@ -62,8 +63,8 @@ func (m *Module) loginEmail(ctx context.Context, input LoginInput) (*LoginResult
 		return nil, ErrEmailInvalid
 	}
 	var email string
-	err = m.store.SQL(ctx).QueryRowContext(ctx, `SELECT COALESCE(email, '') FROM t_user WHERE id = $1 AND email_verified_at IS NOT NULL`, user.identity.UserID).Scan(&email)
-	if errors.Is(err, sql.ErrNoRows) || email == "" && err == nil {
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(email, '') FROM t_user WHERE id = $1 AND email_verified_at IS NOT NULL`, user.identity.UserID).Scan(&email)
+	if errors.Is(err, pgx.ErrNoRows) || email == "" && err == nil {
 		return nil, ErrEmailInvalid
 	}
 	if err != nil {
@@ -142,8 +143,8 @@ func (m *Module) SendLoginEmailCode(ctx context.Context, input EmailCodeInput, i
 			}
 		}
 		if active {
-			err = m.store.SQL(ctx).QueryRowContext(ctx, `SELECT COALESCE(email, '') FROM t_user WHERE id = $1 AND email_verified_at IS NOT NULL`, user.identity.UserID).Scan(&recipient)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			err = m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(email, '') FROM t_user WHERE id = $1 AND email_verified_at IS NOT NULL`, user.identity.UserID).Scan(&recipient)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 				return nil, nil, err
 			}
 			if recipient != "" {

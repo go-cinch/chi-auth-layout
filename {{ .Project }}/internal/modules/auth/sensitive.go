@@ -3,12 +3,12 @@ package auth
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -40,8 +40,8 @@ func (m *Module) sensitiveEmail(ctx context.Context, identity authn.Identity, lo
 		query += " FOR NO KEY UPDATE"
 	}
 	var email string
-	err := m.store.SQL(ctx).QueryRowContext(ctx, query, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&email)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&email)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrUnauthorized
 	}
 	return email, err
@@ -52,7 +52,9 @@ func (m *Module) verifySensitiveCredential(ctx context.Context, challengeID, enc
 	if !ok || identity.SessionID == "" {
 		return ErrUnauthorized
 	}
-	if err := m.allowEnrollmentSensitive(ctx, identity); err != nil { return err }
+	if err := m.allowEnrollmentSensitive(ctx, identity); err != nil {
+		return err
+	}
 	raw, err := m.credentials.decrypt(challengeID, encrypted, sensitiveCredentialType, ErrVerificationInvalid)
 	if err != nil {
 		return err
@@ -103,9 +105,15 @@ func (m *Module) verifySensitiveEmail(ctx context.Context, identity authn.Identi
 
 // A reset restriction permits mailbox verification only for required enrollment.
 func (m *Module) allowEnrollmentSensitive(ctx context.Context, identity authn.Identity) error {
-	if !identity.PasswordResetRequired { return nil }
+	if !identity.PasswordResetRequired {
+		return nil
+	}
 	required, err := m.totpEnrollmentRequired(ctx, identity)
-	if err != nil { return err }
-	if !required { return authn.ErrPasswordResetRequired }
+	if err != nil {
+		return err
+	}
+	if !required {
+		return authn.ErrPasswordResetRequired
+	}
 	return nil
 }

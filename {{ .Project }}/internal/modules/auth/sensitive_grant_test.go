@@ -3,9 +3,10 @@ package auth
 import (
 	"context"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
 	"time"
+
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
@@ -27,7 +28,7 @@ func TestSensitiveVerificationCannotRestoreLoggedOutGrant(t *testing.T) {
 	}
 	expectVerificationLock(mock, 1)
 	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	store := &delayedSensitiveStore{VerificationStateStore: state, entered: make(chan struct{}), release: make(chan struct{})}
 	m.verification.state = store
@@ -81,7 +82,7 @@ func TestSensitiveProofSessionIsolationAndFixedExpiry(t *testing.T) {
 	code, _ := totpCode(secret, time.Now().Unix()/30)
 	expectVerificationLock(mock, 1)
 	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	auditCtx, auditState := auditctx.WithState(ctx)
 	proof, err := m.VerifySensitiveTOTP(auditCtx, code)
@@ -147,9 +148,9 @@ func TestTOTPLoginTicketDoesNotGrantSensitiveAccess(t *testing.T) {
 			}
 			expectVerificationLock(mock, 1)
 			expectTOTPFactor(t, m, mock, secret, -1)
-			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectCommit()
-			mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WillReturnRows(sqlmock.NewRows([]string{"login_count"}).AddRow(2))
+			mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(2))
 			result, err := m.CompleteTOTPLogin(ctx, pending.MFATicket, code)
 			if err != nil || result.AccessToken == "" {
 				t.Fatal("Verification login failed", err)
@@ -179,7 +180,7 @@ func TestSensitiveCustomLifetimeAndRefresh(t *testing.T) {
 	code, _ := totpCode(secret, time.Now().Unix()/30)
 	expectVerificationLock(mock, 1)
 	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	proof, err := m.VerifySensitiveTOTP(ctx, code)
 	if err != nil {
@@ -197,7 +198,7 @@ func TestSensitiveCustomLifetimeAndRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WillReturnRows(sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow(identity.Username, identity.Code, userStatusActive, identity.CredentialVersion, int64(1)))
+	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow(identity.Username, identity.Code, userStatusActive, identity.CredentialVersion, int64(1)))
 	expectTOTPBound(mock, true)
 	if _, err := m.Refresh(ctx, m.sessions.token(session).RefreshToken); err != nil {
 		t.Fatal(err)

@@ -2,16 +2,17 @@ package user
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -30,9 +31,9 @@ func (s *passwordFailureClearerStub) Clear(_ context.Context, userID int64) erro
 	return nil
 }
 
-func newTestModule(t *testing.T) (*Module, sqlmock.Sqlmock) {
+func newTestModule(t *testing.T) (*Module, pgxmock.PgxPoolIface) {
 	t.Helper()
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,23 +41,23 @@ func newTestModule(t *testing.T) (*Module, sqlmock.Sqlmock) {
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Error(err)
 		}
-		_ = database.Close()
+		mock.Close()
 	})
 	limits, err := pagination.New(100, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store := &db.Store{DB: database}
+	store := &db.Store{DB: mock}
 	actions := actionmodule.New(store, limits, localization.New())
 	return New(store, limits, nil, nil, actions, rolemodule.New(store, limits, actions)), mock
 }
 
-func userRows(id int64, username, code string) *sqlmock.Rows {
-	return sqlmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).
+func userRows(id int64, username, code string) *pgxmock.Rows {
+	return pgxmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).
 		AddRow(id, userTestTime, userTestTime, nil, "", username, code, nil, StatusActive, []byte(`{}`), int64(0), int64(1))
 }
 
-func expectUserGet(mock sqlmock.Sqlmock, id int64, username, code string) {
+func expectUserGet(mock pgxmock.PgxPoolIface, id int64, username, code string) {
 	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(id).WillReturnRows(userRows(id, username, code))
 }
 
@@ -66,17 +67,17 @@ func TestUserCRUD(t *testing.T) {
 	if _, err := m.Get(ctx, 0); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(99), sqlmock.AnyArg()).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(99), pgxmock.AnyArg()).WillReturnError(pgx.ErrNoRows)
 	if _, err := m.Get(ctx, 99); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(1), sqlmock.AnyArg()).WillReturnRows(userRows(1, "super", "89HEK28Y"))
+	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(1), pgxmock.AnyArg()).WillReturnRows(userRows(1, "super", "89HEK28Y"))
 	value, err := m.Get(ctx, 1)
 	if err != nil || value.Username != "super" || value.CreatedAt != userTestTime {
 		t.Fatalf("get: %#v %v", value, err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(2), sqlmock.AnyArg()).WillReturnRows(
-		sqlmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).
+	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(2), pgxmock.AnyArg()).WillReturnRows(
+		pgxmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).
 			AddRow(2, userTestTime, userTestTime, nil, "", "broken", "00000002", nil, StatusActive, []byte(`{`), int64(0), int64(1)),
 	)
 	if _, err := m.Get(ctx, 2); err == nil {
@@ -91,9 +92,9 @@ func TestUserCRUD(t *testing.T) {
 	}
 	mock.ExpectBegin()
 	expectDefaultUserPermissions(mock)
-	mock.ExpectQuery("SELECT nextval").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(6))
-	mock.ExpectExec("INSERT INTO t_user").WithArgs(int64(6), nil, "", "operator", sqlmock.AnyArg(), sqlmock.AnyArg(), StatusActive, "{}").WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectExec("INSERT INTO t_user").WithArgs(int64(6), nil, "", "operator", sqlmock.AnyArg(), sqlmock.AnyArg(), StatusActive, "{}").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(6))
+	mock.ExpectExec("INSERT INTO t_user").WithArgs(int64(6), nil, "", "operator", pgxmock.AnyArg(), pgxmock.AnyArg(), StatusActive, "{}").WillReturnResult(pgxmock.NewResult("EXEC", 0))
+	mock.ExpectExec("INSERT INTO t_user").WithArgs(int64(6), nil, "", "operator", pgxmock.AnyArg(), pgxmock.AnyArg(), StatusActive, "{}").WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectUserGet(mock, 6, "operator", "ABCDEFGH")
 	mock.ExpectCommit()
 	value, err = m.Create(ctx, CreateUserInput{Username: " operator ", Password: "x"})
@@ -114,7 +115,7 @@ func TestUserCRUD(t *testing.T) {
 		t.Fatalf("missing lock metadata: %v", err)
 	}
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user SET username").WithArgs("updated", sqlmock.AnyArg(), int64(1)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user SET username").WithArgs("updated", pgxmock.AnyArg(), int64(1)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectUserGet(mock, 1, "updated", "89HEK28Y")
 	mock.ExpectCommit()
 	value, err = m.Update(ctx, 1, UpdateUserInput{Username: &username})
@@ -126,7 +127,7 @@ func TestUserCRUD(t *testing.T) {
 	m.passwordFailures = clearer
 	metadata := map[string]any{"source": "admin"}
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user SET metadata").WithArgs(`{"source":"admin"}`, pq.Array(userActionMetadataKeys), sqlmock.AnyArg(), int64(1)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user SET metadata").WithArgs(`{"source":"admin"}`, userActionMetadataKeys, pgxmock.AnyArg(), int64(1)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectUserGet(mock, 1, "updated", "89HEK28Y")
 	mock.ExpectCommit()
 	if _, err := m.Update(ctx, 1, UpdateUserInput{Metadata: &metadata}); err != nil || len(clearer.ids) != 0 {
@@ -135,7 +136,7 @@ func TestUserCRUD(t *testing.T) {
 
 	roleID := int64(99)
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT EXISTS").WithArgs(roleID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(roleID).WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 	mock.ExpectRollback()
 	if _, err := m.Update(ctx, 1, UpdateUserInput{RoleID: &roleID}); !errors.Is(err, ErrRoleNotFound) {
 		t.Fatal(err)
@@ -145,17 +146,17 @@ func TestUserCRUD(t *testing.T) {
 		t.Fatal(err)
 	}
 	mock.ExpectBegin()
-	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("DELETE FROM t_user").WithArgs(pq.Array([]int64{1, 2})).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("DELETE FROM t_user").WithArgs([]int64{1, 2}).WillReturnResult(pgxmock.NewResult("EXEC", 2))
 	mock.ExpectCommit()
 	if err := m.Delete(ctx, 1, 2, 1); err != nil {
 		t.Fatal(err)
 	}
 	mock.ExpectBegin()
-	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("DELETE FROM t_user").WithArgs(pq.Array([]int64{99})).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("DELETE FROM t_user").WithArgs([]int64{99}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	mock.ExpectRollback()
 	if err := m.Delete(ctx, 99); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
@@ -165,8 +166,8 @@ func TestUserCRUD(t *testing.T) {
 func TestUserListAndRelations(t *testing.T) {
 	m, mock := newTestModule(t)
 	ctx := context.Background()
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE").WithArgs("%super%", sqlmock.AnyArg(), StatusActive).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
-	mock.ExpectQuery("SELECT .* FROM t_user WHERE").WithArgs("%super%", sqlmock.AnyArg(), StatusActive, sqlmock.AnyArg(), int32(1), int64(0)).WillReturnRows(userRows(1, "super", "89HEK28Y"))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE").WithArgs("%super%", pgxmock.AnyArg(), StatusActive).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
+	mock.ExpectQuery("SELECT .* FROM t_user WHERE").WithArgs("%super%", pgxmock.AnyArg(), StatusActive, pgxmock.AnyArg(), int32(1), int64(0)).WillReturnRows(userRows(1, "super", "89HEK28Y"))
 	status := StatusActive
 	result, err := m.List(ctx, ListUsersInput{Username: "super", Statuses: []int16{status}})
 	if err != nil || result.Total != 1 || len(result.Items) != 1 {
@@ -174,7 +175,7 @@ func TestUserListAndRelations(t *testing.T) {
 	}
 	codes := []string{"%ABCDEFGH%", "%IJKLMNOP%"}
 	statuses := []int16{StatusPending, StatusLocked}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE.*unnest.*END.* = ANY").WithArgs(pq.Array(codes), sqlmock.AnyArg(), pq.Array(statuses)).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE.*unnest.*END.* = ANY").WithArgs(codes, pgxmock.AnyArg(), statuses).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	result, err = m.List(ctx, ListUsersInput{Code: "ABCDEFGH,IJKLMNOP", Statuses: statuses})
 	if err != nil || result.Total != 0 {
 		t.Fatalf("list by codes and statuses: %#v %v", result, err)
@@ -189,12 +190,12 @@ func TestUserListAndRelations(t *testing.T) {
 		t.Fatalf("invalid status: %v", err)
 	}
 
-	mock.ExpectQuery("SELECT u.id").WithArgs(int64(1)).WillReturnRows(sqlmock.NewRows([]string{"id", "username", "code"}).AddRow(3, "readonly", "EXP78RGH"))
+	mock.ExpectQuery("SELECT u.id").WithArgs(int64(1)).WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code"}).AddRow(3, "readonly", "EXP78RGH"))
 	summaries, err := m.SummariesByGroup(ctx, m.store.DB, 1)
 	if err != nil || len(summaries) != 1 || summaries[0].Username != "readonly" {
 		t.Fatalf("summaries: %#v %v", summaries, err)
 	}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE id").WithArgs(pq.Array([]int64{1, 2})).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(2))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE id").WithArgs([]int64{1, 2}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(2))
 	ids, err := m.ValidateIDs(ctx, m.store.DB, []int64{1, 2, 1})
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("validate: %#v %v", ids, err)
@@ -222,7 +223,7 @@ func TestUserHelpers(t *testing.T) {
 	if _, err := normalizeReferenceIDs([]int64{-1}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	if !errors.Is(mapWriteError(&pq.Error{Code: "23505"}), ErrConflict) {
+	if !errors.Is(mapWriteError(&pgconn.PgError{Code: "23505"}), ErrConflict) {
 		t.Fatal("unique not mapped")
 	}
 	cyclic := map[string]any{}
@@ -244,23 +245,23 @@ func TestUserRelationsAndFullUpdate(t *testing.T) {
 	ctx := context.Background()
 	roleID := int64(1)
 	codes := []string{"ABCDEFGH"}
-	actionRows := func() *sqlmock.Rows {
-		return sqlmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).
+	actionRows := func() *pgxmock.Rows {
+		return pgxmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).
 			AddRow(1, userTestTime, userTestTime, "ABCDEFGH", "Demo", "demo.read", "admin", `{"ui":[],"endpoints":[]}`)
 	}
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT EXISTS").WithArgs(roleID).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery("SELECT .* FROM t_action WHERE code").WithArgs(pq.Array(codes)).WillReturnRows(actionRows())
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(roleID).WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(true))
+	mock.ExpectQuery("SELECT .* FROM t_action WHERE code").WithArgs(codes).WillReturnRows(actionRows())
 	expectDefaultUserPermissions(mock)
-	mock.ExpectQuery("SELECT nextval").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(7))
-	mock.ExpectExec("INSERT INTO t_user").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(7))
+	mock.ExpectExec("INSERT INTO t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(7)).WillReturnRows(
-		sqlmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).
-			AddRow(7, userTestTime, userTestTime, 1, "ABCDEFGH", "operator", "QWERTYUI", userTestTime, StatusLocked, []byte(`{"source":"admin","lock_expired_at":0}`), int64(2), int64(1)),
+		pgxmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).
+			AddRow(7, userTestTime, userTestTime, int64(1), "ABCDEFGH", "operator", "QWERTYUI", userTestTime, StatusLocked, []byte(`{"source":"admin","lock_expired_at":0}`), int64(2), int64(1)),
 	)
-	mock.ExpectQuery("SELECT .* FROM t_action WHERE code").WithArgs(pq.Array(codes)).WillReturnRows(actionRows())
+	mock.ExpectQuery("SELECT .* FROM t_action WHERE code").WithArgs(codes).WillReturnRows(actionRows())
 	mock.ExpectQuery("SELECT .* FROM t_role WHERE id").WithArgs(roleID).WillReturnRows(
-		sqlmock.NewRows([]string{"id", "created_at", "updated_at", "name", "word", "action"}).AddRow(1, userTestTime, userTestTime, "Admin", "admin", ""),
+		pgxmock.NewRows([]string{"id", "created_at", "updated_at", "name", "word", "action"}).AddRow(1, userTestTime, userTestTime, "Admin", "admin", ""),
 	)
 	mock.ExpectCommit()
 	value, err := m.Create(ctx, CreateUserInput{Username: "operator", Password: "secret1", RoleID: &roleID, ActionCodes: codes})
@@ -272,7 +273,7 @@ func TestUserRelationsAndFullUpdate(t *testing.T) {
 	zeroRole := int64(0)
 	emptyCodes := []string{}
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user SET role_id").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user SET role_id").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectUserGet(mock, 1, "super", "89HEK28Y")
 	mock.ExpectCommit()
 	value, err = m.Update(ctx, 1, UpdateUserInput{RoleID: &zeroRole, ActionCodes: &emptyCodes, Metadata: &metadata})
@@ -280,7 +281,7 @@ func TestUserRelationsAndFullUpdate(t *testing.T) {
 		t.Fatalf("full update: %#v %v", value, err)
 	}
 
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE id").WithArgs(pq.Array([]int64{99})).WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE id").WithArgs([]int64{99}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(0))
 	if _, err := m.ValidateIDs(ctx, m.store.DB, []int64{99}); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
@@ -294,20 +295,18 @@ func TestUserListBatchesRelations(t *testing.T) {
 	for _, size := range []int32{10, 50, 100} {
 		t.Run(strconv.Itoa(int(size)), func(t *testing.T) {
 			m, mock := newTestModule(t)
-			// A single connection also detects nested queries before page rows are closed.
-			m.store.DB.SetMaxOpenConns(1)
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			mock.ExpectQuery("SELECT COUNT.*FROM t_user").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(size))
-			rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"})
+			mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(size))
+			rows := pgxmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"})
 			for i := size; i > 0; i-- {
-				rows.AddRow(i, userTestTime, userTestTime, 7, "WRITE,READ,MISSING", "tester", "USERCODE", userTestTime, StatusActive, []byte(`{"source":"admin"}`), 2, 5)
+				rows.AddRow(i, userTestTime, userTestTime, int64(7), "WRITE,READ,MISSING", "tester", "USERCODE", userTestTime, StatusActive, []byte(`{"source":"admin"}`), 2, 5)
 			}
-			mock.ExpectQuery("SELECT .* FROM t_user ORDER BY id DESC LIMIT").WithArgs(sqlmock.AnyArg(), size, int64(0)).WillReturnRows(rows).RowsWillBeClosed()
-			mock.ExpectQuery(`SELECT .* FROM t_role WHERE id = ANY`).WithArgs(pq.Array([]int64{7})).WillReturnRows(
-				sqlmock.NewRows([]string{"id", "created_at", "updated_at", "name", "word", "action"}).AddRow(7, userTestTime, userTestTime, "Editor", "editor", "READ,DELETE,WRITE"))
-			mock.ExpectQuery(`SELECT .* FROM t_action WHERE code = ANY`).WithArgs(pq.Array([]string{"WRITE", "READ", "MISSING", "DELETE"})).WillReturnRows(
-				sqlmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).
+			mock.ExpectQuery("SELECT .* FROM t_user ORDER BY id DESC LIMIT").WithArgs(pgxmock.AnyArg(), size, int64(0)).WillReturnRows(rows).RowsWillBeClosed()
+			mock.ExpectQuery(`SELECT .* FROM t_role WHERE id = ANY`).WithArgs([]int64{7}).WillReturnRows(
+				pgxmock.NewRows([]string{"id", "created_at", "updated_at", "name", "word", "action"}).AddRow(7, userTestTime, userTestTime, "Editor", "editor", "READ,DELETE,WRITE"))
+			mock.ExpectQuery(`SELECT .* FROM t_action WHERE code = ANY`).WithArgs([]string{"WRITE", "READ", "MISSING", "DELETE"}).WillReturnRows(
+				pgxmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).
 					AddRow(1, userTestTime, userTestTime, "READ", "Demo", "read", "admin", `{"ui":[],"endpoints":[]}`).
 					AddRow(3, userTestTime, userTestTime, "DELETE", "Demo", "delete", "admin", `{"ui":[],"endpoints":[]}`).
 					AddRow(2, userTestTime, userTestTime, "WRITE", "Demo", "write", "admin", `{"ui":[],"endpoints":[]}`))
@@ -337,24 +336,24 @@ func TestUserListRejectsPartialResults(t *testing.T) {
 	for _, stage := range []string{"page", "scan", "iteration", "roles", "actions"} {
 		t.Run(stage, func(t *testing.T) {
 			m, mock := newTestModule(t)
-			mock.ExpectQuery("SELECT COUNT.*FROM t_user").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
-			page := mock.ExpectQuery("SELECT .* FROM t_user ORDER BY")
-			rows := sqlmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).AddRow(1, userTestTime, userTestTime, 7, "READ", "tester", "USERCODE", nil, StatusActive, []byte(`{}`), 0, 1)
+			mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
+			page := mock.ExpectQuery("SELECT .* FROM t_user ORDER BY").WithArgs(anySQLArgs{})
+			rows := pgxmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).AddRow(1, userTestTime, userTestTime, int64(7), "READ", "tester", "USERCODE", nil, StatusActive, []byte(`{}`), 0, 1)
 			switch stage {
 			case "page":
-				page.WillReturnError(sql.ErrConnDone)
+				page.WillReturnError(pgconn.ErrConnClosed)
 			case "scan":
-				page.WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("invalid"))
+				page.WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow("invalid"))
 			case "iteration":
-				page.WillReturnRows(rows.RowError(0, sql.ErrConnDone))
+				page.WillReturnRows(rows.RowError(0, pgconn.ErrConnClosed))
 			default:
 				page.WillReturnRows(rows)
-				roles := mock.ExpectQuery("SELECT .* FROM t_role WHERE id = ANY")
+				roles := mock.ExpectQuery("SELECT .* FROM t_role WHERE id = ANY").WithArgs(anySQLArgs{})
 				if stage == "roles" {
-					roles.WillReturnError(sql.ErrConnDone)
+					roles.WillReturnError(pgconn.ErrConnClosed)
 				} else {
-					roles.WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at", "name", "word", "action"}).AddRow(7, userTestTime, userTestTime, "Reader", "reader", "READ"))
-					mock.ExpectQuery("SELECT .* FROM t_action WHERE code = ANY").WillReturnError(sql.ErrConnDone)
+					roles.WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "updated_at", "name", "word", "action"}).AddRow(7, userTestTime, userTestTime, "Reader", "reader", "READ"))
+					mock.ExpectQuery("SELECT .* FROM t_action WHERE code = ANY").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 				}
 			}
 			result, err := m.List(t.Context(), ListUsersInput{})
@@ -371,7 +370,7 @@ func TestLastLoggedInTimeRanges(t *testing.T) {
 	for _, input := range []ListUsersInput{
 		{LastLoggedInFrom: &from}, {LastLoggedInTo: &to}, {LastLoggedInFrom: &from, LastLoggedInTo: &to},
 	} {
-		expected := mock.ExpectQuery("SELECT COUNT.*last_logged_in_at > 0")
+		expected := mock.ExpectQuery("SELECT COUNT.*last_logged_in_at > 0").WithArgs(anySQLArgs{})
 		if input.LastLoggedInFrom != nil && input.LastLoggedInTo != nil {
 			expected.WithArgs(from, to)
 		} else if input.LastLoggedInFrom != nil {
@@ -379,7 +378,7 @@ func TestLastLoggedInTimeRanges(t *testing.T) {
 		} else {
 			expected.WithArgs(to)
 		}
-		expected.WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+		expected.WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 		if value, err := m.List(t.Context(), input); err != nil || value.Total != 0 {
 			t.Fatalf("single/paired bounds: %#v %v", value, err)
 		}
@@ -394,12 +393,12 @@ func TestLastLoggedInTimeRanges(t *testing.T) {
 	// Count and page SQL share both timestamp predicates and the status filter.
 	createdFrom, createdTo := int64(10), int64(20)
 	size := int32(10)
-	mock.ExpectQuery("SELECT COUNT.*created_at >=.*created_at <.*last_logged_in_at > 0.*last_logged_in_at >=.*last_logged_in_at <").
-		WithArgs(sqlmock.AnyArg(), StatusActive, createdFrom, createdTo, from, to).
-		WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
-	mock.ExpectQuery("SELECT id, created_at.*created_at >=.*created_at <.*last_logged_in_at > 0.*last_logged_in_at >=.*last_logged_in_at <.*ORDER BY id DESC").
-		WithArgs(sqlmock.AnyArg(), StatusActive, createdFrom, createdTo, from, to, sqlmock.AnyArg(), size, int64(0)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).AddRow(1, 15, 15, nil, "", "time-filter", "TIME0001", 150, StatusActive, []byte(`{}`), 0, 1))
+	mock.ExpectQuery("SELECT COUNT.*created_at >=.*created_at <.*last_logged_in_at > 0.*last_logged_in_at >=.*last_logged_in_at <").WithArgs(anySQLArgs{}).
+		WithArgs(pgxmock.AnyArg(), StatusActive, createdFrom, createdTo, from, to).
+		WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
+	mock.ExpectQuery("SELECT id, created_at.*created_at >=.*created_at <.*last_logged_in_at > 0.*last_logged_in_at >=.*last_logged_in_at <.*ORDER BY id DESC").WithArgs(anySQLArgs{}).
+		WithArgs(pgxmock.AnyArg(), StatusActive, createdFrom, createdTo, from, to, pgxmock.AnyArg(), size, int64(0)).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}).AddRow(1, 15, 15, nil, "", "time-filter", "TIME0001", int64(150), StatusActive, []byte(`{}`), 0, 1))
 	value, err := m.List(t.Context(), ListUsersInput{CreatedFrom: &createdFrom, CreatedTo: &createdTo, LastLoggedInFrom: &from, LastLoggedInTo: &to, Statuses: []int16{StatusActive}, PageSize: &size})
 	if err != nil || value.Total != 1 || len(value.Items) != 1 || value.Items[0].LastLoggedInAt == nil || *value.Items[0].LastLoggedInAt != 150 {
 		t.Fatalf("combined list: %#v %v", value, err)
@@ -408,7 +407,9 @@ func TestLastLoggedInTimeRanges(t *testing.T) {
 
 type userPermissionPolicy struct{}
 
-func (userPermissionPolicy) RequireUserEditControl(context.Context, string) error { return authn.ErrPermissionGrantRequired }
+func (userPermissionPolicy) RequireUserEditControl(context.Context, string) error {
+	return authn.ErrPermissionGrantRequired
+}
 
 func (userPermissionPolicy) RequireAllPermissions(context.Context) error {
 	return authn.ErrPermissionAdministrationRequired
@@ -446,9 +447,9 @@ func TestUserAssignmentAndCredentialPolicies(t *testing.T) {
 		}
 	}
 	mock.ExpectBegin()
-	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("DELETE FROM t_user").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("DELETE FROM t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	if err := m.Delete(t.Context(), 2); err != nil {
 		t.Fatal(err)
@@ -463,29 +464,68 @@ func (userPermissionPolicy) RequirePermissionOperation(ctx context.Context, reso
 	return userPermissionPolicy{}.RequirePermissionGrant(ctx)
 }
 
-func expectDefaultUserPermissions(mock sqlmock.Sqlmock) {
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("SELECT a.code FROM t_action AS a").WillReturnRows(sqlmock.NewRows([]string{"code"}))
+func expectDefaultUserPermissions(mock pgxmock.PgxPoolIface) {
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectQuery("SELECT a.code FROM t_action AS a").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"code"}))
 }
 
 func TestDeleteReferenceFailuresRollBack(t *testing.T) {
-    for _, stage := range []string{"lock", "detach", "delete", "commit"} {
-        t.Run(stage, func(t *testing.T) {
-            m, mock := newTestModule(t)
-            failure := errors.New("injected failure")
-            mock.ExpectBegin()
-            steps := []string{"SELECT id FROM t_user .* FOR UPDATE", "UPDATE t_msg SET sender_id = NULL, updated_at", "DELETE FROM t_user"}
-            for index, statement := range steps {
-                query := mock.ExpectExec(statement)
-                if stage == []string{"lock", "detach", "delete"}[index] {
-                    query.WillReturnError(failure)
-                    break
-                }
-                query.WillReturnResult(sqlmock.NewResult(0, 1))
-            }
-            if stage == "commit" { mock.ExpectCommit().WillReturnError(failure) } else { mock.ExpectRollback() }
-            if err := m.Delete(t.Context(), 9); !errors.Is(err, failure) { t.Fatalf("error=%v", err) }
-            if err := mock.ExpectationsWereMet(); err != nil { t.Fatal(err) }
-        })
-    }
+	for _, stage := range []string{"lock", "detach", "delete", "commit"} {
+		t.Run(stage, func(t *testing.T) {
+			m, mock := newTestModule(t)
+			failure := errors.New("injected failure")
+			mock.ExpectBegin()
+			steps := []string{"SELECT id FROM t_user .* FOR UPDATE", "UPDATE t_msg SET sender_id = NULL, updated_at", "DELETE FROM t_user"}
+			for index, statement := range steps {
+				query := mock.ExpectExec(statement).WithArgs(anySQLArgs{})
+				if stage == []string{"lock", "detach", "delete"}[index] {
+					query.WillReturnError(failure)
+					break
+				}
+				query.WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			}
+			if stage == "commit" {
+				mock.ExpectCommit().WillReturnError(failure)
+			} else {
+				mock.ExpectRollback()
+			}
+			if err := m.Delete(t.Context(), 9); !errors.Is(err, failure) {
+				t.Fatalf("error=%v", err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+type anySQLArgs struct{}
+
+func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
+	maxIndex := 0
+	inQuote := false
+	for index := 0; index < len(sql); index++ {
+		if sql[index] == '\'' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote || sql[index] != '$' {
+			continue
+		}
+		value := 0
+		digits := 0
+		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
+			index++
+			digits++
+			value = value*10 + int(sql[index]-'0')
+		}
+		if digits > 0 && value > maxIndex {
+			maxIndex = value
+		}
+	}
+	args := make([]any, maxIndex)
+	for index := range args {
+		args[index] = pgxmock.AnyArg()
+	}
+	return sql, args, nil
 }

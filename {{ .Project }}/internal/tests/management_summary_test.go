@@ -30,7 +30,7 @@ func TestManagementSummaryPostgres(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -116,7 +116,7 @@ func TestManagementSummaryPostgres(t *testing.T) {
 	}
 	// Explicit read-only transaction guards against persisting expired user locks.
 	err = store.Tx(ctx, func(tx context.Context) error {
-		if _, err := store.SQL(tx).ExecContext(tx, `SET TRANSACTION READ ONLY`); err != nil {
+		if _, err := store.SQL(tx).Exec(tx, `SET TRANSACTION READ ONLY`); err != nil {
 			return err
 		}
 		value, err := users.Summary(tx, user.SummaryInput{Days: 14, TimeZone: "Asia/Shanghai"})
@@ -184,7 +184,7 @@ func TestManagementSummaryPostgres(t *testing.T) {
 	}
 	var storedStatus int
 	var updated int64
-	if err := store.DB.QueryRowContext(ctx, `SELECT status,updated_at FROM t_user WHERE id=3`).Scan(&storedStatus, &updated); err != nil || storedStatus != 2 || updated != 42 {
+	if err := store.DB.QueryRow(ctx, `SELECT status,updated_at FROM t_user WHERE id=3`).Scan(&storedStatus, &updated); err != nil || storedStatus != 2 || updated != 42 {
 		t.Fatalf("summary persisted unlock: %d %d %v", storedStatus, updated, err)
 	}
 	exec(`DELETE FROM t_msg WHERE id=3`)
@@ -206,13 +206,13 @@ func TestManagementSummaryPermissionBoundary(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
 	exec(`UPDATE t_user SET role_id=NULL,action='',login_count=1 WHERE id=2`)
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRowContext(ctx, `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	memorySessions := auth.NewMemorySessionStore()
@@ -298,7 +298,7 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 			ctx := t.Context()
 			exec := func(query string, args ...any) {
 				t.Helper()
-				if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+				if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -386,7 +386,7 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 			assertSummary(14, 2)
 			assertSummary(30, 4)
 			var resetCount, resetLast int64
-			if err := store.DB.QueryRowContext(ctx, `SELECT login_count,last_logged_in_at FROM t_user WHERE username='password_reset'`).Scan(&resetCount, &resetLast); err != nil || resetCount != 0 || resetLast != lastCompleteLogin {
+			if err := store.DB.QueryRow(ctx, `SELECT login_count,last_logged_in_at FROM t_user WHERE username='password_reset'`).Scan(&resetCount, &resetLast); err != nil || resetCount != 0 || resetLast != lastCompleteLogin {
 				t.Fatalf("summary changed reset account: %d %d %v", resetCount, resetLast, err)
 			}
 		})
@@ -412,7 +412,7 @@ func TestUserCalendarDayDrilldownPostgres(t *testing.T) {
 			ctx := t.Context()
 			exec := func(query string, args ...any) {
 				t.Helper()
-				if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+				if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 					t.Fatal(err)
 				}
 			}

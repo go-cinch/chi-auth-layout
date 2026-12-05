@@ -19,28 +19,28 @@ type Target struct {
 
 type Event struct {
 	// A login request may also perform a separately auditable operation on the account.
-	AdditionalUserOperation string `json:"-"`
-	StepUpFingerprint string          `json:"step_up_fingerprint"`
-	StepUpVerifiedAt  int64           `json:"step_up_verified_at"`
-	Header         json.RawMessage `json:"header"`
-	Operation      string          `json:"operation"`
-	ResourceType   string          `json:"resource_type"`
-	ResourceID     string          `json:"resource_id"`
-	RequestParams  json.RawMessage `json:"request_params"`
-	ResponseParams json.RawMessage `json:"response_params"`
-	Kind           string          `json:"kind"`
-	UserID         int64           `json:"user_id"`
-	Username       string          `json:"username"`
-	Module         string          `json:"module"`
-	Method         string          `json:"method"`
-	Path           string          `json:"path"`
-	IP             string          `json:"ip"`
-	UserAgent      string          `json:"user_agent"`
-	TraceID        string          `json:"trace_id"`
-	ErrorCode      string          `json:"error_code"`
-	Status         int             `json:"status"`
-	DurationMS     int64           `json:"duration_ms"`
-	OccurredAt     int64           `json:"occurred_at"`
+	AdditionalUserOperation string          `json:"-"`
+	StepUpFingerprint       string          `json:"step_up_fingerprint"`
+	StepUpVerifiedAt        int64           `json:"step_up_verified_at"`
+	Header                  json.RawMessage `json:"header"`
+	Operation               string          `json:"operation"`
+	ResourceType            string          `json:"resource_type"`
+	ResourceID              string          `json:"resource_id"`
+	RequestParams           json.RawMessage `json:"request_params"`
+	ResponseParams          json.RawMessage `json:"response_params"`
+	Kind                    string          `json:"kind"`
+	UserID                  int64           `json:"user_id"`
+	Username                string          `json:"username"`
+	Module                  string          `json:"module"`
+	Method                  string          `json:"method"`
+	Path                    string          `json:"path"`
+	IP                      string          `json:"ip"`
+	UserAgent               string          `json:"user_agent"`
+	TraceID                 string          `json:"trace_id"`
+	ErrorCode               string          `json:"error_code"`
+	Status                  int             `json:"status"`
+	DurationMS              int64           `json:"duration_ms"`
+	OccurredAt              int64           `json:"occurred_at"`
 }
 
 type key struct{}

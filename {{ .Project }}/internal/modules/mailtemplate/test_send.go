@@ -2,11 +2,11 @@ package mailtemplate
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/mail"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
@@ -47,8 +47,8 @@ func (m *Module) TestSend(ctx context.Context, id int64, input TestSendInput) er
 		return authn.ErrUnauthorized
 	}
 	var recipient string
-	err = m.store.SQL(ctx).QueryRowContext(ctx, `SELECT COALESCE(CASE WHEN email_verified_at IS NOT NULL THEN email END, '') FROM t_user WHERE id=$1 AND credential_version=$2`, identity.UserID, identity.CredentialVersion).Scan(&recipient)
-	if errors.Is(err, sql.ErrNoRows) {
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(CASE WHEN email_verified_at IS NOT NULL THEN email END, '') FROM t_user WHERE id=$1 AND credential_version=$2`, identity.UserID, identity.CredentialVersion).Scan(&recipient)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return authn.ErrUnauthorized
 	}
 	if err != nil {

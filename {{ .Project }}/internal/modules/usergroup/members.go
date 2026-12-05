@@ -2,14 +2,14 @@ package usergroup
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
@@ -74,7 +74,7 @@ func (m *Module) enrich(ctx context.Context, executor db.SQLExecutor, items []Us
   ) p), '[]'::jsonb)`)
 	}
 	// One statement for the whole page; count and preview share a database snapshot.
-	rows, err := executor.QueryContext(ctx, "SELECT "+strings.Join(expressions, ", ")+" FROM unnest($1::bigint[]) AS g(id)", pq.Array(ids))
+	rows, err := executor.Query(ctx, "SELECT "+strings.Join(expressions, ", ")+" FROM unnest($1::bigint[]) AS g(id)", ids)
 	if err != nil {
 		return fmt.Errorf("query member previews: %w", err)
 	}
@@ -138,8 +138,8 @@ func (m *Module) ListMembers(ctx context.Context, id int64, input ListMembersInp
 		return result, nil
 	}
 	var found int64
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT id FROM t_user_group WHERE id = $1", id).Scan(&found); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT id FROM t_user_group WHERE id = $1", id).Scan(&found); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -150,7 +150,7 @@ func (m *Module) ListMembers(ctx context.Context, id int64, input ListMembersInp
 		where += " AND (u.username ILIKE $2 ESCAPE '!' OR u.code ILIKE $2 ESCAPE '!')"
 		args = append(args, like(q))
 	}
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM t_user u"+where, args...).Scan(&result.Total); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_user u"+where, args...).Scan(&result.Total); err != nil {
 		return nil, err
 	}
 	offset := int64(page-1) * int64(size)
@@ -158,7 +158,7 @@ func (m *Module) ListMembers(ctx context.Context, id int64, input ListMembersInp
 		return result, nil
 	}
 	args = append(args, size, offset)
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, fmt.Sprintf("SELECT u.id, u.username, u.code FROM t_user u%s ORDER BY u.id LIMIT $%d OFFSET $%d", where, len(args)-1, len(args)), args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, fmt.Sprintf("SELECT u.id, u.username, u.code FROM t_user u%s ORDER BY u.id LIMIT $%d OFFSET $%d", where, len(args)-1, len(args)), args...)
 	if err != nil {
 		return nil, err
 	}
@@ -174,11 +174,11 @@ func (m *Module) ListMembers(ctx context.Context, id int64, input ListMembersInp
 }
 
 func replaceUsers(ctx context.Context, executor db.SQLExecutor, groupID int64, users []int64) error {
-	if _, err := executor.ExecContext(ctx, `DELETE FROM t_user_user_group_relation WHERE user_group_id = $1`, groupID); err != nil {
+	if _, err := executor.Exec(ctx, `DELETE FROM t_user_user_group_relation WHERE user_group_id = $1`, groupID); err != nil {
 		return fmt.Errorf("replace user group members: %w", err)
 	}
 	for _, userID := range users {
-		if _, err := executor.ExecContext(ctx, `INSERT INTO t_user_user_group_relation (user_id, user_group_id) VALUES ($1, $2)`, userID, groupID); err != nil {
+		if _, err := executor.Exec(ctx, `INSERT INTO t_user_user_group_relation (user_id, user_group_id) VALUES ($1, $2)`, userID, groupID); err != nil {
 			return fmt.Errorf("add user group member: %w", err)
 		}
 	}
@@ -229,16 +229,16 @@ func memberDelta(input UpdateUserGroupInput) ([]int64, []int64, error) {
 
 func applyMemberDelta(ctx context.Context, executor db.SQLExecutor, id int64, added, removed []int64) error {
 	if len(removed) > 0 {
-		if _, err := executor.ExecContext(ctx, "DELETE FROM t_user_user_group_relation WHERE user_group_id = $1 AND user_id = ANY($2)", id, pq.Array(removed)); err != nil {
+		if _, err := executor.Exec(ctx, "DELETE FROM t_user_user_group_relation WHERE user_group_id = $1 AND user_id = ANY($2)", id, removed); err != nil {
 			return err
 		}
 	}
 	if len(added) > 0 {
-		_, err := executor.ExecContext(ctx, `INSERT INTO t_user_user_group_relation (user_group_id, user_id)
+		_, err := executor.Exec(ctx, `INSERT INTO t_user_user_group_relation (user_group_id, user_id)
    SELECT $1, user_id FROM unnest($2::bigint[]) AS users(user_id)
-   ON CONFLICT (user_id, user_group_id) DO NOTHING`, id, pq.Array(added))
+   ON CONFLICT (user_id, user_group_id) DO NOTHING`, id, added)
 		if err != nil {
-			var pgError *pq.Error
+			var pgError *pgconn.PgError
 			if errors.As(err, &pgError) && pgError.Code == "23503" {
 				return ErrUserNotFound
 			}

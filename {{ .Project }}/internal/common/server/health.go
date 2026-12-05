@@ -4,11 +4,8 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
-	"{{ .Computed.module_name_final }}/internal/common/apperror"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
 	"time"
+	"{{ .Computed.module_name_final }}/internal/common/apperror"
 )
 
 const healthCheckTimeout = 5 * time.Second
@@ -29,16 +26,8 @@ func (*Health) Name() string {
 
 func (*Health) Public() bool { return true }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (h *Health) HTTP(r *gin.RouterGroup) {
-	r.GET("", gin.WrapH(h.handler()))
-}
-
-func (h *Health) handler() http.Handler {
-{{ else -}}
 func (h *Health) HTTP() http.Handler {
-{{ end -}}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return wrapRecordedHealth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			WriteError(w, r, http.StatusMethodNotAllowed, apperror.MethodNotAllowed)
 			return
@@ -60,5 +49,5 @@ func (h *Health) HTTP() http.Handler {
 			return
 		}
 		WriteOK(w)
-	})
+	}))
 }

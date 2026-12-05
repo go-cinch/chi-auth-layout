@@ -26,7 +26,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -95,7 +95,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	version := func(want int64) {
 		t.Helper()
 		var got int64
-		if err := store.DB.QueryRowContext(ctx, `SELECT credential_version FROM t_user WHERE id=101`).Scan(&got); err != nil {
+		if err := store.DB.QueryRow(ctx, `SELECT credential_version FROM t_user WHERE id=101`).Scan(&got); err != nil {
 			t.Fatal(err)
 		}
 		if got != want {
@@ -167,7 +167,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	}
 	version(3)
 	var storedHash string
-	if err := store.DB.QueryRowContext(ctx, `SELECT password FROM t_user WHERE id=101`).Scan(&storedHash); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT password FROM t_user WHERE id=101`).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(resetPassword)); err != nil {

@@ -4,8 +4,14 @@ import (
 	"context"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverdatabasesql"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+{{- if .Computed.enable_trace_final }}
+	"github.com/riverqueue/river/rivertype"
+	"go.opentelemetry.io/otel/attribute"
+	"{{ .Computed.module_name_final }}/internal/common/tracing"
+{{- end }}
 )
 
 type emailDelivery struct {
@@ -58,10 +64,17 @@ func (e *EmailCodes) StartWorkers(ctx context.Context) (func(), error) {
 		periodic = append(periodic, scan)
 	}
 
-	client, err := river.NewClient(riverdatabasesql.New(e.store.DB), &river.Config{
+	var pool *pgxpool.Pool
+	if pooled, ok := e.store.DB.(*pgxpool.Pool); ok {
+		pool = pooled
+	}
+	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
 		Workers:              workers,
 		Queues:               queues,
 		PeriodicJobs:         periodic,
+{{- if .Computed.enable_trace_final }}
+		Middleware:           []rivertype.Middleware{riverTraceMiddleware()},
+{{- end }}
 		RescueStuckJobsAfter: 90 * time.Second,
 	})
 	if err != nil {
@@ -72,3 +85,27 @@ func (e *EmailCodes) StartWorkers(ctx context.Context) (func(), error) {
 	}
 	return func() { _ = client.StopAndCancel(context.WithoutCancel(ctx)) }, nil
 }
+{{- if .Computed.enable_trace_final }}
+
+func riverTraceMiddleware() rivertype.WorkerMiddleware {
+	return river.WorkerMiddlewareFunc(func(ctx context.Context, job *rivertype.JobRow, doInner func(ctx context.Context) error) (err error) {
+		var attrs []attribute.KeyValue
+		name := "river.work"
+		if job != nil {
+			if job.Kind != "" {
+				name = "river.work " + job.Kind
+			}
+			attrs = []attribute.KeyValue{
+				attribute.String("messaging.system", "river"),
+				attribute.String("messaging.destination.name", job.Queue),
+				attribute.String("river.job.kind", job.Kind),
+				attribute.Int64("river.job.id", job.ID),
+				attribute.Int("river.job.attempt", job.Attempt),
+			}
+		}
+		ctx, endTrace := tracing.StartConsumer(ctx, name, attrs...)
+		defer func() { endTrace(err) }()
+		return doInner(ctx)
+	})
+}
+{{- end }}

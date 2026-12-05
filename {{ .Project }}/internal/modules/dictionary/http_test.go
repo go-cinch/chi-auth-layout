@@ -3,42 +3,38 @@ package dictionary
 import (
 	"bytes"
 	"context"
-	"database/sql"
-	"errors"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestDeleteFailureLogIncludesCount(t *testing.T) {
 	m, _, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" }}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else }}
+
 	handler := m.HTTP()
-{{ end }}
+
 	var output bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	mock.ExpectBegin()
 	expectCatalogTarget(mock, false, 42, 43)
-	mock.ExpectExec("DELETE FROM t_dictionary").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	mock.ExpectRollback()
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/42,43", nil))
 	var entry map[string]any
-	if err := json.Unmarshal(output.Bytes(), &entry); err != nil { t.Fatal(err) }
+	if err := json.Unmarshal(output.Bytes(), &entry); err != nil {
+		t.Fatal(err)
+	}
 	if w.Code != 500 || entry["count"] != float64(2) || entry["operation"] != "delete_dictionaries" || entry["outcome"] != "failure" || !strings.Contains(entry["msg"].(string), "delete 2 dictionaries failed") || entry["error"] == nil {
 		t.Fatalf("failure log: %s", output.String())
 	}
@@ -49,13 +45,7 @@ func TestDictionaryHTTP(t *testing.T) {
 	if m.Name() != "/dictionary" || !m.Idempotent() {
 		t.Fatal(m.Name())
 	}
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	request := func(method, target, body string, want int) string {
 		t.Helper()
 		recorder := httptest.NewRecorder()
@@ -68,7 +58,7 @@ func TestDictionaryHTTP(t *testing.T) {
 	request(http.MethodGet, "/pub/i18n", "", http.StatusNotFound)
 
 	request(http.MethodGet, "/bad", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(int64(1)).WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(int64(1)).WillReturnError(pgconn.ErrConnClosed)
 	request(http.MethodGet, "/1", "", http.StatusInternalServerError)
 	expectDictionaryGet(mock, 1, "TEST", "Test", `[1]`, true)
 	request(http.MethodGet, "/1", "", http.StatusOK)
@@ -76,7 +66,7 @@ func TestDictionaryHTTP(t *testing.T) {
 	// Every committed write must still respond 200 when cache invalidation fails.
 	m.cache = &faultValueCache{ValueCache: cache, invalidate: func(context.Context) error { return errors.New("redis unavailable") }}
 	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
+	mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(3))
 	expectDictionaryGet(mock, 3, "TEST_VALUES", "Test Values", `[1]`, true)
 	mock.ExpectCommit()
 	request(http.MethodPost, "/", `{"key":"TEST_VALUES","name":"Test Values","value":[1]}`, http.StatusOK)
@@ -84,7 +74,7 @@ func TestDictionaryHTTP(t *testing.T) {
 	request(http.MethodPatch, "/1", `{}`, http.StatusBadRequest)
 	name := "Updated"
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_dictionary SET name").WithArgs(name, sqlmock.AnyArg(), int64(1)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_dictionary SET name").WithArgs(name, pgxmock.AnyArg(), int64(1)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectDictionaryGet(mock, 1, "TEST", name, `[1]`, true)
 	mock.ExpectCommit()
 	request(http.MethodPatch, "/1", `{"name":"Updated"}`, http.StatusOK)
@@ -93,19 +83,19 @@ func TestDictionaryHTTP(t *testing.T) {
 	request(http.MethodGet, "/?enabled=true&enabled=false", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?p=x", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?s=x", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	body := request(http.MethodGet, "/", "", http.StatusOK)
 	if !strings.Contains(body, `"t":0`) {
 		t.Fatalf("list body: %s", body)
 	}
 	mock.ExpectBegin()
 	expectCatalogTarget(mock, false, 1)
-	mock.ExpectExec("DELETE FROM t_dictionary").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	request(http.MethodDelete, "/1", "", http.StatusOK)
 	mock.ExpectBegin()
 	expectCatalogTarget(mock, false, 99)
-	mock.ExpectExec("DELETE FROM t_dictionary").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	mock.ExpectRollback()
 	request(http.MethodDelete, "/99", "", http.StatusNotFound)
 }
@@ -122,23 +112,17 @@ func TestDictionaryHTTPUpdateNull(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m, _, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-			router := gin.New()
-			m.HTTP(router.Group(""))
-			handler := http.Handler(router)
-{{ else -}}
 			handler := m.HTTP()
-{{ end -}}
 			const id int64 = 3
 			mock.ExpectBegin()
 			expectCatalogTarget(mock, false, 3)
 			if tc.compareNull {
 				mock.ExpectQuery("SELECT value = .* FOR UPDATE").WithArgs(id, "null").
-					WillReturnRows(sqlmock.NewRows([]string{"matches"}).AddRow(tc.current == "null"))
+					WillReturnRows(pgxmock.NewRows([]string{"matches"}).AddRow(tc.current == "null"))
 			}
 			if tc.status == http.StatusOK {
-				mock.ExpectExec("UPDATE t_dictionary SET value").WithArgs(tc.value, sqlmock.AnyArg(), id).
-					WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("UPDATE t_dictionary SET value").WithArgs(tc.value, pgxmock.AnyArg(), id).
+					WillReturnResult(pgxmock.NewResult("EXEC", 1))
 				expectDictionaryGet(mock, id, "TEST_VALUES", "Test", tc.value, true)
 				mock.ExpectCommit()
 			} else {
@@ -170,16 +154,10 @@ func TestDictionaryHTTPUpdateNull(t *testing.T) {
 
 func TestDictionaryHTTPVersionConflict(t *testing.T) {
 	m, _, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	mock.ExpectBegin()
 	expectCatalogTarget(mock, false, 3)
-	mock.ExpectQuery("SELECT value = .* FOR UPDATE").WithArgs(int64(3), "{}").WillReturnRows(sqlmock.NewRows([]string{"matches"}).AddRow(false))
+	mock.ExpectQuery("SELECT value = .* FOR UPDATE").WithArgs(int64(3), "{}").WillReturnRows(pgxmock.NewRows([]string{"matches"}).AddRow(false))
 	mock.ExpectRollback()
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodPatch, "/3", strings.NewReader("{\"value\":{\"new\":true},\"expected_value\":{}}")))
@@ -190,13 +168,7 @@ func TestDictionaryHTTPVersionConflict(t *testing.T) {
 
 func TestDictionaryHTTPHitHeader(t *testing.T) {
 	m, cache, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	request := func(path string, status int, header string) {
 		t.Helper()
 		recorder := httptest.NewRecorder()
@@ -219,7 +191,7 @@ func TestDictionaryHTTPHitHeader(t *testing.T) {
 	if err := cache.Invalidate(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	request("/1", http.StatusNotFound, "")
 	request("/bad", http.StatusBadRequest, "")
 	m.cache = &faultValueCache{load: func(context.Context, string) (string, bool, string, error) {
@@ -227,8 +199,8 @@ func TestDictionaryHTTPHitHeader(t *testing.T) {
 	}}
 	expectDictionaryGet(mock, 1, "TEST", "Test", `[1]`, true)
 	request("/1", http.StatusOK, "")
-	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WillReturnError(errors.New("database unavailable"))
+	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(anySQLArgs{}).WillReturnError(errors.New("database unavailable"))
 	request("/1", http.StatusInternalServerError, "")
-	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request("/", http.StatusOK, "")
 }

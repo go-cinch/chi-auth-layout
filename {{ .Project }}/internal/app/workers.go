@@ -5,6 +5,10 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+{{- if .Computed.enable_trace_final }}
+
+	"{{ .Computed.module_name_final }}/internal/common/tracing"
+{{- end }}
 )
 
 // startWorkers starts background tasks after all listeners have been bound.
@@ -38,10 +42,20 @@ func (a *Application) startWorkers(ctx context.Context) (func(), error) {
 			defer ticker.Stop()
 			for {
 				sweepCtx, cancel := context.WithTimeout(workerCtx, 4*time.Second)
+{{- if .Computed.enable_trace_final }}
+				sweepCtx, endTrace := tracing.StartWorker(sweepCtx, "message_expire_status")
+{{- end }}
 				err := a.msgModule.ExpireStatus(sweepCtx)
+{{- if .Computed.enable_trace_final }}
+				if workerCtx.Err() != nil {
+					endTrace(nil)
+				} else {
+					endTrace(err)
+				}
+{{- end }}
 				cancel()
 				if err != nil && workerCtx.Err() == nil {
-					slog.ErrorContext(workerCtx, "refresh expired message status: "+err.Error(), slog.String("operation", "message_expire_status"), slog.String("outcome", "failure"), slog.Any("error", err))
+					slog.ErrorContext(sweepCtx, "refresh expired message status: "+err.Error(), slog.String("operation", "message_expire_status"), slog.String("outcome", "failure"), slog.Any("error", err))
 				}
 				select {
 				case <-workerCtx.Done():
@@ -65,10 +79,20 @@ func (a *Application) startWorkers(ctx context.Context) (func(), error) {
 					return
 				case <-ticker.C:
 					refreshCtx, cancel := context.WithTimeout(workerCtx, 4*time.Second)
+{{- if .Computed.enable_trace_final }}
+					refreshCtx, endTrace := tracing.StartWorker(refreshCtx, "refresh_localization")
+{{- end }}
 					err := a.dictionaryModule.RefreshLocalization(refreshCtx)
+{{- if .Computed.enable_trace_final }}
+					if workerCtx.Err() != nil {
+						endTrace(nil)
+					} else {
+						endTrace(err)
+					}
+{{- end }}
 					cancel()
 					if err != nil && workerCtx.Err() == nil {
-						slog.ErrorContext(workerCtx, "refresh localization failed: "+err.Error(), "operation", "refresh_localization", "outcome", "failure", "error", err)
+						slog.ErrorContext(refreshCtx, "refresh localization failed: "+err.Error(), "operation", "refresh_localization", "outcome", "failure", "error", err)
 					}
 				}
 			}

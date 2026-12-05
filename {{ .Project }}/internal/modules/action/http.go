@@ -3,6 +3,7 @@ package action
 import (
 	"encoding/json"
 	"errors"
+	"github.com/go-chi/chi/v5"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -11,12 +12,6 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
-
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- else }}
-	"github.com/go-chi/chi/v5"
-{{- end }}
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/modules"
@@ -29,23 +24,9 @@ func (*Module) Name() string { return "/action" }
 
 func (*Module) Idempotent() bool { return true }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) HTTP(r *gin.RouterGroup) {
-	r.GET("", m.list)
-	r.GET("/summary", m.summary)
-	r.GET("/group", m.listGroups)
-	r.GET("/catalog", m.catalog)
-	r.GET("/effective", m.effective)
-	r.GET("/:id", m.get)
-	r.POST("", m.create)
-	r.PATCH("/group", m.updateGroup)
-	r.PATCH("/group/order", m.reorderGroups)
-	r.PATCH("/:id", m.update)
-	r.DELETE("/:id", m.delete)
-}
-{{ else -}}
 func (m *Module) HTTP() http.Handler {
 	r := chi.NewRouter()
+	server.RecordHTTP(r, m)
 	r.Get("/", m.list)
 	r.Get("/summary", m.summary)
 	r.Get("/group", m.listGroups)
@@ -59,14 +40,8 @@ func (m *Module) HTTP() http.Handler {
 	r.Delete("/{id}", m.delete)
 	return r
 }
-{{ end }}
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) listGroups(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) listGroups(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -89,17 +64,9 @@ func (m *Module) listGroups(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) get(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) get(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-{{ if eq .Computed.http_router_final "gin" -}}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-{{ else -}}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-{{ end }}
+
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.ActionID)
 		return
@@ -131,12 +98,7 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) create(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) create(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	var input CreateActionInput
 	if err := server.DecodeJSON(w, r, &input, server.BodyBusiness); err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidBody)
@@ -160,17 +122,9 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) update(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) update(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-{{ if eq .Computed.http_router_final "gin" -}}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-{{ else -}}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-{{ end }}
+
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.ActionID)
 		return
@@ -201,17 +155,9 @@ func (m *Module) update(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) delete(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) delete(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-{{ if eq .Computed.http_router_final "gin" -}}
-	parts := strings.Split(c.Param("id"), ",")
-{{ else -}}
 	parts := strings.Split(chi.URLParam(r, "id"), ",")
-{{ end }}
+
 	if len(parts) > 100 {
 		server.WriteError(w, r, http.StatusBadRequest, ErrIDs)
 		return
@@ -246,12 +192,7 @@ func (m *Module) delete(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) list(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) list(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -336,12 +277,7 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) summary(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) summary(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -367,12 +303,7 @@ func (m *Module) summary(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) catalog(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) catalog(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -398,12 +329,7 @@ func (m *Module) catalog(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) effective(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) effective(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(query["scope"]) != 1 {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -434,12 +360,7 @@ func (m *Module) effective(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) updateGroup(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) updateGroup(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	var input GroupChange
 	if err := server.DecodeJSON(w, r, &input, server.BodyBusiness); err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, err)
@@ -448,12 +369,7 @@ func (m *Module) updateGroup(w http.ResponseWriter, r *http.Request) {
 	writeGroupResult(w, r, m.UpdateGroup(r.Context(), input))
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) reorderGroups(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) reorderGroups(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	var input GroupOrder
 	if err := server.DecodeJSON(w, r, &input, server.BodyBusiness); err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, err)

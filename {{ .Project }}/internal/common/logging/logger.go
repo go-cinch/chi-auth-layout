@@ -28,9 +28,6 @@ func Init(out io.Writer, level string) error {
 	})
 	handler = handler.WithAttrs([]slog.Attr{slog.String(versionKey, config.Version)})
 	slog.SetDefault(slog.New(contextHandler{next: handler}))
-{{- if eq .Computed.http_router_final "gin" }}
-	initGinLogging()
-{{- end }}
 	return nil
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"net/http"
@@ -14,7 +13,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -100,7 +100,7 @@ func NewEmailCodes(store *db.Store, sender EmailSender, cfg EmailConfig, key str
 
 // AE001 is raised only when the ticket trigger cannot insert its River job.
 func emailInsertError(err error) error {
-	var pgErr *pq.Error
+	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "AE001" {
 		return ErrEmailUnavailable
 	}
@@ -147,7 +147,7 @@ func (e *EmailCodes) cooldownKeys(uuid, ip, recipient string) []string {
 
 func (e *EmailCodes) retryAt(ctx context.Context, keys []string) (int64, error) {
 	var deadline int64
-	err := e.store.SQL(ctx).QueryRowContext(ctx, `SELECT COALESCE(MAX(retry_at), 0) FROM t_auth_email_cooldown WHERE cooldown_key = ANY($1)`, pq.Array(keys)).Scan(&deadline)
+	err := e.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(MAX(retry_at), 0) FROM t_auth_email_cooldown WHERE cooldown_key = ANY($1)`, keys).Scan(&deadline)
 	return deadline, err
 }
 
@@ -161,8 +161,8 @@ func (e *EmailCodes) Status(ctx context.Context, uuid, ip, purpose, identifier s
 	}
 	result := &EmailCodeStatus{ServerTime: time.Now().UnixMilli(), RetryAt: retryAt}
 	// UUID restores only the pending UI context, never proves identity or code possession.
-	err = e.store.SQL(ctx).QueryRowContext(ctx, `SELECT verification_id, expired_at FROM t_auth_email_code WHERE browser_uuid = $1 AND purpose = $2 AND identifier = $3 AND ($4 = 0 OR user_id = $4) AND (delivered OR delivery_attempts IS NOT NULL) AND consumed = FALSE AND expired_at > $5 ORDER BY created_at DESC LIMIT 1`, uuid, purpose, identifier, userID, result.ServerTime).Scan(&result.VerificationID, &result.ExpiredAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	err = e.store.SQL(ctx).QueryRow(ctx, `SELECT verification_id, expired_at FROM t_auth_email_code WHERE browser_uuid = $1 AND purpose = $2 AND identifier = $3 AND ($4 = 0 OR user_id = $4) AND (delivered OR delivery_attempts IS NOT NULL) AND consumed = FALSE AND expired_at > $5 ORDER BY created_at DESC LIMIT 1`, uuid, purpose, identifier, userID, result.ServerTime).Scan(&result.VerificationID, &result.ExpiredAt)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return result, nil
 	}
 	return result, err
@@ -185,8 +185,8 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 		// Serialize link issuance with confirmation, fallback and address changes.
 		if purpose == "unlink" || purpose == "sensitive" || purpose == "totp_reset" {
 			var current string
-			err := e.store.SQL(txCtx).QueryRowContext(txCtx, `SELECT email FROM t_user WHERE id=$1 AND credential_version=$2 AND email=$3 AND email_verified_at IS NOT NULL AND status=$4 FOR NO KEY UPDATE`, userID, version, recipient, userStatusActive).Scan(&current)
-			if errors.Is(err, sql.ErrNoRows) {
+			err := e.store.SQL(txCtx).QueryRow(txCtx, `SELECT email FROM t_user WHERE id=$1 AND credential_version=$2 AND email=$3 AND email_verified_at IS NOT NULL AND status=$4 FOR NO KEY UPDATE`, userID, version, recipient, userStatusActive).Scan(&current)
+			if errors.Is(err, pgx.ErrNoRows) {
 				if purpose == "sensitive" {
 					return ErrVerificationInvalid
 				}
@@ -198,7 +198,7 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 		}
 		// All instances and endpoints share the same locks and budgets.
 		for _, key := range keys {
-			if _, err := e.store.SQL(txCtx).ExecContext(txCtx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 39183))`, key); err != nil {
+			if _, err := e.store.SQL(txCtx).Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 39183))`, key); err != nil {
 				return err
 			}
 		}
@@ -215,13 +215,13 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 		result.RetryAt = now + e.config.ResendInterval.Milliseconds()
 		result.ExpiredAt = now + e.config.CodeTTL.Milliseconds()
 		for _, key := range keys {
-			if _, err := e.store.SQL(txCtx).ExecContext(txCtx, `INSERT INTO t_auth_email_cooldown (cooldown_key, updated_at, retry_at) VALUES ($1, $2, $3) ON CONFLICT (cooldown_key) DO UPDATE SET updated_at = EXCLUDED.updated_at, retry_at = EXCLUDED.retry_at`, key, now, result.RetryAt); err != nil {
+			if _, err := e.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_auth_email_cooldown (cooldown_key, updated_at, retry_at) VALUES ($1, $2, $3) ON CONFLICT (cooldown_key) DO UPDATE SET updated_at = EXCLUDED.updated_at, retry_at = EXCLUDED.retry_at`, key, now, result.RetryAt); err != nil {
 				return err
 			}
 		}
 		// A sensitive ticket belongs to its issuing session. Sending from a
 		// second session (or browser sharing the UUID) must not cancel it.
-		_, err = e.store.SQL(txCtx).ExecContext(txCtx, `UPDATE t_auth_email_code SET consumed = TRUE, updated_at = $1
+		_, err = e.store.SQL(txCtx).Exec(txCtx, `UPDATE t_auth_email_code SET consumed = TRUE, updated_at = $1
 			WHERE purpose = $2 AND NOT consumed AND (
 				($2 = 'sensitive' AND user_id = $4 AND identifier = $5)
 				OR ($2 <> 'sensitive' AND (($2 <> 'unlink' AND browser_uuid = $3) OR (user_id = $4 AND $4 <> 0)))
@@ -229,7 +229,7 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 		if err != nil {
 			return err
 		}
-		_, err = e.store.SQL(txCtx).ExecContext(txCtx, `INSERT INTO t_auth_email_code (verification_id, created_at, updated_at, browser_uuid, client_ip, purpose, identifier, user_id, recipient, credential_version, code_hash, expired_at, delivery_attempts) VALUES ($1, $2, $2, $3, $4, $5, $6, NULLIF($7, 0), $8, $9, $10, $11, 0)`, token, now, uuid, ip, purpose, identifier, userID, recipient, version, e.digest(token, e.verificationCode(token)), result.ExpiredAt)
+		_, err = e.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_auth_email_code (verification_id, created_at, updated_at, browser_uuid, client_ip, purpose, identifier, user_id, recipient, credential_version, code_hash, expired_at, delivery_attempts) VALUES ($1, $2, $2, $3, $4, $5, $6, NULLIF($7, 0), $8, $9, $10, $11, 0)`, token, now, uuid, ip, purpose, identifier, userID, recipient, version, e.digest(token, e.verificationCode(token)), result.ExpiredAt)
 		if err != nil {
 			return emailInsertError(err)
 		}
@@ -256,8 +256,8 @@ func (e *EmailCodes) Consume(ctx context.Context, id, uuid, purpose, identifier,
 	var attempts int
 	var expires int64
 	var delivered, consumed bool
-	err := e.store.SQL(ctx).QueryRowContext(ctx, `SELECT code_hash, attempts, expired_at, delivered, consumed FROM t_auth_email_code WHERE verification_id = $1 AND browser_uuid = $2 AND purpose = $3 AND identifier = $4 AND recipient = $5 AND user_id = $6 AND credential_version = $7 FOR UPDATE`, id, uuid, purpose, identifier, recipient, userID, version).Scan(&hash, &attempts, &expires, &delivered, &consumed)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := e.store.SQL(ctx).QueryRow(ctx, `SELECT code_hash, attempts, expired_at, delivered, consumed FROM t_auth_email_code WHERE verification_id = $1 AND browser_uuid = $2 AND purpose = $3 AND identifier = $4 AND recipient = $5 AND user_id = $6 AND credential_version = $7 FOR UPDATE`, id, uuid, purpose, identifier, recipient, userID, version).Scan(&hash, &attempts, &expires, &delivered, &consumed)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
@@ -267,6 +267,6 @@ func (e *EmailCodes) Consume(ctx context.Context, id, uuid, purpose, identifier,
 		return false, nil
 	}
 	valid := hmac.Equal([]byte(hash), []byte(e.digest(id, code)))
-	_, err = e.store.SQL(ctx).ExecContext(ctx, `UPDATE t_auth_email_code SET attempts = attempts + 1, consumed = $1, updated_at = $2 WHERE verification_id = $3`, valid || attempts+1 >= e.config.MaxAttempts, time.Now().UnixMilli(), id)
+	_, err = e.store.SQL(ctx).Exec(ctx, `UPDATE t_auth_email_code SET attempts = attempts + 1, consumed = $1, updated_at = $2 WHERE verification_id = $3`, valid || attempts+1 >= e.config.MaxAttempts, time.Now().UnixMilli(), id)
 	return valid, err
 }

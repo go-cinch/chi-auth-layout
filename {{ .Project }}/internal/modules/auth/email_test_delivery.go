@@ -83,7 +83,7 @@ func (e *EmailCodes) EnqueueHTML(ctx context.Context, recipient, subject, plain,
 	}
 	return e.store.Tx(ctx, func(tx context.Context) error {
 		var id int64
-		if err := e.store.SQL(tx).QueryRowContext(tx, `SELECT nextval(pg_get_serial_sequence('river_job','id'))`).Scan(&id); err != nil {
+		if err := e.store.SQL(tx).QueryRow(tx, `SELECT nextval(pg_get_serial_sequence('river_job','id'))`).Scan(&id); err != nil {
 			return err
 		}
 		payload := testEmailPayload{Recipient: recipient, Subject: subject, Plain: plain, HTML: html,
@@ -92,7 +92,7 @@ func (e *EmailCodes) EnqueueHTML(ctx context.Context, recipient, subject, plain,
 		if err != nil {
 			return err
 		}
-		_, err = e.store.SQL(tx).ExecContext(tx, `INSERT INTO river_job(id,kind,queue,args,max_attempts) VALUES($1,'mail_template_test_deliver','mail_template_test',$2::jsonb,$3)`, id, string(raw), e.config.SendLimit)
+		_, err = e.store.SQL(tx).Exec(tx, `INSERT INTO river_job(id,kind,queue,args,max_attempts) VALUES($1,'mail_template_test_deliver','mail_template_test',$2::jsonb,$3)`, id, string(raw), e.config.SendLimit)
 		return err
 	})
 }

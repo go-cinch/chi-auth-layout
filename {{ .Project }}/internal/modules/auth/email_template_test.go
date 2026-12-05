@@ -131,17 +131,22 @@ func TestEmailAuditURL(t *testing.T) {
 }
 
 func TestEmailAuthorizationDuration(t *testing.T) {
-	for _, tc := range []struct { duration time.Duration; language, want string }{
-		{10*time.Minute, "zh-CN", "10 分钟"},
+	for _, tc := range []struct {
+		duration       time.Duration
+		language, want string
+	}{
+		{10 * time.Minute, "zh-CN", "10 分钟"},
 		{time.Hour, "zh-CN", "1 小时"},
 		{time.Hour, "en-US", "1 hour"},
-		{10*time.Minute, "en-US", "10 minutes"},
-		{90*time.Second, "en-US", "1 minute 30 seconds"},
+		{10 * time.Minute, "en-US", "10 minutes"},
+		{90 * time.Second, "en-US", "1 minute 30 seconds"},
 		{time.Minute, "fr-FR", "1 分钟"},
-		{1500*time.Millisecond, "en-US", "2 seconds"},
-		{500*time.Millisecond, "en-US", "500ms"},
+		{1500 * time.Millisecond, "en-US", "2 seconds"},
+		{500 * time.Millisecond, "en-US", "500ms"},
 	} {
-		if got := emailAuthorizationDuration(tc.duration, tc.language); got != tc.want { t.Fatalf("got %q, want %q", got, tc.want) }
+		if got := emailAuthorizationDuration(tc.duration, tc.language); got != tc.want {
+			t.Fatalf("got %q, want %q", got, tc.want)
+		}
 	}
 }
 

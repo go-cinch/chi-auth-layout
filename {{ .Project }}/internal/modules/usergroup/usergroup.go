@@ -2,7 +2,6 @@ package usergroup
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,11 +9,13 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 	actionmodule "{{ .Computed.module_name_final }}/internal/modules/action"
@@ -140,7 +141,7 @@ func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, 
 		return nil, err
 	}
 	const query = `SELECT id, created_at, updated_at, name, word, action FROM t_user_group WHERE id = $1`
-	value, err := m.scan(executor.QueryRowContext(ctx, query, id))
+	value, err := m.scan(executor.QueryRow(ctx, query, id))
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +176,7 @@ func (m *Module) scan(row interface{ Scan(...any) error }) (*UserGroup, error) {
 	var createdAt, updatedAt int64
 	var codes string
 	err := row.Scan(&value.ID, &createdAt, &updatedAt, &value.Name, &value.Word, &codes)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -236,7 +237,7 @@ func (m *Module) Create(ctx context.Context, input CreateUserGroupInput, fields 
 		}
 		now := time.Now().UnixMilli()
 		var id int64
-		err = m.store.SQL(ctx).QueryRowContext(ctx, `INSERT INTO t_user_group (created_at, updated_at, name, word, action) VALUES ($1, $2, $3, $4, $5) RETURNING id`, now, now, input.Name, input.Word, strings.Join(codes, ",")).Scan(&id)
+		err = m.store.SQL(ctx).QueryRow(ctx, `INSERT INTO t_user_group (created_at, updated_at, name, word, action) VALUES ($1, $2, $3, $4, $5) RETURNING id`, now, now, input.Name, input.Word, strings.Join(codes, ",")).Scan(&id)
 		if err != nil {
 			return mapWriteError(err)
 		}
@@ -348,14 +349,11 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserGroupInpu
 		add("updated_at", time.Now().UnixMilli())
 		args = append(args, id)
 		query := "UPDATE t_user_group SET " + strings.Join(sets, ", ") + " WHERE id = $" + strconv.Itoa(len(args))
-		result, err := m.store.SQL(ctx).ExecContext(ctx, query, args...)
+		result, err := m.store.SQL(ctx).Exec(ctx, query, args...)
 		if err != nil {
 			return mapWriteError(err)
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
+		count := result.RowsAffected()
 		if count == 0 {
 			return ErrNotFound
 		}
@@ -392,7 +390,7 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 				return err
 			}
 			var assigned bool
-			if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM t_user_group g WHERE g.id=ANY($1) AND (BTRIM(g.action)<>'' OR EXISTS(SELECT 1 FROM t_user_user_group_relation r WHERE r.user_group_id=g.id)))`, pq.Array(ids)).Scan(&assigned); err != nil {
+			if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM t_user_group g WHERE g.id=ANY($1) AND (BTRIM(g.action)<>'' OR EXISTS(SELECT 1 FROM t_user_user_group_relation r WHERE r.user_group_id=g.id)))`, ids).Scan(&assigned); err != nil {
 				return err
 			}
 			if assigned {
@@ -403,14 +401,11 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 		} else if err := authn.LockPermissionMutation(ctx, nil); err != nil {
 			return err
 		}
-		result, err := m.store.SQL(ctx).ExecContext(ctx, `DELETE FROM t_user_group WHERE id = ANY($1)`, pq.Array(ids))
+		result, err := m.store.SQL(ctx).Exec(ctx, `DELETE FROM t_user_group WHERE id = ANY($1)`, ids)
 		if err != nil {
 			return fmt.Errorf("delete user group: %w", err)
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("delete user group result: %w", err)
-		}
+		count := result.RowsAffected()
 		if count == 0 {
 			return ErrNotFound
 		}
@@ -436,7 +431,7 @@ func (m *Module) List(ctx context.Context, input ListUserGroupsInput) (*ListUser
 		return value, nil
 	}
 	where, args := filters(input)
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM t_user_group"+where, args...).Scan(&value.Total); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_user_group"+where, args...).Scan(&value.Total); err != nil {
 		return nil, fmt.Errorf("count user groups: %w", err)
 	}
 	offset := int64(page-1) * int64(size)
@@ -467,7 +462,7 @@ func (m *Module) List(ctx context.Context, input ListUserGroupsInput) (*ListUser
 	}
 	args = append(args, size, offset)
 	query := "SELECT id, created_at, updated_at, name, word, action FROM t_user_group" + where + " ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query, args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list user groups: %w", err)
 	}
@@ -479,11 +474,9 @@ func (m *Module) List(ctx context.Context, input ListUserGroupsInput) (*ListUser
 		}
 		value.Items = append(value.Items, *item)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list usergroups: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
 	}
 	if err := m.enrich(ctx, m.store.SQL(ctx), value.Items, selection); err != nil {
 		return nil, err
@@ -546,7 +539,7 @@ func addMultiLikeFilter(parts *[]string, args *[]any, column, value string) {
 	for _, item := range values {
 		patterns = append(patterns, like(item))
 	}
-	*args = append(*args, pq.Array(patterns))
+	*args = append(*args, patterns)
 	*parts = append(*parts, "EXISTS (SELECT 1 FROM unnest($"+strconv.Itoa(len(*args))+"::text[]) AS candidate(value) WHERE LOWER("+column+") LIKE LOWER(candidate.value) ESCAPE '!')")
 }
 
@@ -594,7 +587,7 @@ func normalizeIDs(ids []int64) ([]int64, error) {
 }
 
 func mapWriteError(err error) error {
-	var target *pq.Error
+	var target *pgconn.PgError
 	if errors.As(err, &target) && target.Code == "23505" {
 		return ErrConflict
 	}

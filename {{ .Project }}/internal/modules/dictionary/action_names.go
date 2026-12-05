@@ -3,11 +3,12 @@ package dictionary
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -17,8 +18,8 @@ import (
 func (m *Module) WriteActionNames(ctx context.Context, oldWord, word string, names map[string]string) (int64, error) {
 	var id int64
 	var raw []byte
-	err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT id, value FROM t_dictionary WHERE dictionary_key = $1 AND enabled FOR UPDATE`, LocalizationKey).Scan(&id, &raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT id, value FROM t_dictionary WHERE dictionary_key = $1 AND enabled FOR UPDATE`, LocalizationKey).Scan(&id, &raw)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return 0, apperror.InvalidBody
 	}
 	if err != nil {
@@ -74,7 +75,7 @@ func (m *Module) WriteActionNames(ctx context.Context, oldWord, word string, nam
 	if _, err := localization.Parse(encoded); err != nil {
 		return 0, err
 	}
-	_, err = m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_dictionary SET value = $2::jsonb, updated_at = $3 WHERE id = $1`, id, string(encoded), time.Now().UnixMilli())
+	_, err = m.store.SQL(ctx).Exec(ctx, `UPDATE t_dictionary SET value = $2::jsonb, updated_at = $3 WHERE id = $1`, id, string(encoded), time.Now().UnixMilli())
 	return id, err
 }
 
@@ -94,8 +95,8 @@ func (m *Module) RefreshActionNames(ctx context.Context, id int64) {
 // ActionCatalog participates in action writes through their transaction context.
 func (m *Module) ActionCatalog(ctx context.Context) (localization.Catalog, error) {
 	var raw []byte
-	err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT value FROM t_dictionary WHERE dictionary_key=$1 AND enabled`, LocalizationKey).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT value FROM t_dictionary WHERE dictionary_key=$1 AND enabled`, LocalizationKey).Scan(&raw)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return localization.Catalog{}, apperror.InvalidBody
 	}
 	if err != nil {

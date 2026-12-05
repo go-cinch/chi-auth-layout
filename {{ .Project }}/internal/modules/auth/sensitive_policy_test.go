@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/server"
@@ -49,7 +49,7 @@ func TestPasswordChangeRequiresSensitiveVerificationUnderAuthPrefixes(t *testing
 			expectTOTPBound(mock, true)
 			expectVerificationLock(mock, 1)
 			expectTOTPFactor(t, m, mock, secret, -1)
-			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectCommit()
 			if err := m.CheckHTTPSecurity(r); err != nil {
 				t.Fatal("same-endpoint Verification retry failed", err)
@@ -109,7 +109,9 @@ func TestAuthVerificationUsesOwnedRoutesUnderBusinessMounts(t *testing.T) {
 				expectTOTPBound(mock, bound)
 				r := httptest.NewRequest(endpoint.method, prefix+endpoint.path, nil).WithContext(ctx)
 				var want error
-				if bound && (endpoint.path == "/totp/setup" || endpoint.path == "/totp/confirm") { want = ErrStepUpRequired }
+				if bound && (endpoint.path == "/totp/setup" || endpoint.path == "/totp/confirm") {
+					want = ErrStepUpRequired
+				}
 				if err := m.CheckHTTPSecurity(r); !errors.Is(err, want) {
 					t.Fatalf("bound=%t %s %s: %v, want %v", bound, endpoint.method, r.URL.Path, err, want)
 				}
@@ -262,8 +264,8 @@ func TestRefreshCannotUpgradeFirstFactorSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WillReturnRows(
-		sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).
+	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(anySQLArgs{}).WillReturnRows(
+		pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).
 			AddRow(identity.Username, identity.Code, userStatusActive, identity.CredentialVersion, 1),
 	)
 	expectTOTPBound(mock, true)
@@ -284,15 +286,27 @@ func TestCredentialBindingRequiresExistingFactor(t *testing.T) {
 				m.httpPath = prefix
 				r := httptest.NewRequest(http.MethodPost, prefix+endpoint, nil).WithContext(ctx)
 				expectTOTPBound(mock, true)
-				if err := m.CheckHTTPSecurity(r); !errors.Is(err, ErrStepUpRequired) { t.Fatalf("direct request bypass: %v", err) }
+				if err := m.CheckHTTPSecurity(r); !errors.Is(err, ErrStepUpRequired) {
+					t.Fatalf("direct request bypass: %v", err)
+				}
 				expectTOTPBound(mock, true)
-				if err := m.checkSensitiveRequest(r, http.MethodPost, prefix+endpoint); !errors.Is(err, ErrStepUpRequired) { t.Fatalf("gateway request bypass: %v", err) }
-				if _, err := m.grantSensitive(ctx, identity, ""); err != nil { t.Fatal(err) }
+				if err := m.checkSensitiveRequest(r, http.MethodPost, prefix+endpoint); !errors.Is(err, ErrStepUpRequired) {
+					t.Fatalf("gateway request bypass: %v", err)
+				}
+				if _, err := m.grantSensitive(ctx, identity, ""); err != nil {
+					t.Fatal(err)
+				}
 				before := state.values["sensitive:"+identity.SessionID]
 				expectTOTPBound(mock, true)
-				if err := m.CheckHTTPSecurity(r); err != nil { t.Fatalf("valid grant rejected: %v", err) }
-				if state.values["sensitive:"+identity.SessionID] != before { t.Fatal("grant was extended") }
-				if err := mock.ExpectationsWereMet(); err != nil { t.Fatal(err) }
+				if err := m.CheckHTTPSecurity(r); err != nil {
+					t.Fatalf("valid grant rejected: %v", err)
+				}
+				if state.values["sensitive:"+identity.SessionID] != before {
+					t.Fatal("grant was extended")
+				}
+				if err := mock.ExpectationsWereMet(); err != nil {
+					t.Fatal(err)
+				}
 			})
 		}
 	}
@@ -304,20 +318,32 @@ func TestEnrollmentRequiresExistingEmailButAllowsFirstFactor(t *testing.T) {
 			t.Run(endpoint+address, func(t *testing.T) {
 				m, mock, ctx, identity, _ := newVerificationTest(t)
 				attachTestEmail(t, m)
-				binding := func() { mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.CredentialVersion, userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(address)) }
+				binding := func() {
+					mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.CredentialVersion, userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(address))
+				}
 				r := httptest.NewRequest(http.MethodPost, endpoint, nil).WithContext(ctx)
 				expectTOTPBound(mock, false)
 				binding()
 				var want error
-				if address != "" { want = ErrStepUpRequired }
-				if err := m.CheckHTTPSecurity(r); !errors.Is(err, want) { t.Fatalf("email=%q: %v, want %v", address, err, want) }
 				if address != "" {
-					if _, err := m.grantSensitive(ctx, identity, m.emailCodes.digest("sensitive-binding", address)); err != nil { t.Fatal(err) }
+					want = ErrStepUpRequired
+				}
+				if err := m.CheckHTTPSecurity(r); !errors.Is(err, want) {
+					t.Fatalf("email=%q: %v, want %v", address, err, want)
+				}
+				if address != "" {
+					if _, err := m.grantSensitive(ctx, identity, m.emailCodes.digest("sensitive-binding", address)); err != nil {
+						t.Fatal(err)
+					}
 					expectTOTPBound(mock, false)
 					binding()
-					if err := m.CheckHTTPSecurity(r); err != nil { t.Fatal("verified mailbox did not allow enrollment", err) }
+					if err := m.CheckHTTPSecurity(r); err != nil {
+						t.Fatal("verified mailbox did not allow enrollment", err)
+					}
 				}
-				if err := mock.ExpectationsWereMet(); err != nil { t.Fatal(err) }
+				if err := mock.ExpectationsWereMet(); err != nil {
+					t.Fatal(err)
+				}
 			})
 		}
 	}
@@ -326,7 +352,7 @@ func TestEnrollmentRequiresExistingEmailButAllowsFirstFactor(t *testing.T) {
 func TestMailDraftsDoNotRequireSensitiveVerification(t *testing.T) {
 	for _, endpoint := range []struct {
 		method, target string
-		sensitive bool
+		sensitive      bool
 	}{
 		{http.MethodPost, "/mail-template", false},
 		{http.MethodPost, "/mail-template/", false},
@@ -345,7 +371,9 @@ func TestMailDraftsDoNotRequireSensitiveVerification(t *testing.T) {
 			expectTOTPBound(mock, true)
 			r := httptest.NewRequest(endpoint.method, endpoint.target, nil).WithContext(ctx)
 			var want error
-			if endpoint.sensitive { want = ErrStepUpRequired }
+			if endpoint.sensitive {
+				want = ErrStepUpRequired
+			}
 			if err := m.CheckHTTPSecurity(r); !errors.Is(err, want) {
 				t.Fatalf("direct request: got %v, want %v", err, want)
 			}
@@ -356,7 +384,9 @@ func TestMailDraftsDoNotRequireSensitiveVerification(t *testing.T) {
 			if len(state.values) != 0 || len(state.attempts) != 0 {
 				t.Fatal("draft or unverified request created sensitive state")
 			}
-			if err := mock.ExpectationsWereMet(); err != nil { t.Fatal(err) }
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
 		})
 	}
 }

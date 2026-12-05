@@ -2,12 +2,13 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 const emailLease = 30 * time.Second
@@ -53,13 +54,13 @@ func (e *EmailCodes) claimEmail(ctx context.Context, id string) (emailAttempt, e
 		conn := e.store.SQL(txCtx)
 		var tries int
 		var lease int64
-		err := conn.QueryRowContext(txCtx, `SELECT recipient, expired_at, delivery_attempts, delivery_after, purpose, created_at, notice_detail,
+		err := conn.QueryRow(txCtx, `SELECT recipient, expired_at, delivery_attempts, delivery_after, purpose, created_at, notice_detail,
             delivery_account, delivery_language, COALESCE(user_id,0), delivery_mac,
             COALESCE((SELECT u.metadata->>'timezone' FROM t_user u WHERE u.id=t.user_id), '')
 			FROM t_auth_email_code t WHERE verification_id = $1 AND delivery_attempts IS NOT NULL
 			AND NOT delivered AND NOT consumed AND expired_at > $2
 			AND user_id IS NOT NULL AND recipient <> '' FOR UPDATE`, id, now).Scan(&job.recipient, &job.expires, &tries, &lease, &job.purpose, &job.created, &job.detail, &job.account, &job.language, &job.userID, &job.signature, &job.timezone)
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
@@ -67,7 +68,7 @@ func (e *EmailCodes) claimEmail(ctx context.Context, id string) (emailAttempt, e
 		}
 		if !e.validDelivery(id, job) {
 			warnEmailIntegrity(txCtx, id)
-			_, err = conn.ExecContext(txCtx, `UPDATE t_auth_email_code SET consumed=TRUE, updated_at=$2 WHERE verification_id=$1`, id, now)
+			_, err = conn.Exec(txCtx, `UPDATE t_auth_email_code SET consumed=TRUE, updated_at=$2 WHERE verification_id=$1`, id, now)
 			return err
 		}
 		if lease > now {
@@ -75,11 +76,11 @@ func (e *EmailCodes) claimEmail(ctx context.Context, id string) (emailAttempt, e
 			return nil
 		}
 		if tries >= e.config.SendLimit {
-			_, err = conn.ExecContext(txCtx, `UPDATE t_auth_email_code SET consumed = TRUE, updated_at = $2 WHERE verification_id = $1`, id, now)
+			_, err = conn.Exec(txCtx, `UPDATE t_auth_email_code SET consumed = TRUE, updated_at = $2 WHERE verification_id = $1`, id, now)
 			return err
 		}
 		job.number = tries + 1
-		_, err = conn.ExecContext(txCtx, `UPDATE t_auth_email_code SET delivery_attempts = $2, delivery_after = $3, updated_at = $4 WHERE verification_id = $1`,
+		_, err = conn.Exec(txCtx, `UPDATE t_auth_email_code SET delivery_attempts = $2, delivery_after = $3, updated_at = $4 WHERE verification_id = $1`,
 			id, job.number, now+emailLease.Milliseconds(), now)
 		return err
 	})
@@ -146,23 +147,19 @@ func (e *EmailCodes) finishEmail(ctx context.Context, id string, attempt int, ac
 			nextAt = now.Add(time.Second << min(attempt-1, 6)).UnixMilli()
 		}
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		result, err := e.store.SQL(writeCtx).ExecContext(writeCtx, `UPDATE t_auth_email_code SET
+		result, err := e.store.SQL(writeCtx).Exec(writeCtx, `UPDATE t_auth_email_code SET
 			delivered = $3, consumed = $4, delivery_after = $5, updated_at = $6
 			WHERE verification_id = $1 AND delivery_attempts = $2 AND NOT consumed AND NOT delivered`,
 			id, attempt, accepted, exhausted, nextAt, now.UnixMilli())
 		cancel()
 		if err == nil {
-			var changed int64
-			changed, err = result.RowsAffected()
-			if err == nil {
-				if changed == 0 {
-					return false
-				} // recheck the ticket before acknowledging
-				if !accepted {
-					slog.WarnContext(ctx, "OTP delivery attempt failed", "operation", "otp_delivery", "outcome", "failure", "attempt", attempt, "exhausted", exhausted)
-				}
-				return accepted || exhausted
+			if result.RowsAffected() == 0 {
+				return false
+			} // recheck the ticket before acknowledging
+			if !accepted {
+				slog.WarnContext(ctx, "OTP delivery attempt failed", "operation", "otp_delivery", "outcome", "failure", "attempt", attempt, "exhausted", exhausted)
 			}
+			return accepted || exhausted
 		}
 		slog.ErrorContext(ctx, "could not record OTP delivery", "operation", "otp_finalize", "outcome", "failure", "error", err)
 		if !waitEmail(ctx, time.Second) {
@@ -199,13 +196,11 @@ func (e *EmailCodes) sendAttempt(ctx context.Context, id string, job emailAttemp
 			return <-result == nil
 		case <-heartbeat.C:
 			writeCtx, stop := context.WithTimeout(sendCtx, 3*time.Second)
-			res, err := e.store.SQL(writeCtx).ExecContext(writeCtx, `UPDATE t_auth_email_code SET delivery_after = $3, updated_at = FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint
+			res, err := e.store.SQL(writeCtx).Exec(writeCtx, `UPDATE t_auth_email_code SET delivery_after = $3, updated_at = FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint
 				WHERE verification_id = $1 AND delivery_attempts = $2 AND NOT consumed AND NOT delivered`, id, job.number, time.Now().Add(emailLease).UnixMilli())
 			stop()
-			if err == nil {
-				if n, countErr := res.RowsAffected(); countErr == nil && n == 0 {
-					cancel()
-				}
+			if err == nil && res.RowsAffected() == 0 {
+				cancel()
 			}
 		}
 	}

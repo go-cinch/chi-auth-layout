@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestScanReservationAndRollback(t *testing.T) {
@@ -19,21 +19,21 @@ func TestScanReservationAndRollback(t *testing.T) {
 		e, mock, _ := newEmailCodeTest(t)
 		e.config.AlertTiers = tiers
 		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WillReturnRows(sqlmock.NewRows([]string{"ok"}).AddRow(outcome != "busy"))
+		mock.ExpectQuery("SELECT pg_try_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"ok"}).AddRow(outcome != "busy"))
 		if outcome != "busy" {
-			rows := sqlmock.NewRows([]string{"id"})
+			rows := pgxmock.NewRows([]string{"id"})
 			if outcome != "previous" {
 				rows.AddRow(7)
 			}
-			mock.ExpectQuery("INSERT INTO t_sensitive_scan").WillReturnRows(rows)
+			mock.ExpectQuery("INSERT INTO t_sensitive_scan").WithArgs(anySQLArgs{}).WillReturnRows(rows)
 			if outcome != "previous" {
-				stmt := mock.ExpectQuery("WITH pending AS")
+				stmt := mock.ExpectQuery("WITH pending AS").WithArgs(anySQLArgs{})
 				if outcome == "failed" {
 					stmt.WillReturnError(errors.New("unavailable"))
 					mock.ExpectRollback()
 				} else {
-					stmt.WillReturnRows(sqlmock.NewRows([]string{"id"}))
-					mock.ExpectExec("DELETE FROM t_sensitive_operation").WillReturnResult(sqlmock.NewResult(0, 1))
+					stmt.WillReturnRows(pgxmock.NewRows([]string{"id"}))
+					mock.ExpectExec("DELETE FROM t_sensitive_operation").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 				}
 			}
 		}
@@ -57,26 +57,30 @@ func TestSecurityNoticeOutbox(t *testing.T) {
 	attachTestEmail(t, m)
 	e := m.emailCodes
 	e.config.AlertTiers = []AlertTier{ {Window: time.Minute, Count: 3}}
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO t_sensitive_operation").WithArgs(identity.UserID, "delete", false).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("INSERT INTO t_sensitive_operation").WithArgs(identity.UserID, "delete", false).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	if err := e.recordSensitiveOperation(ctx, identity.UserID, "DELETE /msg/sent/1"); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectExec("INSERT INTO t_auth_email_code").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectEmailSeal(mock)
 	if err := m.enrollmentNotice(ctx, identity.UserID); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectExec("INSERT INTO t_auth_email_code").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectEmailSeal(mock)
 	if err := e.unlinkNotice(ctx, identity.UserID, identity.CredentialVersion, "old@example.test"); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectExec("INSERT INTO t_auth_email_code").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectEmailSeal(mock)
-	if err := e.emailLinkedNotice(ctx, identity.UserID); err != nil { t.Fatal(err) }
-	mock.ExpectExec("INSERT INTO t_auth_email_code").WillReturnError(errors.New("outbox unavailable"))
-	if err := e.emailLinkedNotice(ctx, identity.UserID); err == nil { t.Fatal("outbox error ignored") }
+	if err := e.emailLinkedNotice(ctx, identity.UserID); err != nil {
+		t.Fatal(err)
+	}
+	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(anySQLArgs{}).WillReturnError(errors.New("outbox unavailable"))
+	if err := e.emailLinkedNotice(ctx, identity.UserID); err == nil {
+		t.Fatal("outbox error ignored")
+	}
 	if err := mock.ExpectationsWereMet(); err != nil {
 		t.Fatal(err)
 	}

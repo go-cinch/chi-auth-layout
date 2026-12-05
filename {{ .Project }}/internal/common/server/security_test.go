@@ -39,7 +39,9 @@ func TestHTTPSecurityGuardEnforcedWithoutAuthorization(t *testing.T) {
 	if response.Code != 403 || response.Header().Get(authn.VerificationRequiredHeader) != "true" || !strings.Contains(response.Body.String(), "AUTH_STEP_UP_REQUIRED") {
 		t.Fatal("guard was bypassed with permissions disabled", response.Code)
 	}
-    if response.Header().Get("X-Password-Reset-Required") != "" || response.Header().Get("X-MFA-Enrollment-Required") != "" { t.Fatal("retired headers returned") }
+	if response.Header().Get("X-Password-Reset-Required") != "" || response.Header().Get("X-MFA-Enrollment-Required") != "" {
+		t.Fatal("retired headers returned")
+	}
 	manager.SetHTTPSecurityPolicy(func(*http.Request) error { return nil })
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)

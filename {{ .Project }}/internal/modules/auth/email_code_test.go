@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
@@ -31,14 +31,14 @@ func emailTestConfig() EmailConfig {
 	return EmailConfig{CodeTTL: time.Minute, ResendInterval: time.Minute, SendLimit: 3, MaxAttempts: 3}
 }
 
-func newEmailCodeTest(t *testing.T) (*EmailCodes, sqlmock.Sqlmock, *testEmailSender) {
+func newEmailCodeTest(t *testing.T) (*EmailCodes, pgxmock.PgxPoolIface, *testEmailSender) {
 	t.Helper()
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
 	sender := &testEmailSender{}
-	codes, err := NewEmailCodes(&db.Store{DB: database}, sender, emailTestConfig(), authTestKey)
+	codes, err := NewEmailCodes(&db.Store{DB: mock}, sender, emailTestConfig(), authTestKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func newEmailCodeTest(t *testing.T) (*EmailCodes, sqlmock.Sqlmock, *testEmailSen
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Error(err)
 		}
-		_ = database.Close()
+		mock.Close()
 	})
 	codes.config.Templates = testEmailTemplateIDs()
 	codes.config.AuditURL = "https://example.test/audit/operation"
@@ -85,17 +85,17 @@ func TestEmailAddressAndContext(t *testing.T) {
 func TestEmailCooldownRestoreAndAtomicRejection(t *testing.T) {
 	codes, mock, _ := newEmailCodeTest(t)
 	deadline := time.Now().Add(time.Minute).UnixMilli()
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(deadline))
-	mock.ExpectQuery("SELECT verification_id, expired_at").WithArgs(emailTestUUID, "login", "eric", int64(0), sqlmock.AnyArg()).WillReturnRows(sqlmock.NewRows([]string{"id", "expired_at"}).AddRow("ticket", deadline+60000))
+	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(deadline))
+	mock.ExpectQuery("SELECT verification_id, expired_at").WithArgs(emailTestUUID, "login", "eric", int64(0), pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"id", "expired_at"}).AddRow("ticket", deadline+60000))
 	state, err := codes.Status(context.Background(), emailTestUUID, "192.0.2.1", "login", "eric", 0)
 	if err != nil || state.RetryAt != deadline || state.VerificationID != "ticket" {
 		t.Fatal(state, err)
 	}
 	mock.ExpectBegin()
 	for range 3 {
-		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	}
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(deadline))
+	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(deadline))
 	mock.ExpectRollback()
 	state, err = codes.Send(context.Background(), emailTestUUID, "192.0.2.1", "login", "eric", "eric@example.com", 1, 1)
 	if !errors.Is(err, ErrEmailCooldown) || state.RetryAt != deadline {
@@ -125,9 +125,9 @@ func TestEmailCodeAtomicConsumption(t *testing.T) {
 			if scenario.expired {
 				expires = 1
 			}
-			mock.ExpectQuery("SELECT code_hash, attempts").WithArgs("id", emailTestUUID, "login", "eric", "eric@example.com", int64(1), int64(2)).WillReturnRows(sqlmock.NewRows([]string{"hash", "attempts", "expires", "delivered", "consumed"}).AddRow(codes.digest("id", "123456"), scenario.attempts, expires, scenario.delivered, scenario.consumed))
+			mock.ExpectQuery("SELECT code_hash, attempts").WithArgs("id", emailTestUUID, "login", "eric", "eric@example.com", int64(1), int64(2)).WillReturnRows(pgxmock.NewRows([]string{"hash", "attempts", "expires", "delivered", "consumed"}).AddRow(codes.digest("id", "123456"), scenario.attempts, expires, scenario.delivered, scenario.consumed))
 			if scenario.update {
-				mock.ExpectExec("UPDATE t_auth_email_code").WithArgs(scenario.valid || scenario.attempts == 2, sqlmock.AnyArg(), "id").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("UPDATE t_auth_email_code").WithArgs(scenario.valid || scenario.attempts == 2, pgxmock.AnyArg(), "id").WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			}
 			valid, err := codes.Consume(context.Background(), "id", emailTestUUID, "login", "eric", "eric@example.com", scenario.code, 1, 2)
 			if err != nil || valid != scenario.valid {

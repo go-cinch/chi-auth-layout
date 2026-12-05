@@ -1,10 +1,10 @@
 package tests
 
 import (
-	"database/sql"
 	"fmt"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/modules/role"
 	"{{ .Computed.module_name_final }}/internal/modules/user"
@@ -19,7 +19,7 @@ func TestDeletedReferencesUpdateTimestampsAtomically(t *testing.T) {
 				limits, _ := pagination.New(100, 100)
 				exec := func(statement string) {
 					t.Helper()
-					if _, err := store.SQL(ctx).ExecContext(ctx, statement); err != nil {
+					if _, err := store.SQL(ctx).Exec(ctx, statement); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -44,9 +44,9 @@ VALUES (900001,1000,2000,'Reference test','Body','notice','all',1)`)
 				if (err != nil) != fail {
 					t.Fatalf("delete error=%v, failure expected=%t", err, fail)
 				}
-				var reference sql.NullInt64
+				var reference pgtype.Int8
 				var createdAt, updatedAt int64
-				if err := store.SQL(ctx).QueryRowContext(ctx, query).Scan(&reference, &createdAt, &updatedAt); err != nil {
+				if err := store.SQL(ctx).QueryRow(ctx, query).Scan(&reference, &createdAt, &updatedAt); err != nil {
 					t.Fatal(err)
 				}
 				if createdAt != 1000 {

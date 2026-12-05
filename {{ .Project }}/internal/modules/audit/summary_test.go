@@ -3,12 +3,14 @@ package audit
 import (
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestConfiguredAuditChartWindow(t *testing.T) {
@@ -18,7 +20,7 @@ func TestConfiguredAuditChartWindow(t *testing.T) {
 	if _, err := m.Summary(t.Context(), Filter{Kind: "login", From: &from, To: &to}, "trend"); !errors.Is(err, ErrFilter) {
 		t.Fatal("paired chart range ignored maximum", err)
 	}
-	mock.ExpectQuery("SELECT MIN.*MAX").WillReturnRows(sqlmock.NewRows([]string{"first", "last"}).AddRow(from, to))
+	mock.ExpectQuery("SELECT MIN.*MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"first", "last"}).AddRow(from, to))
 	if _, err := m.Summary(t.Context(), Filter{Kind: "login", From: &from}, "trend"); !errors.Is(err, ErrFilter) {
 		t.Fatal("derived chart range ignored maximum", err)
 	}
@@ -46,11 +48,11 @@ func TestSummaryChartsShareOptionalBounds(t *testing.T) {
 			}
 			// Both charts share one extent lookup and retain the original SQL bounds.
 			mock.ExpectQuery(regexp.QuoteMeta("SELECT MIN(occurred_at), MAX(occurred_at) FROM t_audit_event"+clause)).WithArgs("login", *bound).
-				WillReturnRows(sqlmock.NewRows([]string{"first", "last"}).AddRow(test.first, test.last)).RowsWillBeClosed()
-			mock.ExpectQuery("SELECT width_bucket.*"+regexp.QuoteMeta(clause+" GROUP BY 1")).WithArgs("login", *bound, sqlmock.AnyArg()).
-				WillReturnRows(sqlmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"})).RowsWillBeClosed()
-			mock.ExpectQuery("SELECT width_bucket.*"+regexp.QuoteMeta(clause+" GROUP BY 1")).WithArgs("login", *bound, sqlmock.AnyArg()).
-				WillReturnRows(sqlmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"})).RowsWillBeClosed()
+				WillReturnRows(pgxmock.NewRows([]string{"first", "last"}).AddRow(test.first, test.last)).RowsWillBeClosed()
+			mock.ExpectQuery("SELECT width_bucket.*"+regexp.QuoteMeta(clause+" GROUP BY 1")).WithArgs("login", *bound, pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"})).RowsWillBeClosed()
+			mock.ExpectQuery("SELECT width_bucket.*"+regexp.QuoteMeta(clause+" GROUP BY 1")).WithArgs("login", *bound, pgxmock.AnyArg()).
+				WillReturnRows(pgxmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"})).RowsWillBeClosed()
 			value, err := m.Summary(t.Context(), Filter{Kind: "login", From: test.from, To: test.to}, "trend", "heatmap")
 			if err != nil {
 				t.Fatal(err)
@@ -73,18 +75,18 @@ func TestSummaryChartReadErrors(t *testing.T) {
 		for _, failure := range []string{"scan", "iteration"} {
 			t.Run(field+"/"+failure, func(t *testing.T) {
 				m, mock := setup(t)
-				rows := sqlmock.NewRows([]string{"bucket", "success", "failure", "mfa_challenge"})
+				rows := pgxmock.NewRows([]string{"bucket", "success", "failure", "mfa_challenge"})
 				if failure == "scan" {
 					rows.AddRow("invalid integer", 1, 0, 0)
 				} else {
-					rows.AddRow(0, 1, 0, 0).RowError(0, sqlmock.ErrCancelled)
+					rows.AddRow(0, 1, 0, 0).RowError(0, pgconn.ErrConnClosed)
 				}
-				mock.ExpectQuery("SELECT").WillReturnRows(rows).RowsWillBeClosed()
+				mock.ExpectQuery("SELECT").WithArgs(anySQLArgs{}).WillReturnRows(rows).RowsWillBeClosed()
 				_, err := m.Summary(t.Context(), Filter{Kind: "login", From: auditTime(1), To: auditTime(3600000)}, field)
 				if err == nil {
 					t.Fatal("lost chart read error")
 				}
-				if failure == "iteration" && !errors.Is(err, sqlmock.ErrCancelled) {
+				if failure == "iteration" && !errors.Is(err, pgconn.ErrConnClosed) {
 					t.Fatal(err)
 				}
 			})
@@ -92,21 +94,21 @@ func TestSummaryChartReadErrors(t *testing.T) {
 	}
 }
 
-func expectSummary(mock sqlmock.Sqlmock, fail int) {
+func expectSummary(mock pgxmock.PgxPoolIface, fail int) {
 	queries := []string{"SELECT COUNT", "SELECT width_bucket", "SELECT width_bucket", "SELECT module", "SELECT username", "SELECT username", "SELECT ip"}
-	rows := []*sqlmock.Rows{
-		sqlmock.NewRows([]string{"total", "success", "failed", "users", "ips", "average", "p95"}).AddRow(11, 7, 3, 2, 3, 20.5, 40.0),
-		sqlmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}).AddRow(1, 7, 3, 1),
-		sqlmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"}).AddRow(1, 11, 3, 1),
-		sqlmock.NewRows([]string{"name", "total", "failed"}).AddRow("auth", 10, 3),
-		sqlmock.NewRows([]string{"name", "total", "failed"}).AddRow("alice", 7, 5),
-		sqlmock.NewRows([]string{"name", "total", "failed"}).AddRow("alice", 7, 5),
-		sqlmock.NewRows([]string{"name", "total", "failed"}).AddRow("127.0.0.1", 10, 3),
+	rows := []*pgxmock.Rows{
+		pgxmock.NewRows([]string{"total", "success", "failed", "users", "ips", "average", "p95"}).AddRow(11, 7, 3, 2, 3, 20.5, 40.0),
+		pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}).AddRow(1, 7, 3, 1),
+		pgxmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"}).AddRow(1, 11, 3, 1),
+		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("auth", 10, 3),
+		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("alice", 7, 5),
+		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("alice", 7, 5),
+		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("127.0.0.1", 10, 3),
 	}
 	for i, q := range queries {
-		e := mock.ExpectQuery(q)
+		e := mock.ExpectQuery(q).WithArgs(anySQLArgs{})
 		if i == fail {
-			e.WillReturnError(sqlmock.ErrCancelled)
+			e.WillReturnError(pgconn.ErrConnClosed)
 			break
 		}
 		e.WillReturnRows(rows[i])
@@ -145,18 +147,18 @@ func TestSummarySelectionSkipsUnrequestedQueries(t *testing.T) {
 			m, mock := setup(t)
 			has := func(field string) bool { return slices.Contains(fields, field) }
 			if has("metrics") {
-				mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"total", "success", "failed", "users", "ips", "avg", "p95"}).AddRow(0, 0, 0, 0, 0, 0, 0))
+				mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "success", "failed", "users", "ips", "avg", "p95"}).AddRow(0, 0, 0, 0, 0, 0, 0))
 			}
 			if has("trend") {
-				mock.ExpectQuery("SELECT width_bucket").WillReturnRows(sqlmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}))
+				mock.ExpectQuery("SELECT width_bucket").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}))
 			}
 			if has("heatmap") {
-				mock.ExpectQuery("SELECT width_bucket").WillReturnRows(sqlmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"}))
+				mock.ExpectQuery("SELECT width_bucket").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"}))
 			}
 			for _, item := range []struct{ field, column string }{
 				{"modules", "module"}, {"repeated_failures", "username"}, {"accounts", "username"}, {"sources", "ip"}} {
 				if has(item.field) {
-					mock.ExpectQuery("SELECT " + item.column).WillReturnRows(sqlmock.NewRows([]string{"name", "total", "failed"}))
+					mock.ExpectQuery("SELECT " + item.column).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"name", "total", "failed"}))
 				}
 			}
 			value, err := m.Summary(t.Context(), Filter{Kind: "operation", From: auditTime(1), To: auditTime(3600000)}, fields...)
@@ -201,9 +203,9 @@ func TestSummarySelectionSkipsUnrequestedQueries(t *testing.T) {
 
 func TestLoginAccountRankingLimitAndTies(t *testing.T) {
 	m, mock := setup(t)
-	mock.ExpectQuery(regexp.QuoteMeta("GROUP BY username ORDER BY 3 DESC,2 DESC,1 LIMIT 10")).
+	mock.ExpectQuery(regexp.QuoteMeta("GROUP BY username ORDER BY 3 DESC,2 DESC,1 LIMIT 10")).WithArgs(anySQLArgs{}).
 		WithArgs("login", int64(1), int64(1000)).
-		WillReturnRows(sqlmock.NewRows([]string{"username", "total", "failed"}).
+		WillReturnRows(pgxmock.NewRows([]string{"username", "total", "failed"}).
 			AddRow("most-failures", 3, 3).
 			AddRow("larger-total", 6, 2).
 			AddRow("alpha", 3, 2).
@@ -243,7 +245,7 @@ func TestDailyTrendUsesActualDayLength(t *testing.T) {
 		end := start.AddDate(0, 0, 1)
 		from, to := start.Add(-time.Hour).UnixMilli(), end.Add(time.Hour).UnixMilli()
 		m, mock := setup(t)
-		mock.ExpectQuery("SELECT width_bucket").WillReturnRows(sqlmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}))
+		mock.ExpectQuery("SELECT width_bucket").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}))
 		s, err := m.Summary(t.Context(), Filter{Kind: "login", Timezone: location.String(), From: &from, To: &to}, "trend")
 		if err != nil {
 			t.Fatal(err)

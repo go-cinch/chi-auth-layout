@@ -2,13 +2,15 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
-	"github.com/DATA-DOG/go-sqlmock"
 	"golang.org/x/crypto/bcrypt"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
@@ -16,6 +18,9 @@ import (
 )
 
 const authTestKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// authTestEncryptionKey is base64 for 32 bytes, separate from authTestKey.
+const authTestEncryptionKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 
 // Keep the branded fixture below bcrypt's 72-byte limit, even for long names.
 const authTestPassword = "{{ printf "%.64s" (fromJSON .Computed.brand).slug }}123"
@@ -29,16 +34,16 @@ func TestNewRequiresExplicitVerification(t *testing.T) {
 	New(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
-func newAuthTestModule(t *testing.T) (*Module, *authn.Manager, sqlmock.Sqlmock) {
+func newAuthTestModule(t *testing.T) (*Module, *authn.Manager, pgxmock.PgxPoolIface) {
 	t.Helper()
 	return newAuthTestModuleWithVerification(t, func(*db.Store) *Verification { return &Verification{} })
 }
 
-func newAuthTestModuleWithVerification(t *testing.T, createVerification func(*db.Store) *Verification) (*Module, *authn.Manager, sqlmock.Sqlmock) {
+func newAuthTestModuleWithVerification(t *testing.T, createVerification func(*db.Store) *Verification) (*Module, *authn.Manager, pgxmock.PgxPoolIface) {
 	localizer := localization.New()
 	installAuthCatalog(t, localizer)
 	t.Helper()
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +51,7 @@ func newAuthTestModuleWithVerification(t *testing.T, createVerification func(*db
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Error(err)
 		}
-		_ = database.Close()
+		mock.Close()
 	})
 	memorySessions := NewMemorySessionStore()
 	t.Cleanup(func() { _ = memorySessions.Close() })
@@ -77,7 +82,7 @@ func newAuthTestModuleWithVerification(t *testing.T, createVerification func(*db
 	if sliderErr != nil {
 		t.Fatal(sliderErr)
 	}
-	store := &db.Store{DB: database}
+	store := &db.Store{DB: mock}
 	return New(store, authenticator, credentials, sessions, captcha, slider, passwordGuard, localizer, defaultPermissionsStub{}, createVerification(store)), authenticator, mock
 }
 
@@ -90,19 +95,19 @@ func passwordHash(t *testing.T, password string) string {
 	return string(value)
 }
 
-func loginRows(t *testing.T, status int16, wrongValues ...int64) *sqlmock.Rows {
+func loginRows(t *testing.T, status int16, wrongValues ...int64) *pgxmock.Rows {
 	t.Helper()
 	wrong := int64(0)
 	if len(wrongValues) == 1 {
 		wrong = wrongValues[0]
 	}
-	return sqlmock.NewRows([]string{"id", "username", "code", "password", "status", "wrong", "credential_version"}).
+	return pgxmock.NewRows([]string{"id", "username", "code", "password", "status", "wrong", "credential_version"}).
 		AddRow(int64(3), "readonly", "EXP78RGH", passwordHash(t, authTestPassword), status, wrong, int64(1))
 }
 
-func expectPasswordChangeLock(mock sqlmock.Sqlmock, locked bool) {
+func expectPasswordChangeLock(mock pgxmock.PgxPoolIface, locked bool) {
 	mock.ExpectQuery("SELECT CASE").WithArgs(int64(3), "EXP78RGH", int64(6)).WillReturnRows(
-		sqlmock.NewRows([]string{"locked"}).AddRow(locked),
+		pgxmock.NewRows([]string{"locked"}).AddRow(locked),
 	)
 }
 
@@ -137,17 +142,17 @@ func TestLogin(t *testing.T) {
 	if _, err := m.LoginVerification(ctx, ""); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("empty login verification: %v", err)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("missing").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("missing").WillReturnError(pgx.ErrNoRows)
 	verification, err := m.LoginVerification(ctx, "missing")
 	if err != nil || verification.CaptchaRequired || verification.Captcha != nil {
 		t.Fatalf("missing login verification: %#v %v", verification, err)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("readonly").WillReturnRows(sqlmock.NewRows([]string{"wrong"}).AddRow(int64(4)))
+	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("readonly").WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(4)))
 	verification, err = m.LoginVerification(ctx, "readonly")
 	if err != nil || verification.CaptchaRequired || verification.Captcha != nil {
 		t.Fatalf("slider login verification: %#v %v", verification, err)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("readonly").WillReturnRows(sqlmock.NewRows([]string{"wrong"}).AddRow(int64(5)))
+	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("readonly").WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(5)))
 	verification, err = m.LoginVerification(ctx, " readonly ")
 	if err != nil || !verification.CaptchaRequired || verification.Captcha == nil || verification.Captcha.CaptchaID == "" {
 		t.Fatalf("point login verification: %#v %v", verification, err)
@@ -155,16 +160,16 @@ func TestLogin(t *testing.T) {
 	if _, err := m.Login(ctx, LoginInput{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("missing").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("missing").WillReturnError(pgx.ErrNoRows)
 	if _, err := m.Login(ctx, LoginInput{Username: "missing", Password: "secret"}); !errors.Is(err, ErrLoginFailed) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("broken").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("broken").WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.Login(ctx, LoginInput{Username: "broken", Password: "secret"}); err == nil || errors.Is(err, ErrLoginFailed) {
 		t.Fatal(err)
 	}
 	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET wrong").WithArgs(sqlmock.AnyArg(), int64(3)).WillReturnRows(sqlmock.NewRows([]string{"wrong"}).AddRow(int64(1)))
+	mock.ExpectQuery("UPDATE t_user SET wrong").WithArgs(pgxmock.AnyArg(), int64(3)).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(1)))
 	if _, err := m.Login(ctx, LoginInput{Username: "readonly", Password: "wrong", SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")}); !errors.Is(err, ErrLoginFailed) {
 		t.Fatal(err)
 	}
@@ -174,7 +179,7 @@ func TestLogin(t *testing.T) {
 	}
 	answer := storedPointCaptchaAnswer(t, m.captcha.store.(*memoryPointCaptchaStore), verification.Captcha.CaptchaID)
 	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive, 5))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(sqlmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
+	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
 	if result, err := m.Login(ctx, LoginInput{
 		Username: "readonly", Password: authTestPassword, CaptchaID: verification.Captcha.CaptchaID, CaptchaPoints: answer.Points,
 	}); err != nil || result.AccessToken == "" {
@@ -185,23 +190,23 @@ func TestLogin(t *testing.T) {
 		t.Fatal(err)
 	}
 	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusLocked))
-	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, sqlmock.AnyArg(), int64(3), userStatusLocked, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, pgxmock.AnyArg(), int64(3), userStatusLocked, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	if _, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword}); !errors.Is(err, ErrLocked) {
 		t.Fatal(err)
 	}
 	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusLocked))
-	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, sqlmock.AnyArg(), int64(3), userStatusLocked, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(sqlmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
+	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, pgxmock.AnyArg(), int64(3), userStatusLocked, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
 	if result, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")}); err != nil || result.AccessToken == "" {
 		t.Fatalf("expired lock login: %#v %v", result, err)
 	}
 	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(sqlmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.Login(ctx, LoginInput{Username: " readonly ", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")}); err == nil {
 		t.Fatal("update failure was ignored")
 	}
 	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(sqlmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
+	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
 	result, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")})
 	if err != nil || result.AccessToken == "" || result.ExpiredAt <= time.Now().UnixMilli() {
 		t.Fatalf("login: %#v %v", result, err)
@@ -218,17 +223,17 @@ func TestCurrentUser(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := authenticatedContext(t, authenticator, m.sessions)
-	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").WillReturnError(pgx.ErrNoRows)
 	if _, err := m.Info(ctx, "admin"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.Info(ctx, "admin"); err == nil || errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
 	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "code", "role_id", "role_name", "role_word"}).
-			AddRow(3, "readonly", "EXP78RGH", 2, "Reader", "reader"))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code", "role_id", "role_name", "role_word"}).
+			AddRow(3, "readonly", "EXP78RGH", int64(2), "Reader", "reader"))
 	mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(permissionRows().AddRow("admin:read:system:user", userReadPermissionConfig))
 	value, err := m.Info(ctx, "admin")
 	if err != nil || value.Username != "readonly" || value.Role == nil || value.Role.Name != "Reader" || value.Role.Word != "reader" || len(value.Permission.Buttons) != 1 || value.Permission.Buttons[0] != "admin:btn:system:user:query" {
@@ -249,8 +254,8 @@ func TestCurrentUser(t *testing.T) {
 		t.Fatalf("session remained valid: %v", err)
 	}
 	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count FROM t_user").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusLocked, int64(1), int64(1)))
-	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, sqlmock.AnyArg(), int64(3), userStatusLocked, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+		WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusLocked, int64(1), int64(1)))
+	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, pgxmock.AnyArg(), int64(3), userStatusLocked, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	if identity, err := m.refreshIdentity(ctx, authn.Identity{Methods: authn.Methods{Primary: authn.Password}, CredentialVersion: 1, UserID: 3, Username: "readonly", Code: "EXP78RGH"}); err != nil || identity.Username != "readonly" {
 		t.Fatalf("refresh expired lock: %#v %v", identity, err)
 	}
@@ -421,7 +426,7 @@ func TestInfoUsesOnePermissionCatalogSnapshot(t *testing.T) {
 	catalog.after.ResourceCatalog.Resources["admin:system:user"] = resource
 	m.catalogSource = catalog
 	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "username", "code", "role_id", "role_name", "role_word"}).
+		WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code", "role_id", "role_name", "role_word"}).
 			AddRow(3, "readonly", "EXP78RGH", nil, nil, nil))
 	mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").
 		WillReturnRows(permissionRows().AddRow("admin:read:system:user", userReadPermissionConfig))
@@ -449,7 +454,7 @@ func TestRefreshRejectsStaleCredential(t *testing.T) {
 			t.Fatal(err)
 		}
 		mock.ExpectQuery("SELECT username, code, status, credential_version").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-			sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(2), int64(1)),
+			pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(2), int64(1)),
 		)
 		if _, err := m.Refresh(t.Context(), session.RefreshToken); !errors.Is(err, ErrUnauthorized) {
 			t.Fatalf("refreshed stale credential: %v", err)
@@ -475,7 +480,7 @@ func TestLoginResolvesTOTPBindingOnce(t *testing.T) {
 			mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
 			if tc.enabled { expectTOTPBound(mock, tc.bound) }
 			if !tc.enabled || !tc.bound {
-				mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WillReturnRows(sqlmock.NewRows([]string{"login_count"}).AddRow(2))
+				mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(2))
 			}
 			// The mock permits one factor lookup for password login, and none
 			// during session issuance or after the login counter update.
@@ -514,7 +519,7 @@ func TestRefreshTransientFailurePreservesSession(t *testing.T) {
 			if scenario == "database" {
 				query.WillReturnError(failure)
 			} else {
-				query.WillReturnRows(sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
+				query.WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
 				m.sessions.store = &refreshRotationFailureStore{SessionStore: m.sessions.store, failure: failure, afterCommit: scenario == "rotation response lost"}
 			}
 			if _, err := m.Refresh(t.Context(), login.RefreshToken); !errors.Is(err, failure) {
@@ -534,7 +539,7 @@ func TestRefreshTransientFailurePreservesSession(t *testing.T) {
 				committedToken = m.sessions.token(record).RefreshToken
 			}
 			mock.ExpectQuery("SELECT username, code, status, credential_version, login_count FROM t_user").WithArgs(int64(3), "EXP78RGH").
-				WillReturnRows(sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
+				WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
 			retried, err := m.Refresh(t.Context(), login.RefreshToken)
 			if err != nil || retried.RefreshToken == login.RefreshToken {
 				t.Fatalf("retry = %#v, %v", retried, err)
@@ -568,4 +573,35 @@ func (s *refreshRotationFailureStore) Rotate(ctx context.Context, id, expected, 
 
 func (c *changingInfoCatalog) PublicCatalog(...string) localization.PublicCatalog {
 	panic("public catalog requested during authenticated permission lookup")
+}
+
+type anySQLArgs struct{}
+
+func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
+	maxIndex := 0
+	inQuote := false
+	for index := 0; index < len(sql); index++ {
+		if sql[index] == '\'' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote || sql[index] != '$' {
+			continue
+		}
+		value := 0
+		digits := 0
+		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
+			index++
+			digits++
+			value = value*10 + int(sql[index]-'0')
+		}
+		if digits > 0 && value > maxIndex {
+			maxIndex = value
+		}
+	}
+	args := make([]any, maxIndex)
+	for index := range args {
+		args[index] = pgxmock.AnyArg()
+	}
+	return sql, args, nil
 }

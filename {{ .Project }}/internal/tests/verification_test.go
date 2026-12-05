@@ -27,24 +27,16 @@ import (
     "{{ .Computed.module_name_final }}/internal/modules/audit"
     "{{ .Computed.module_name_final }}/internal/modules/auth"
     "{{ .Computed.module_name_final }}/internal/modules/dictionary"
-{{ if eq .Computed.http_router_final "gin" }}
-    "github.com/gin-gonic/gin"
-{{ else }}
+
     "github.com/go-chi/chi/v5"
-{{ end }}
 )
 
 type verificationProbe struct { mutations atomic.Int32 }
 func (*verificationProbe) Name() string {return "/totp-probe"}
-{{ if eq .Computed.http_router_final "gin" }}
-func (m *verificationProbe) HTTP(r *gin.RouterGroup) {
-    r.DELETE("/:id",func(c *gin.Context){m.mutations.Add(1);c.Status(http.StatusNoContent)})
-}
-{{ else }}
+
 func (m *verificationProbe) HTTP() http.Handler {
     r:=chi.NewRouter();r.Delete("/{id}",func(w http.ResponseWriter,_ *http.Request){m.mutations.Add(1);w.WriteHeader(http.StatusNoContent)});return r
 }
-{{ end }}
 
 func integrationTOTP(t *testing.T, secret string) string {
     t.Helper()
@@ -92,14 +84,14 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     })
     // This lifecycle deliberately exercises many valid and invalid Verification flows;
     // dedicated rate-limit tests cover the bounded fixed-window policy.
-    verification,err:=auth.NewVerification(store,auth.NewRedisVerificationStore(redis),auth.VerificationConfig{TOTPEnabled: true, LoginTicketTTL: 5*time.Minute, TOTPPeriod:time.Second,TOTPEnrollmentTTL:5*time.Minute,SensitiveLifetime:90*time.Second,RateLimitWindow:5*time.Minute,RateLimitMaxAttempts:32,Issuer:"totp-test",SigningKey:key})
+    verification,err:=auth.NewVerification(store,auth.NewRedisVerificationStore(redis),auth.VerificationConfig{TOTPEnabled: true, LoginTicketTTL: 5*time.Minute, TOTPPeriod:time.Second,TOTPEnrollmentTTL:5*time.Minute,SensitiveLifetime:90*time.Second,RateLimitWindow:5*time.Minute,RateLimitMaxAttempts:32,Issuer:"totp-test",EncryptionKey:testEncryptionKey})
     if err!=nil {t.Fatal(err)}
     credentials,err:=auth.NewCredentials("test","",time.Minute,auth.NewMemoryChallengeStore())
     if err!=nil { t.Fatal(err) }
     m:=auth.New(store,manager,credentials,sessions,captcha,slider,guard,localizer,nil,verification)
     manager.SetHTTPSecurityPolicy(m.CheckHTTPSecurity)
     hash,err:=bcrypt.GenerateFromPassword([]byte("initial"),bcrypt.MinCost);if err!=nil {t.Fatal(err)}
-    if _,err:=store.DB.ExecContext(t.Context(),`INSERT INTO t_user (id,username,code,password,status,role_id) VALUES (101,'verification-user','MFATEST1',$1,1,1)`,string(hash));err!=nil {t.Fatal(err)}
+    if _,err:=store.DB.Exec(t.Context(),`INSERT INTO t_user (id,username,code,password,status,role_id) VALUES (101,'verification-user','MFATEST1',$1,1,1)`,string(hash));err!=nil {t.Fatal(err)}
     login:=func(password string)*auth.LoginResult {
         t.Helper();input,err:=sliderLoginInput(t.Context(),slider,"verification-user",password,false);if err!=nil {t.Fatal(err)}
         result,err:=m.Login(t.Context(),input);if err!=nil {t.Fatal(err)};if result.AccessToken!="" {issued=append(issued,result)};if result.MFATicket!="" {tickets=append(tickets,result.MFATicket)};return result
@@ -112,7 +104,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     codes,err:=newTemplateEmailCodes(store,sink,auth.EmailConfig{CodeTTL:time.Minute,ResendInterval:time.Minute,SendLimit:3,MaxAttempts:4},key)
     if err!=nil {t.Fatal(err)}
     m.SetEmailCodes(codes)
-    if _,err=store.DB.ExecContext(t.Context(),`UPDATE t_user SET email='verification@example.test',email_verified_at=1 WHERE id=101`);err!=nil {t.Fatal(err)}
+    if _,err=store.DB.Exec(t.Context(),`UPDATE t_user SET email='verification@example.test',email_verified_at=1 WHERE id=101`);err!=nil {t.Fatal(err)}
 
     stopWorkers, err := codes.StartWorkers(t.Context())
     if err != nil { t.Fatal(err) }
@@ -168,12 +160,12 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
         }
     }
     var stored string
-    if err:=store.DB.QueryRowContext(t.Context(),`SELECT secret_ciphertext FROM t_user_totp WHERE user_id=101`).Scan(&stored);err!=nil {t.Fatal(err)}
+    if err:=store.DB.QueryRow(t.Context(),`SELECT secret_ciphertext FROM t_user_totp WHERE user_id=101`).Scan(&stored);err!=nil {t.Fatal(err)}
     if strings.Contains(stored,setup.Secret) {t.Fatal("plaintext TOTP secret stored")}
     var storedPeriod int64
-    if err := store.DB.QueryRowContext(t.Context(), `SELECT period_seconds FROM t_user_totp WHERE user_id=101`).Scan(&storedPeriod); err != nil || storedPeriod != 1 { t.Fatal("enrollment period was not persisted", storedPeriod, err) }
+    if err := store.DB.QueryRow(t.Context(), `SELECT period_seconds FROM t_user_totp WHERE user_id=101`).Scan(&storedPeriod); err != nil || storedPeriod != 1 { t.Fatal("enrollment period was not persisted", storedPeriod, err) }
     // A newly constructed verifier simulates restarting with a different env default.
-    restartedVerification, err := auth.NewVerification(store, auth.NewRedisVerificationStore(redis), auth.VerificationConfig{TOTPEnabled:true, LoginTicketTTL:5*time.Minute, TOTPPeriod:30*time.Second, TOTPEnrollmentTTL:5*time.Minute, SensitiveLifetime:90*time.Second, RateLimitWindow:5*time.Minute, RateLimitMaxAttempts:32, Issuer:"totp-test", SigningKey:key})
+    restartedVerification, err := auth.NewVerification(store, auth.NewRedisVerificationStore(redis), auth.VerificationConfig{TOTPEnabled:true, LoginTicketTTL:5*time.Minute, TOTPPeriod:30*time.Second, TOTPEnrollmentTTL:5*time.Minute, SensitiveLifetime:90*time.Second, RateLimitWindow:5*time.Minute, RateLimitMaxAttempts:32, Issuer:"totp-test", EncryptionKey:testEncryptionKey})
     if err != nil { t.Fatal(err) }
     restarted := auth.New(store, manager, credentials, sessions, captcha, slider, guard, localizer, nil, restartedVerification)
     restartCode := integrationTOTP(t, setup.Secret)
@@ -260,7 +252,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     recorder:=audit.New(store,limits, config.DefaultAudit())
     if err:=recorder.RecordHTTP(ctx,event);err!=nil {t.Fatal(err)}
     var fingerprint string
-    if err:=store.DB.QueryRowContext(ctx,`SELECT step_up_fingerprint FROM t_audit_event ORDER BY id DESC LIMIT 1`).Scan(&fingerprint);err!=nil || fingerprint!=event.StepUpFingerprint {t.Fatal("audit fingerprint not persisted",err)}
+    if err:=store.DB.QueryRow(ctx,`SELECT step_up_fingerprint FROM t_audit_event ORDER BY id DESC LIMIT 1`).Scan(&fingerprint);err!=nil || fingerprint!=event.StepUpFingerprint {t.Fatal("audit fingerprint not persisted",err)}
     // Logout revokes only this session's sensitive grant. Account-wide attempt
     // history and consumed TOTP counters must survive logout and a new login.
     otherCtx:=authenticate(reset.AccessToken,"/totp")
@@ -273,7 +265,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     attemptsBeforeLogout,err:=redis.Eval(ctx,`return tonumber(redis.call('GET', KEYS[1]) or '0')`,[]string{attemptKey}).Int64();if err!=nil {t.Fatal(err)}
     attemptDeadlineBeforeLogout,err:=redis.Eval(ctx,`return redis.call('PEXPIRETIME', KEYS[1])`,[]string{attemptKey}).Int64();if err!=nil {t.Fatal(err)}
     var usedStepBeforeLogout int64
-    if err:=store.DB.QueryRowContext(ctx,`SELECT last_used_step FROM t_user_totp WHERE user_id=101`).Scan(&usedStepBeforeLogout);err!=nil {t.Fatal(err)}
+    if err:=store.DB.QueryRow(ctx,`SELECT last_used_step FROM t_user_totp WHERE user_id=101`).Scan(&usedStepBeforeLogout);err!=nil {t.Fatal(err)}
     if loggedIn.RefreshToken==refreshed.RefreshToken {t.Fatal("logout fixture did not rotate the refresh generation")}
     publicLogout:=func(token string)*httptest.ResponseRecorder {
         t.Helper()
@@ -291,7 +283,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
         attemptDeadlineAfterLogout,err:=redis.Eval(ctx,`return redis.call('PEXPIRETIME', KEYS[1])`,[]string{attemptKey}).Int64()
         if err!=nil || attemptDeadlineAfterLogout!=attemptDeadlineBeforeLogout {t.Fatal("logout changed the Verification attempt window",err)}
         var usedStepAfterLogout int64
-        if err:=store.DB.QueryRowContext(ctx,`SELECT last_used_step FROM t_user_totp WHERE user_id=101`).Scan(&usedStepAfterLogout);err!=nil || usedStepAfterLogout!=usedStepBeforeLogout {t.Fatal("logout changed consumed TOTP state",err)}
+        if err:=store.DB.QueryRow(ctx,`SELECT last_used_step FROM t_user_totp WHERE user_id=101`).Scan(&usedStepAfterLogout);err!=nil || usedStepAfterLogout!=usedStepBeforeLogout {t.Fatal("logout changed consumed TOTP state",err)}
         otherProofAfter,err:=redis.Get(ctx,otherProofKey).Result()
         if err!=nil || otherProofAfter!=otherProofBefore {t.Fatal("logout changed another session's sensitive grant",err)}
         otherDeadlineAfter,err:=redis.Eval(ctx,`return redis.call('PEXPIRETIME', KEYS[1])`,[]string{otherProofKey}).Int64()
@@ -320,7 +312,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     // Recovery is a separate password-verified transition, never a login or proof.
     recoveryA,recoveryB:=login("changed"),login("changed")
     var beforeCount,beforeLoggedAt,beforeVersion int64
-    if err:=store.DB.QueryRowContext(ctx,`SELECT login_count,last_logged_in_at,credential_version FROM t_user WHERE id=101`).Scan(&beforeCount,&beforeLoggedAt,&beforeVersion);err!=nil {t.Fatal(err)}
+    if err:=store.DB.QueryRow(ctx,`SELECT login_count,last_logged_in_at,credential_version FROM t_user WHERE id=101`).Scan(&beforeCount,&beforeLoggedAt,&beforeVersion);err!=nil {t.Fatal(err)}
     type recoveryOutcome struct {result *auth.LoginResult; err error}
     recoveredResults:=make(chan recoveryOutcome,2)
     for _,ticket:=range []string{recoveryA.MFATicket,recoveryB.MFATicket} {
@@ -336,9 +328,9 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     freshAttempts,err:=redis.Eval(ctx,`return tonumber(redis.call('GET', KEYS[1]) or '0')`,[]string{newAttemptKey}).Int64()
     if err!=nil || freshAttempts!=0 {t.Fatal("successful recovery did not start with zero attempts",freshAttempts,err)}
     var afterCount,afterLoggedAt,afterVersion int64
-    if err:=store.DB.QueryRowContext(ctx,`SELECT login_count,last_logged_in_at,credential_version FROM t_user WHERE id=101`).Scan(&afterCount,&afterLoggedAt,&afterVersion);err!=nil || afterCount!=beforeCount || afterLoggedAt!=beforeLoggedAt || afterVersion!=beforeVersion+1 {t.Fatal("recovery completed a login or changed version incorrectly",err)}
+    if err:=store.DB.QueryRow(ctx,`SELECT login_count,last_logged_in_at,credential_version FROM t_user WHERE id=101`).Scan(&afterCount,&afterLoggedAt,&afterVersion);err!=nil || afterCount!=beforeCount || afterLoggedAt!=beforeLoggedAt || afterVersion!=beforeVersion+1 {t.Fatal("recovery completed a login or changed version incorrectly",err)}
     var remaining int
-    if err:=store.DB.QueryRowContext(ctx,`SELECT (SELECT COUNT(*) FROM t_user_totp WHERE user_id=101)+(SELECT COUNT(*) FROM t_user_recovery_code WHERE user_id=101)`).Scan(&remaining);err!=nil || remaining!=0 {t.Fatal("recovery left old factor or codes",err)}
+    if err:=store.DB.QueryRow(ctx,`SELECT (SELECT COUNT(*) FROM t_user_totp WHERE user_id=101)+(SELECT COUNT(*) FROM t_user_recovery_code WHERE user_id=101)`).Scan(&remaining);err!=nil || remaining!=0 {t.Fatal("recovery left old factor or codes",err)}
     if deletion(refreshed.AccessToken)!=401 || deletion(loggedIn.AccessToken)!=401 {t.Fatal("recovery left old sessions or sensitive proof usable")}
     recoveredCtx:=authenticate(recovered.AccessToken,"/totp/setup")
     if _,err:=m.VerifySensitiveTOTP(recoveredCtx,integrationTOTP(t,setup.Secret));!errors.Is(err,auth.ErrTOTPEnrollmentRequired) {t.Fatal("old factor granted recovered session sensitive access",err)}
@@ -361,7 +353,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     checkNotice:=func(purpose string, want int){
         t.Helper()
         var n int
-        if err:=store.DB.QueryRowContext(ctx,`SELECT count(*) FROM t_auth_email_code WHERE user_id=101 AND recipient='verification@example.test' AND purpose=$1`,purpose).Scan(&n);err!=nil || n!=want {t.Fatal(purpose,n,err)}
+        if err:=store.DB.QueryRow(ctx,`SELECT count(*) FROM t_auth_email_code WHERE user_id=101 AND recipient='verification@example.test' AND purpose=$1`,purpose).Scan(&n);err!=nil || n!=want {t.Fatal(purpose,n,err)}
     }
     checkNotice("totp_bound",1);checkNotice("totp_rebound",1)
     mailTicket:=login("changed").MFATicket
@@ -377,7 +369,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     before:=time.Now().Add(3*time.Second)
     for {
         var delivered bool
-        if err:=store.DB.QueryRowContext(ctx,`SELECT delivered FROM t_auth_email_code WHERE verification_id=$1 AND purpose='totp_reset'`,mail.VerificationID).Scan(&delivered);err!=nil{t.Fatal(err)}
+        if err:=store.DB.QueryRow(ctx,`SELECT delivered FROM t_auth_email_code WHERE verification_id=$1 AND purpose='totp_reset'`,mail.VerificationID).Scan(&delivered);err!=nil{t.Fatal(err)}
         if delivered {break}; if time.Now().After(before){t.Fatal("reset email was not delivered")};time.Sleep(5*time.Millisecond)
     }
     code:=sink.latest()
@@ -422,14 +414,14 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
         issued = append(issued, bound.LoginResult)
         return bound
     }
-    if _,err:=store.DB.ExecContext(t.Context(),`UPDATE t_auth_email_cooldown SET retry_at=0`);err!=nil {t.Fatal(err)}
+    if _,err:=store.DB.Exec(t.Context(),`UPDATE t_auth_email_cooldown SET retry_at=0`);err!=nil {t.Fatal(err)}
     accountReset("email-code", "", "", map[string]string{"browser_uuid":uuid},401)
     sent = accountReset("email-code", rebound.AccessToken, "",map[string]string{"browser_uuid":uuid},200)
     if err:=json.Unmarshal(sent.Body.Bytes(), &mail); err!=nil || mail.VerificationID=="" {t.Fatal("missing account reset code")}
     before=time.Now().Add(3*time.Second)
     for {
         var delivered bool
-        if err:=store.DB.QueryRowContext(t.Context(),`SELECT delivered FROM t_auth_email_code WHERE verification_id=$1`,mail.VerificationID).Scan(&delivered);err!=nil{t.Fatal(err)}
+        if err:=store.DB.QueryRow(t.Context(),`SELECT delivered FROM t_auth_email_code WHERE verification_id=$1`,mail.VerificationID).Scan(&delivered);err!=nil{t.Fatal(err)}
         if delivered {break}; if time.Now().After(before){t.Fatal("account reset email was not delivered")};time.Sleep(5*time.Millisecond)
     }
     proof:=map[string]string{"browser_uuid":uuid,"verification_id":mail.VerificationID,"verification_code":sink.latest()}
@@ -444,7 +436,7 @@ func TestTOTPRealDatabaseRedisLifecycle(t *testing.T) {
     if err:=m.ResetUserTOTP(ctx,101);err!=nil {t.Fatal(err)}
     if deletion(refreshed.AccessToken)!=401 {t.Fatal("administrator reset left session valid")}
     var count int
-    if err:=store.DB.QueryRowContext(ctx,`SELECT (SELECT COUNT(*) FROM t_user_totp WHERE user_id=101)+(SELECT COUNT(*) FROM t_user_recovery_code WHERE user_id=101)`).Scan(&count);err!=nil || count!=0 {t.Fatal("reset left credentials",err)}
+    if err:=store.DB.QueryRow(ctx,`SELECT (SELECT COUNT(*) FROM t_user_totp WHERE user_id=101)+(SELECT COUNT(*) FROM t_user_recovery_code WHERE user_id=101)`).Scan(&count);err!=nil || count!=0 {t.Fatal("reset left credentials",err)}
     if _,err:=m.VerifySensitiveTOTP(ctx,integrationTOTP(t,reboundSetup.Secret));!errors.Is(err,auth.ErrUnauthorized) {t.Fatal("old identity or code survived reset",err)}
 }
 func resetMailRequest(t *testing.T, router http.Handler, ticket, step string, payload map[string]string, want int)*httptest.ResponseRecorder {
@@ -495,7 +487,7 @@ func TestEmailOnlySensitiveOperation(t *testing.T) {
     t.Cleanup(func(){ _=memory.Close() })
     sessions,err:=auth.NewSessions(memory,auth.SessionConfig{Issuer:"step",Key:key,SessionLifetime:time.Hour,RememberLifetime:time.Hour,RetryWindow:time.Second}); if err!=nil {t.Fatal(err)}
     manager,err:=authn.New("step",key,time.Hour,auth.NewIdentityValidator(store,sessions)); if err!=nil {t.Fatal(err)}
-    verification,err:=auth.NewVerification(store,state,auth.VerificationConfig{EmailEnabled:true,Issuer:"step",SigningKey:key,LoginTicketTTL:time.Minute,TOTPPeriod:time.Second,TOTPEnrollmentTTL:time.Minute,SensitiveLifetime:time.Hour,RateLimitWindow:time.Minute,RateLimitMaxAttempts:10}); if err!=nil {t.Fatal(err)}
+    verification,err:=auth.NewVerification(store,state,auth.VerificationConfig{EmailEnabled:true,Issuer:"step",EncryptionKey:testEncryptionKey,LoginTicketTTL:time.Minute,TOTPPeriod:time.Second,TOTPEnrollmentTTL:time.Minute,SensitiveLifetime:time.Hour,RateLimitWindow:time.Minute,RateLimitMaxAttempts:10}); if err!=nil {t.Fatal(err)}
     credentials,err:=auth.NewCredentials("step","",time.Minute,auth.NewMemoryChallengeStore()); if err!=nil {t.Fatal(err)}
     m:=auth.New(store,manager,credentials,sessions,nil,nil,nil,testLocalization(t,store),nil,verification)
     sink:=&emailSink{}
@@ -508,7 +500,7 @@ func TestEmailOnlySensitiveOperation(t *testing.T) {
     manager.SetHTTPSecurityPolicy(m.CheckHTTPSecurity)
     probe:=&verificationProbe{}
     router,err:=server.NewRouter(&config.Config{},manager,nil,m,probe);if err!=nil {t.Fatal(err)}
-    _,err=store.DB.ExecContext(t.Context(),`INSERT INTO t_user(id,username,code,password,status,login_count,email,email_verified_at) VALUES(101,'email-user','EMAIL101','unused',1,1,'owner@example.test',1)`);if err!=nil {t.Fatal(err)}
+    _,err=store.DB.Exec(t.Context(),`INSERT INTO t_user(id,username,code,password,status,login_count,email,email_verified_at) VALUES(101,'email-user','EMAIL101','unused',1,1,'owner@example.test',1)`);if err!=nil {t.Fatal(err)}
     login:=func() string {
         identity:=authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID:101,Code:"EMAIL101",Username:"email-user",CredentialVersion:1}
         session,err:=sessions.Issue(t.Context(),identity,false);if err!=nil {t.Fatal(err)}
@@ -541,7 +533,7 @@ func TestEmailOnlySensitiveOperation(t *testing.T) {
     deadline:=time.Now().Add(5*time.Second)
     for {
         var delivered bool
-        if err:=store.DB.QueryRowContext(t.Context(),`SELECT delivered FROM t_auth_email_code WHERE verification_id=$1`,ticket.VerificationID).Scan(&delivered);err!=nil {t.Fatal(err)}
+        if err:=store.DB.QueryRow(t.Context(),`SELECT delivered FROM t_auth_email_code WHERE verification_id=$1`,ticket.VerificationID).Scan(&delivered);err!=nil {t.Fatal(err)}
         if delivered {break}
         if time.Now().After(deadline) {t.Fatal("email not delivered")}
         time.Sleep(5*time.Millisecond)
@@ -553,7 +545,7 @@ func TestEmailOnlySensitiveOperation(t *testing.T) {
     }
     code:=sink.latest()
     // Simulate elapsed send cooldown without expiring the first session's code.
-    if _,err:=store.DB.ExecContext(t.Context(),`UPDATE t_auth_email_cooldown SET retry_at=0`);err!=nil {t.Fatal(err)}
+    if _,err:=store.DB.Exec(t.Context(),`UPDATE t_auth_email_cooldown SET retry_at=0`);err!=nil {t.Fatal(err)}
     run(request("POST","/email/sensitive-code",body,other),200)
     wrong:="000000"; if code==wrong {wrong="000001"}
     run(verify(token,token,wrong),400)
@@ -571,7 +563,7 @@ func TestEmailOnlySensitiveOperation(t *testing.T) {
     if _,err:=dict.Create(secured.Context(),input);err!=nil {t.Fatal(err)}
     if _,err:=dict.Create(secured.Context(),input);err==nil {t.Fatal("expected duplicate write to roll back")}
     var recorded int
-    if err:=store.DB.QueryRowContext(t.Context(),`SELECT count(*) FROM t_sensitive_operation WHERE user_id=101 AND operation_kind='create' AND NOT permission_related`).Scan(&recorded);err!=nil || recorded!=1 {t.Fatal("committed sensitive events",recorded,err)}
+    if err:=store.DB.QueryRow(t.Context(),`SELECT count(*) FROM t_sensitive_operation WHERE user_id=101 AND operation_kind='create' AND NOT permission_related`).Scan(&recorded);err!=nil || recorded!=1 {t.Fatal("committed sensitive events",recorded,err)}
     run(request("DELETE",target,"",other),403)
     if probe.mutations.Load()!=2 {t.Fatal("session grant was not isolated")}
 }

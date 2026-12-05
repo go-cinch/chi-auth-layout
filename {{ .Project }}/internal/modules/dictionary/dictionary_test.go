@@ -3,7 +3,6 @@ package dictionary
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +10,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
@@ -31,10 +32,10 @@ func (c *trackingValueCache) Invalidate(ctx context.Context) error {
 	return c.ValueCache.Invalidate(ctx)
 }
 
-func newTestModule(t *testing.T) (*Module, *trackingValueCache, sqlmock.Sqlmock) {
+func newTestModule(t *testing.T) (*Module, *trackingValueCache, pgxmock.PgxPoolIface) {
 	localizer := localization.New()
 	t.Helper()
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -42,26 +43,26 @@ func newTestModule(t *testing.T) (*Module, *trackingValueCache, sqlmock.Sqlmock)
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Error(err)
 		}
-		_ = database.Close()
+		mock.Close()
 	})
 	cache := &trackingValueCache{ValueCache: NewMemoryValueCache()}
 	limits, err := pagination.New(100, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := New(&db.Store{DB: database}, cache, CacheTTL, limits, localizer)
+	m, err := New(&db.Store{DB: mock}, cache, CacheTTL, limits, localizer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return m, cache, mock
 }
 
-func dictionaryRows(id int64, key, name, value, description string, enabled bool) *sqlmock.Rows {
-	return sqlmock.NewRows([]string{"id", "created_at", "updated_at", "dictionary_key", "name", "value", "description", "enabled"}).
+func dictionaryRows(id int64, key, name, value, description string, enabled bool) *pgxmock.Rows {
+	return pgxmock.NewRows([]string{"id", "created_at", "updated_at", "dictionary_key", "name", "value", "description", "enabled"}).
 		AddRow(id, dictionaryTestTime, dictionaryTestTime, key, name, []byte(value), description, enabled)
 }
 
-func expectDictionaryGet(mock sqlmock.Sqlmock, id int64, key, name, value string, enabled bool) {
+func expectDictionaryGet(mock pgxmock.PgxPoolIface, id int64, key, name, value string, enabled bool) {
 	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(id).
 		WillReturnRows(dictionaryRows(id, key, name, value, "description", enabled))
 }
@@ -77,14 +78,14 @@ func TestDictionaryUpdateExpectedValue(t *testing.T) {
 			query := mock.ExpectQuery("SELECT value = .* FOR UPDATE").WithArgs(int64(3), string(expected))
 			switch outcome {
 			case "missing":
-				query.WillReturnError(sql.ErrNoRows)
+				query.WillReturnError(pgx.ErrNoRows)
 			case "database":
 				query.WillReturnError(errors.New("database unavailable"))
 			default:
-				query.WillReturnRows(sqlmock.NewRows([]string{"matches"}).AddRow(outcome != "changed"))
+				query.WillReturnRows(pgxmock.NewRows([]string{"matches"}).AddRow(outcome != "changed"))
 			}
 			if outcome == "match" || outcome == "commit" {
-				mock.ExpectExec("UPDATE t_dictionary").WithArgs(string(next), sqlmock.AnyArg(), int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("UPDATE t_dictionary").WithArgs(string(next), pgxmock.AnyArg(), int64(3)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 				expectDictionaryGet(mock, 3, "TEST_VALUES", "Test", string(next), true)
 				if outcome == "commit" {
 					mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
@@ -132,7 +133,7 @@ func TestDictionaryUpdateExpectedValue(t *testing.T) {
 func TestDictionaryValueUsesCache(t *testing.T) {
 	m, _, mock := newTestModule(t)
 	mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs("TEST_VALUES").
-		WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow([]byte(`["A","B"]`)))
+		WillReturnRows(pgxmock.NewRows([]string{"value"}).AddRow([]byte(`["A","B"]`)))
 	first, err := m.DictionaryValue(t.Context(), " TEST_VALUES ")
 	if err != nil || string(first) != `["A","B"]` {
 		t.Fatalf("first value = %s, %v", first, err)
@@ -141,7 +142,7 @@ func TestDictionaryValueUsesCache(t *testing.T) {
 	if err != nil || string(second) != string(first) {
 		t.Fatalf("cached value = %s, %v", second, err)
 	}
-	mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs("DISABLED").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs("DISABLED").WillReturnError(pgx.ErrNoRows)
 	if _, err := m.DictionaryValue(t.Context(), "DISABLED"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("disabled value error = %v", err)
 	}
@@ -153,7 +154,7 @@ func TestDictionaryCRUD(t *testing.T) {
 	if _, err := m.Get(ctx, 0); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(int64(99)).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(int64(99)).WillReturnError(pgx.ErrNoRows)
 	if _, err := m.Get(ctx, 99); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
@@ -167,9 +168,9 @@ func TestDictionaryCRUD(t *testing.T) {
 	}
 	enabled := false
 	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_dictionary").
-		WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "TEST_VALUES", "Test Values", `[1,2]`, "description", false).
-		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
+	mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).
+		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), "TEST_VALUES", "Test Values", `[1,2]`, "description", false).
+		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(3))
 	expectDictionaryGet(mock, 3, "TEST_VALUES", "Test Values", `[1,2]`, false)
 	mock.ExpectCommit()
 	value, err = m.Create(ctx, CreateDictionaryInput{Key: " TEST_VALUES ", Name: " Test Values ", Value: json.RawMessage(`[1,2]`), Description: " description ", Enabled: &enabled})
@@ -181,7 +182,7 @@ func TestDictionaryCRUD(t *testing.T) {
 	}
 	description := "updated"
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_dictionary SET description").WithArgs(description, sqlmock.AnyArg(), int64(1)).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_dictionary SET description").WithArgs(description, pgxmock.AnyArg(), int64(1)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectDictionaryGet(mock, 1, "TEST_VALUES", "Test Values", `[1,2]`, true)
 	mock.ExpectCommit()
 	value, err = m.Update(ctx, 1, UpdateDictionaryInput{Description: &description})
@@ -193,14 +194,14 @@ func TestDictionaryCRUD(t *testing.T) {
 	}
 	mock.ExpectBegin()
 	expectCatalogTarget(mock, false, 1, 2)
-	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(pq.Array([]int64{1, 2})).WillReturnResult(sqlmock.NewResult(0, 2))
+	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs([]int64{1, 2}).WillReturnResult(pgxmock.NewResult("EXEC", 2))
 	mock.ExpectCommit()
 	if err := m.Delete(ctx, 1, 2, 1); err != nil || cache.invalidations != 3 {
 		t.Fatalf("delete invalidations %d: %v", cache.invalidations, err)
 	}
 	mock.ExpectBegin()
 	expectCatalogTarget(mock, false, 99)
-	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(pq.Array([]int64{99})).WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs([]int64{99}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	mock.ExpectRollback()
 	if err := m.Delete(ctx, 99); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing delete = %v", err)
@@ -211,7 +212,7 @@ func TestDictionaryListAndFailures(t *testing.T) {
 	m, _, mock := newTestModule(t)
 	enabled := true
 	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary WHERE").WithArgs("%POINT%", "%Captcha%", true).
-		WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(1))
+		WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
 	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE").WithArgs("%POINT%", "%Captcha%", true, int32(1), int64(0)).
 		WillReturnRows(dictionaryRows(1, "POINT_VALUES", "Captcha", `[]`, "description", true))
 	result, err := m.List(t.Context(), ListDictionariesInput{Key: "POINT", Name: "Captcha", Enabled: &enabled})
@@ -223,19 +224,19 @@ func TestDictionaryListAndFailures(t *testing.T) {
 	if err != nil || len(result.Items) != 0 {
 		t.Fatalf("out-of-range list = %#v, %v", result, err)
 	}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WillReturnError(errors.New("database"))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(errors.New("database"))
 	if _, err := m.List(t.Context(), ListDictionariesInput{}); err == nil {
 		t.Fatal("list database failure ignored")
 	}
 	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_dictionary").WillReturnError(&pq.Error{Code: "23505"})
+	mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(&pgconn.PgError{Code: "23505"})
 	mock.ExpectRollback()
 	if _, err := m.Create(t.Context(), CreateDictionaryInput{Key: "TEST", Name: "Test", Value: json.RawMessage(`{}`)}); !errors.Is(err, ErrConflict) {
 		t.Fatalf("conflict = %v", err)
 	}
 	name := "Missing"
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_dictionary").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("UPDATE t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	mock.ExpectRollback()
 	if _, err := m.Update(t.Context(), 99, UpdateDictionaryInput{Name: &name}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing update = %v", err)
@@ -268,12 +269,12 @@ func TestMemoryValueCacheAndValidation(t *testing.T) {
 	if _, err := New(nil, cache, CacheTTL, pagination.Limits{}, localizer); err == nil {
 		t.Fatal("nil store accepted")
 	}
-	database, _, _ := sqlmock.New()
-	t.Cleanup(func() { _ = database.Close() })
-	if _, err := New(&db.Store{DB: database}, nil, CacheTTL, pagination.Limits{}, localizer); err == nil {
+	mock, _ := pgxmock.NewPool()
+	t.Cleanup(func() { mock.Close() })
+	if _, err := New(&db.Store{DB: mock}, nil, CacheTTL, pagination.Limits{}, localizer); err == nil {
 		t.Fatal("nil cache accepted")
 	}
-	if _, err := New(&db.Store{DB: database}, cache, 0, pagination.Limits{}, localizer); err == nil {
+	if _, err := New(&db.Store{DB: mock}, cache, 0, pagination.Limits{}, localizer); err == nil {
 		t.Fatal("invalid ttl accepted")
 	}
 }
@@ -323,7 +324,7 @@ func TestCommittedWritesSurviveCacheFailure(t *testing.T) {
 			switch operation {
 			case "create":
 				mock.ExpectBegin()
-				mock.ExpectQuery("INSERT INTO t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(3))
+				mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(3))
 				expectDictionaryGet(mock, 3, "TEST", "Test", `[1]`, true)
 				mock.ExpectCommit()
 				var value *Dictionary
@@ -333,7 +334,7 @@ func TestCommittedWritesSurviveCacheFailure(t *testing.T) {
 				}
 			case "update":
 				mock.ExpectBegin()
-				mock.ExpectExec("UPDATE t_dictionary").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("UPDATE t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 				expectDictionaryGet(mock, 3, "TEST", "Updated", `[1]`, true)
 				mock.ExpectCommit()
 				name := "Updated"
@@ -345,7 +346,7 @@ func TestCommittedWritesSurviveCacheFailure(t *testing.T) {
 			case "delete":
 				mock.ExpectBegin()
 				expectCatalogTarget(mock, false, 3)
-				mock.ExpectExec("DELETE FROM t_dictionary").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 				mock.ExpectCommit()
 				err = m.Delete(t.Context(), 3)
 			}
@@ -431,20 +432,20 @@ func TestDatabaseFailureDoesNotInvalidate(t *testing.T) {
 			switch operation {
 			case "create":
 				mock.ExpectBegin()
-				mock.ExpectQuery("INSERT INTO t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
+				mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(1))
 				expectDictionaryGet(mock, 1, "TEST", "Test", `[]`, true)
 				mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
 				_, err = m.Create(t.Context(), CreateDictionaryInput{Key: "TEST", Name: "Test", Value: json.RawMessage(`[]`)})
 			case "update":
 				mock.ExpectBegin()
-				mock.ExpectExec("UPDATE t_dictionary").WillReturnError(errors.New("write failed"))
+				mock.ExpectExec("UPDATE t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(errors.New("write failed"))
 				mock.ExpectRollback()
 				name := "Updated"
 				_, err = m.Update(t.Context(), 1, UpdateDictionaryInput{Name: &name})
 			case "delete":
 				mock.ExpectBegin()
 				expectCatalogTarget(mock, false, 1)
-				mock.ExpectExec("DELETE FROM t_dictionary").WillReturnError(errors.New("write failed"))
+				mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(errors.New("write failed"))
 				mock.ExpectRollback()
 				err = m.Delete(t.Context(), 1)
 			}
@@ -492,7 +493,7 @@ func TestDictionaryReadCacheFailures(t *testing.T) {
 					if failure == "database" {
 						query.WillReturnError(errors.New("db down"))
 					} else {
-						query.WillReturnRows(sqlmock.NewRows([]string{"value"}).AddRow([]byte(`[1]`)))
+						query.WillReturnRows(pgxmock.NewRows([]string{"value"}).AddRow([]byte(`[1]`)))
 					}
 					var value json.RawMessage
 					value, err = m.DictionaryValue(t.Context(), "TEST")
@@ -501,7 +502,7 @@ func TestDictionaryReadCacheFailures(t *testing.T) {
 					}
 				} else {
 					if failure == "database" {
-						mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WillReturnError(errors.New("db down"))
+						mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(anySQLArgs{}).WillReturnError(errors.New("db down"))
 					} else {
 						expectDictionaryGet(mock, 1, "TEST", "Test", `[1]`, true)
 					}
@@ -577,4 +578,35 @@ func TestDictionaryCacheTTLAndGeneration(t *testing.T) {
 	if err != nil || hit || value.Name != "New generation" {
 		t.Fatalf("stale refill: %#v %v %v", value, hit, err)
 	}
+}
+
+type anySQLArgs struct{}
+
+func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
+	maxIndex := 0
+	inQuote := false
+	for index := 0; index < len(sql); index++ {
+		if sql[index] == '\'' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote || sql[index] != '$' {
+			continue
+		}
+		value := 0
+		digits := 0
+		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
+			index++
+			digits++
+			value = value*10 + int(sql[index]-'0')
+		}
+		if digits > 0 && value > maxIndex {
+			maxIndex = value
+		}
+	}
+	args := make([]any, maxIndex)
+	for index := range args {
+		args[index] = pgxmock.AnyArg()
+	}
+	return sql, args, nil
 }

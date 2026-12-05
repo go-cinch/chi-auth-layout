@@ -2,7 +2,6 @@ package action
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,23 +9,25 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/code"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 var (
-	ErrNotFound = apperror.New("ACTION_NOT_FOUND", "action not found")
-	ErrIDs      = apperror.New("ACTION_INVALID_IDS", "provide 1-100 positive action ids")
-	ErrInvalid  = apperror.New("ACTION_INVALID", "invalid action")
-	ErrConflict = apperror.New("ACTION_CONFLICT", "action code or word already exists")
+	ErrNotFound           = apperror.New("ACTION_NOT_FOUND", "action not found")
+	ErrIDs                = apperror.New("ACTION_INVALID_IDS", "provide 1-100 positive action ids")
+	ErrInvalid            = apperror.New("ACTION_INVALID", "invalid action")
+	ErrConflict           = apperror.New("ACTION_CONFLICT", "action code or word already exists")
 	ErrPermissionConflict = apperror.New("ACTION_PERMISSION_CONFLICT", "an action with these permissions already exists")
 )
 
@@ -97,7 +98,7 @@ type Module struct {
 	definitions      DefinitionCatalog
 	catalogSource    CatalogSource
 	nameLocalization NameLocalization
-	groupStorage GroupStorage
+	groupStorage     GroupStorage
 	administration   PermissionAdministration
 	store            *db.Store
 	limits           pagination.Limits
@@ -121,8 +122,8 @@ func (m *Module) LookupByID(ctx context.Context, executor db.SQLExecutor, id int
 const actionColumns = "id, created_at, updated_at, code, action_group, word, scope, config"
 
 func (m *Module) loadAction(ctx context.Context, executor db.SQLExecutor, id int64) (*Action, error) {
-	value, err := scan(executor.QueryRowContext(ctx, "SELECT "+actionColumns+" FROM t_action WHERE id = $1", id))
-	if errors.Is(err, sql.ErrNoRows) {
+	value, err := scan(executor.QueryRow(ctx, "SELECT "+actionColumns+" FROM t_action WHERE id = $1", id))
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err == nil {
@@ -152,7 +153,7 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 		if err := authn.RequirePermissionOperation(ctx, m.administration, "action", "create"); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(ctx).ExecContext(ctx, permissionMutationLockSQL); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, permissionMutationLockSQL); err != nil {
 			return err
 		}
 		catalog, err := m.requireRegisteredDefinition(ctx, input.Word, input.Group, input.Config)
@@ -176,7 +177,7 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 			return err
 		}
 		var id int64
-		if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT nextval('t_action_id_seq')`).Scan(&id); err != nil {
+		if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT nextval('t_action_id_seq')`).Scan(&id); err != nil {
 			return err
 		}
 		now := time.Now().UnixMilli()
@@ -186,14 +187,11 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 			if err != nil {
 				return err
 			}
-			result, err := m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_action (id, created_at, updated_at, code, action_group, word, config) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT ON CONSTRAINT uk_action_code DO NOTHING`, id, now, now, actionCode, input.Group, input.Word, string(encoded))
+			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_action (id, created_at, updated_at, code, action_group, word, config) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT ON CONSTRAINT uk_action_code DO NOTHING`, id, now, now, actionCode, input.Group, input.Word, string(encoded))
 			if err != nil {
 				return mapWriteError(err)
 			}
-			count, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
+			count := result.RowsAffected()
 			if count == 1 {
 				inserted = true
 				break
@@ -229,8 +227,8 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateActionInput) 
 		if err := authn.RequirePermissionOperation(ctx, m.administration, "action", "update"); err != nil {
 			return err
 		}
-		current, err := scan(m.store.SQL(ctx).QueryRowContext(ctx, "SELECT "+actionColumns+" FROM t_action WHERE id = $1 FOR UPDATE", id))
-		if errors.Is(err, sql.ErrNoRows) {
+		current, err := scan(m.store.SQL(ctx).QueryRow(ctx, "SELECT "+actionColumns+" FROM t_action WHERE id = $1 FOR UPDATE", id))
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
@@ -274,12 +272,8 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateActionInput) 
 		if err != nil {
 			return err
 		}
-		result, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_action SET action_group=$1, word=$2, config=$3, updated_at=$4 WHERE id=$5`, group, word, string(encoded), time.Now().UnixMilli(), id)
-		if err != nil {
+		if _, err = m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET action_group=$1, word=$2, config=$3, updated_at=$4 WHERE id=$5`, group, word, string(encoded), time.Now().UnixMilli(), id); err != nil {
 			return mapWriteError(err)
-		}
-		if _, err = result.RowsAffected(); err != nil {
-			return err
 		}
 		dictionaryID, err = m.writeNames(ctx, current.Word, word, input.Names)
 		if err != nil {
@@ -311,7 +305,7 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 					return err
 				}
 				var all, defaults bool
-				if queryErr := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT COALESCE(BOOL_OR(config->>'builtin'='all' OR config->>'permission_scope'='*'),false),COALESCE(BOOL_OR(config->>'builtin'='default'),false) FROM t_action WHERE id = ANY($1)`, pq.Array(ids)).Scan(&all, &defaults); queryErr != nil {
+				if queryErr := m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(BOOL_OR(config->>'builtin'='all' OR config->>'permission_scope'='*'),false),COALESCE(BOOL_OR(config->>'builtin'='default'),false) FROM t_action WHERE id = ANY($1)`, ids).Scan(&all, &defaults); queryErr != nil {
 					return queryErr
 				}
 				if all || defaults {
@@ -322,7 +316,7 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 			}
 		}
 		var count int64
-		if err := m.store.SQL(ctx).QueryRowContext(ctx, deleteAssignedActionsSQL, pq.Array(ids), time.Now().UnixMilli()).Scan(&count); err != nil {
+		if err := m.store.SQL(ctx).QueryRow(ctx, deleteAssignedActionsSQL, ids, time.Now().UnixMilli()).Scan(&count); err != nil {
 			return fmt.Errorf("delete action and assignments: %w", err)
 		}
 		if count == 0 {
@@ -391,7 +385,7 @@ func (m *Module) List(ctx context.Context, input ListActionsInput) (*ListActions
 			words = append(words, word)
 		}
 		sort.Strings(words)
-		args = append(args, pq.Array(words))
+		args = append(args, words)
 		if where == "" {
 			where = " WHERE "
 		} else {
@@ -399,7 +393,7 @@ func (m *Module) List(ctx context.Context, input ListActionsInput) (*ListActions
 		}
 		where += "word = ANY($" + strconv.Itoa(len(args)) + ")"
 	}
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM t_action"+where, args...).Scan(&value.Total); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_action"+where, args...).Scan(&value.Total); err != nil {
 		return nil, fmt.Errorf("count actions: %w", err)
 	}
 	offset := int64(page-1) * int64(size)
@@ -425,7 +419,7 @@ func (m *Module) List(ctx context.Context, input ListActionsInput) (*ListActions
 	args = append(args, size, offset)
 	query := "SELECT " + actionColumns + " FROM t_action" + where +
 		" ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query, args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list actions: %w", err)
 	}
@@ -465,7 +459,7 @@ func (m *Module) Lookup(ctx context.Context, executor db.SQLExecutor, codes []st
 	if len(codes) == 0 {
 		return result, nil
 	}
-	rows, err := executor.QueryContext(ctx, "SELECT "+actionColumns+" FROM t_action WHERE code = ANY($1)", pq.Array(codes))
+	rows, err := executor.Query(ctx, "SELECT "+actionColumns+" FROM t_action WHERE code = ANY($1)", codes)
 	if err != nil {
 		return nil, fmt.Errorf("lookup actions: %w", err)
 	}
@@ -536,7 +530,7 @@ func actionFilters(input ListActionsInput, labels, groupLabels map[string]string
 		args = append(args, like(input.Q))
 		clause := "LOWER(word) LIKE LOWER($1) ESCAPE '!' OR LOWER(code) LIKE LOWER($1) ESCAPE '!'"
 		if matched := matchingLabelWords(labels, input.Q); len(matched) > 0 {
-			args = append(args, pq.Array(matched))
+			args = append(args, matched)
 			clause += " OR word = ANY($" + strconv.Itoa(len(args)) + ")"
 		}
 		parts = append(parts, "("+clause+")")
@@ -544,7 +538,7 @@ func actionFilters(input ListActionsInput, labels, groupLabels map[string]string
 	code := strings.TrimSpace(input.Code)
 	if code != "" {
 		if strings.Contains(code, ",") {
-			args = append(args, pq.Array(NormalizeCodes(strings.Split(code, ","))))
+			args = append(args, NormalizeCodes(strings.Split(code, ",")))
 			parts = append(parts, "code = ANY($"+strconv.Itoa(len(args))+")")
 		} else {
 			args = append(args, like(code))
@@ -560,11 +554,11 @@ func actionFilters(input ListActionsInput, labels, groupLabels map[string]string
 		}
 		sort.Strings(known)
 		if len(known) > 0 {
-			args = append(args, pq.Array(known))
+			args = append(args, known)
 			clause = "(" + clause + " AND NOT (word = ANY($" + strconv.Itoa(len(args)) + ")))"
 		}
 		if matched := matchingLabelWords(labels, input.Name); len(matched) > 0 {
-			args = append(args, pq.Array(matched))
+			args = append(args, matched)
 			clause += " OR word = ANY($" + strconv.Itoa(len(args)) + ")"
 		}
 		parts = append(parts, "("+clause+")")
@@ -588,7 +582,7 @@ func actionFilters(input ListActionsInput, labels, groupLabels map[string]string
 				}
 				matched = NormalizeCodes(matched)
 				if len(matched) > 0 {
-					args = append(args, pq.Array(matched))
+					args = append(args, matched)
 					parts[len(parts)-1] = "(" + parts[len(parts)-1] + " OR action_group = ANY($" + strconv.Itoa(len(args)) + "))"
 				}
 			}
@@ -606,7 +600,7 @@ func actionFilters(input ListActionsInput, labels, groupLabels map[string]string
 		parts = append(parts, "action_group = $"+strconv.Itoa(len(args)))
 	}
 	if len(input.GroupsExact) > 0 {
-		args = append(args, pq.Array(input.GroupsExact))
+		args = append(args, input.GroupsExact)
 		parts = append(parts, "action_group = ANY($"+strconv.Itoa(len(args))+")")
 	}
 
@@ -634,7 +628,7 @@ func addMultiLikeFilter(parts *[]string, args *[]any, column, value string) {
 	for _, item := range values {
 		patterns = append(patterns, like(item))
 	}
-	*args = append(*args, pq.Array(patterns))
+	*args = append(*args, patterns)
 	*parts = append(*parts, "EXISTS (SELECT 1 FROM unnest($"+strconv.Itoa(len(*args))+"::text[]) AS candidate(value) WHERE LOWER("+column+") LIKE LOWER(candidate.value) ESCAPE '!')")
 }
 
@@ -680,7 +674,7 @@ func normalizeIDs(ids []int64) ([]int64, error) {
 }
 
 func mapWriteError(err error) error {
-	var target *pq.Error
+	var target *pgconn.PgError
 	if errors.As(err, &target) {
 		if target.Code == "23505" {
 			return ErrConflict

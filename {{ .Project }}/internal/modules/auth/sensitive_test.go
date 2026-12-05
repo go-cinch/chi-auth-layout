@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestEmailOnlySensitiveTransport(t *testing.T) {
@@ -17,7 +17,7 @@ func TestEmailOnlySensitiveTransport(t *testing.T) {
 	const address, code = "owner@example.test", "123456"
 	binding := func() {
 		mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.CredentialVersion, userStatusActive).
-			WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(address))
+			WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(address))
 	}
 	req := httptest.NewRequest(http.MethodDelete, "/user/7", nil).WithContext(ctx)
 	req.Header.Set("X-TOTP-Code", code)
@@ -43,9 +43,9 @@ func TestEmailOnlySensitiveTransport(t *testing.T) {
 	mock.ExpectBegin()
 	binding()
 	mock.ExpectQuery("SELECT code_hash, attempts").WithArgs(ticket, emailTestUUID, "sensitive", identity.SessionID, address, identity.UserID, identity.CredentialVersion).
-		WillReturnRows(sqlmock.NewRows([]string{"hash", "attempts", "expires", "delivered", "consumed"}).
+		WillReturnRows(pgxmock.NewRows([]string{"hash", "attempts", "expires", "delivered", "consumed"}).
 			AddRow(m.emailCodes.digest(ticket, code), 0, time.Now().Add(time.Minute).UnixMilli(), true, false))
-	mock.ExpectExec("UPDATE t_auth_email_code SET attempts").WithArgs(true, sqlmock.AnyArg(), ticket).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_auth_email_code SET attempts").WithArgs(true, pgxmock.AnyArg(), ticket).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	if err := m.CheckHTTPSecurity(req); err != nil {
 		t.Fatal("encrypted email proof rejected", err)

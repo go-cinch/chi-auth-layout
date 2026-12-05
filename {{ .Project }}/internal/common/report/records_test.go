@@ -2,10 +2,12 @@ package report
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestReadRecords(t *testing.T) {
@@ -13,11 +15,11 @@ func TestReadRecords(t *testing.T) {
 		ID    int64   `json:"id"`
 		Value *string `json:"value,omitempty"`
 	}
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer database.Close()
+	defer mock.Close()
 	build := func(value *record, fields Fields) Projection {
 		p := Projection{Fields: fields}
 		p.Add("value", "stored_value", &value.Value)
@@ -28,21 +30,21 @@ func TestReadRecords(t *testing.T) {
 	}
 	fields := Fields{"value"}
 	query := `SELECT LEFT\(stored_value, 160\), id FROM records`
-	mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"value", "id"}).AddRow(nil, 7))
-	items, err := ReadRecords(t.Context(), queryOnly{database}, fields, build, " FROM records")
+	mock.ExpectQuery(query).WillReturnRows(mock.NewRows([]string{"value", "id"}).AddRow(nil, 7))
+	items, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records")
 	if err != nil || len(items) != 1 || items[0].Value != nil || items[0].ID != 7 {
 		t.Fatalf("%+v %v", items, err)
 	}
-	mock.ExpectQuery(query).WillReturnError(sqlmock.ErrCancelled)
-	if _, err := ReadRecords(t.Context(), queryOnly{database}, fields, build, " FROM records"); !errors.Is(err, sqlmock.ErrCancelled) {
+	mock.ExpectQuery(query).WillReturnError(pgconn.ErrConnClosed)
+	if _, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records"); !errors.Is(err, pgconn.ErrConnClosed) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"value", "id"}).AddRow("value", "invalid"))
-	if _, err := ReadRecords(t.Context(), queryOnly{database}, fields, build, " FROM records"); err == nil {
+	mock.ExpectQuery(query).WillReturnRows(mock.NewRows([]string{"value", "id"}).AddRow(new("value"), "invalid"))
+	if _, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records"); err == nil {
 		t.Fatal("scan error ignored")
 	}
-	mock.ExpectQuery(query).WillReturnRows(sqlmock.NewRows([]string{"value", "id"}).AddRow("value", 7).RowError(0, sqlmock.ErrCancelled))
-	if _, err := ReadRecords(t.Context(), queryOnly{database}, fields, build, " FROM records"); !errors.Is(err, sqlmock.ErrCancelled) {
+	mock.ExpectQuery(query).WillReturnRows(mock.NewRows([]string{"value", "id"}).AddRow(new("value"), 7).RowError(0, pgconn.ErrConnClosed))
+	if _, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records"); !errors.Is(err, pgconn.ErrConnClosed) {
 		t.Fatal(err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -51,8 +53,8 @@ func TestReadRecords(t *testing.T) {
 }
 
 // This adapter deliberately offers only queries, not the database's mutation API.
-type queryOnly struct{ database *sql.DB }
+type queryOnly struct{ database pgxmock.PgxPoolIface }
 
-func (q queryOnly) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	return q.database.QueryContext(ctx, query, args...)
+func (q queryOnly) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
+	return q.database.Query(ctx, query, args...)
 }

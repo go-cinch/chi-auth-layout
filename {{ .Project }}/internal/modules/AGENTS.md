@@ -29,7 +29,7 @@ internal/modules/game/
   http.go
 ```
 
-- `http.go` contains the HTTP boundary: {{ .Computed.http_router_final }} route registration, handlers, request decoding, response mapping, and transport-only validation. Keep HTTP interface assertions and `Name()` here, even for a small capability.
+- `http.go` contains the HTTP boundary: chi route registration, handlers, request decoding, response mapping, and transport-only validation. Keep HTTP interface assertions and `Name()` here, even for a small capability.
 - Do not create empty placeholder files or directories for possible future layers. Add files only when the capability needs them.
 
 ### Shared File Conventions
@@ -58,13 +58,9 @@ Keep comparable behavior in consistently named files across sibling modules. The
 ## Module Contracts
 
 - Keep module interfaces in `internal/modules/module.go`. `Module` is an alias of `HTTPModule`, not a separate contract.
-{{ if eq .Computed.http_router_final "gin" -}}
-- HTTP capabilities implement `modules.HTTPModule` with `Name() string` and `HTTP(r *gin.RouterGroup)`.
-{{ else -}}
 - HTTP capabilities implement `modules.HTTPModule` with `Name() string` and `HTTP() http.Handler`.
-{{ end -}}
 - HTTP modules return their application mount path from `Name()`; match it to the singular module name. The auth module declares `ConfigurableHTTPModule`: its `auth.path` scalar may be empty for a root mount or an explicit prefix such as `/auth`.
-- HTTP infrastructure integrates modules through `HTTPModule` and the optional `IdempotentHTTPModule`, `PublicHTTPModule`, `HTTPPermissionAuthorizer`, `HTTPAuthenticationPolicy`, `AnonymousHTTPModule`, and `HTTPAuditRecorder`, and `ConfigurableHTTPModule` contracts in the same package.
+- HTTP infrastructure integrates modules through `HTTPModule` and the optional `IdempotentHTTPModule`, `PublicHTTPModule`, `HTTPPermissionAuthorizer`, `HTTPAuthenticationPolicy`, `HTTPSensitiveTargetPolicy`, `AnonymousHTTPModule`, `HTTPAuditRecorder`, and `ConfigurableHTTPModule` contracts in the same package.
 
 ## HTTP
 
@@ -74,8 +70,8 @@ Keep these three path layers distinct:
 
 | Layer | Owner | Example |
 | --- | --- | --- |
-| Module-local routes | The module's `HTTP` method | `/` (chi) or `""` (Gin) for the collection; `/{id}` (chi) or `/:id` (Gin) for one record |
-| Application mount path | `internal/app` and the shared router, using `Name()` | `Name()` returns `/game`, yielding `/game` and `/game/{id}` (chi) or `/game/:id` (Gin) |
+| Module-local routes | The module's `HTTP` method | `/` for the collection; `/{id}` for one record |
+| Application mount path | `internal/app` and the shared router, using `Name()` | `Name()` returns `/game`, yielding `/game` and `/game/{id}` |
 | Deployed gateway path | Nginx configuration | The external path may retain or rewrite the application path; see the [authentication and authorization examples](#authentication-and-authorization) |
 
 - Use singular resource nouns in the module mount path and nested resources. Register relative routes without repeating the module mount path or adding a deployment prefix.
@@ -83,16 +79,9 @@ Keep these three path layers distinct:
 
 ### Router Integration
 
-{{ if eq .Computed.http_router_final "gin" -}}
-- Register relative routes on the provided `*gin.RouterGroup` inside `http.go`; the application owns the single Gin engine and the module prefix.
-- Apply capability-wide middleware with `Use`, nested resource middleware with `Group`, and route-specific middleware before the final handler.
-- Use `c.Param` for path parameters and `c.Request.Context()` for downstream operations. Keep `*gin.Context` out of business methods and use `c.Writer` with shared JSON helpers.
-- Call `c.Abort()` when middleware rejects a request; writing an error alone does not stop subsequent handlers.
-{{ else -}}
-- Construct module routes with `chi.NewRouter` inside `http.go` and mount the returned handler in `internal/app`. Keep chi-specific routing inside the HTTP boundary.
+- Construct module routes with `chi.NewRouter` inside `http.go`, attach `server.RecordHTTP(r, m)` for unit-test OpenAPI capture (`server.NewRouter` also provides a mount-level fallback), and mount the returned handler in `internal/app`. Keep chi-specific routing inside the HTTP boundary.
 - Apply capability-wide middleware with `Use`, route-specific middleware with `With`, and nested resource middleware with `Route`.
-{{ end -}}
-- Use literal route paths and inline groups inside `HTTP` so `make api` can discover complete paths and final handlers.
+- `make api` discovers routes via `chi.Walk` and extracts request/response contracts from handler types and `-tags=docsrecord` test traffic without Swagger comments.
 - Do not retain request-scoped values after the handler returns unless copied.
 
 ### Authentication and Authorization
@@ -108,7 +97,7 @@ Keep these three path layers distinct:
 
 - Parse transport input and map transport output at the HTTP boundary; keep reusable business decisions in non-transport functions. Use the shared JSON helpers.
 - Use JSON responses and `{"error_code":"STABLE_CODE","msg":"localized message"}` for errors. Downloads, including CSV, use their media type, filename, and matching OpenAPI content; download errors still use JSON. For an empty HTTP 200, call `WriteOK(w)` without a body argument.
-- Map `ErrNotFound` (including mapped `sql.ErrNoRows`) to HTTP 404 with `server.WriteError(w, r, http.StatusNotFound, err)`; use `c.Writer` for Gin. Unmatched routes also return HTTP 404.
+- Map `ErrNotFound` (including mapped `pgx.ErrNoRows`) to HTTP 404 with `server.WriteError(w, r, http.StatusNotFound, err)`. Unmatched routes also return HTTP 404.
 - Apply error mapping at the HTTP boundary. Return HTTP 400 for malformed input or invalid business fields, and HTTP 500 for unexpected database/server failures. Do not turn SQL/connection failures into missing-record errors or globally rewrite error status codes.
 - Generated OpenAPI response statuses and body schemas must match the actual HTTP behavior.
 - Sensitive verification is part of the original business endpoint. When verification is required but missing, return HTTP 403 with `X-Verification-Required: true` and the standard error JSON; do not add MFA flags, tickets, or verification results to business JSON schemas. Retry the original endpoint with `X-TOTP-Code` for an authenticator code. For a bound-email code, use a one-use authenticated sensitive challenge and send `X-Step-Up-Challenge` and `X-Step-Up-Credential`; recovery codes never authorize sensitive operations. Reject before idempotency consumption or business mutations; a valid retry preserves the original business response.
@@ -118,7 +107,7 @@ Keep these three path layers distinct:
 
 ### Partial Updates
 
-- Use PATCH for partial updates: the module-local item route is `/{id}` (chi) or `/:id` (Gin), mounted under the resource path by the application. Preserve omitted fields; use pointer fields in HTTP inputs{{ if .Computed.enable_grpc_final }} and Proto `optional` fields{{ end }} to distinguish omission from an explicit empty value.
+- Use PATCH for partial updates: the module-local item route is `/{id}`, mounted under the resource path by the application. Preserve omitted fields; use pointer fields in HTTP inputs{{ if .Computed.enable_grpc_final }} and Proto `optional` fields{{ end }} to distinguish omission from an explicit empty value.
 
 ## API Conventions
 
@@ -141,7 +130,7 @@ HTTP bulk deletion uses comma-separated IDs.
 
 ### Query Parsing
 
-- In both chi and Gin handlers, parse the query once with `query, err := url.ParseQuery(r.URL.RawQuery)`; in Gin, obtain `r` from `c.Request`. Return HTTP 400 on a parsing error and do not use the partial result. Reuse the parsed query for all fields.
+- In chi handlers, parse the query once with `query, err := url.ParseQuery(r.URL.RawQuery)`. Return HTTP 400 on a parsing error and do not use the partial result. Reuse the parsed query for all fields.
 
 ### Keyword Queries
 

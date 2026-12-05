@@ -3,8 +3,10 @@ package auth
 import (
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -24,7 +26,7 @@ func TestPermissionAdministrationUsesConfiguredResources(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			m, manager, mock := newAuthTestModule(t)
 			ctx := authenticatedContext(t, manager, m.sessions)
-			mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(permissionRows().AddRow(test.word, test.config))
 			var err error
 			if test.all {
@@ -48,10 +50,10 @@ func TestPermissionAdministrationFailures(t *testing.T) {
 		m, manager, mock := newAuthTestModule(t)
 		ctx := authenticatedContext(t, manager, m.sessions)
 		if lock {
-			mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnError(sqlmock.ErrCancelled)
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 		} else {
-			mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectQuery("WITH assigned AS").WillReturnError(sqlmock.ErrCancelled)
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			mock.ExpectQuery("WITH assigned AS").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 		}
 		if err := m.RequireAllPermissions(ctx); err == nil {
 			t.Fatal("failed policy check was ignored")
@@ -99,7 +101,7 @@ func TestPermissionManagementOperationsFollowSelectedBindings(t *testing.T) {
 				m.catalogSource = localizer
 			}
 			ctx := authenticatedContext(t, manager, m.sessions)
-			mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(permissionRows().AddRow("admin:read:any:identity", test.config))
 			err := m.RequirePermissionOperation(ctx, test.target, test.operation)
 			if (err == nil) != test.allowed {
@@ -125,14 +127,14 @@ func TestPermissionOperationRejectsUnknownSubjectsAndFailures(t *testing.T) {
 	for _, lockFails := range []bool{true, false} {
 		m, manager, mock := newAuthTestModule(t)
 		ctx := authenticatedContext(t, manager, m.sessions)
-		lock := mock.ExpectExec("SELECT pg_advisory_xact_lock")
+		lock := mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{})
 		if lockFails {
-			lock.WillReturnError(sqlmock.ErrCancelled)
+			lock.WillReturnError(pgconn.ErrConnClosed)
 		} else {
-			lock.WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectQuery("WITH assigned AS").WillReturnError(sqlmock.ErrCancelled)
+			lock.WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			mock.ExpectQuery("WITH assigned AS").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 		}
-		if err := m.RequirePermissionOperation(ctx, "user", "read"); !errors.Is(err, sqlmock.ErrCancelled) {
+		if err := m.RequirePermissionOperation(ctx, "user", "read"); !errors.Is(err, pgconn.ErrConnClosed) {
 			t.Fatal(err)
 		}
 	}

@@ -10,8 +10,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/go-jose/go-jose/v4"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/idempotency"
@@ -97,21 +98,21 @@ func TestPasswordResetTransactions(t *testing.T) {
 				password = authTestPassword
 			}
 			if scenario == "query error" {
-				query.WillReturnError(sqlmock.ErrCancelled)
+				query.WillReturnError(pgconn.ErrConnClosed)
 			} else {
-				query.WillReturnRows(sqlmock.NewRows([]string{"password", "credential_version", "login_count", "status"}).AddRow(passwordHash(t, authTestPassword), version, count, status))
+				query.WillReturnRows(pgxmock.NewRows([]string{"password", "credential_version", "login_count", "status"}).AddRow(passwordHash(t, authTestPassword), version, count, status))
 			}
 			switch scenario {
 			case "success", "update error", "commit error":
-				update := mock.ExpectExec("UPDATE t_user SET password.*credential_version.*login_count = 1.*last_logged_in_at").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), int64(3), "EXP78RGH")
+				update := mock.ExpectExec("UPDATE t_user SET password.*credential_version.*login_count = 1.*last_logged_in_at").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(3), "EXP78RGH")
 				if scenario == "update error" {
-					update.WillReturnError(sqlmock.ErrCancelled)
+					update.WillReturnError(pgconn.ErrConnClosed)
 					mock.ExpectRollback()
 				} else {
-					update.WillReturnResult(sqlmock.NewResult(0, 1))
+					update.WillReturnResult(pgxmock.NewResult("EXEC", 1))
 					commit := mock.ExpectCommit()
 					if scenario == "commit error" {
-						commit.WillReturnError(sqlmock.ErrCancelled)
+						commit.WillReturnError(pgconn.ErrConnClosed)
 					}
 				}
 			default:
@@ -180,7 +181,7 @@ func TestResetHTTPRestrictedSession(t *testing.T) {
 		}
 		request := func(method, path, body string, want int) *httptest.ResponseRecorder {
 			t.Helper()
-			mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(int64(3), "EXP78RGH").WillReturnRows(sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)))
+			mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(int64(3), "EXP78RGH").WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)))
 			if PasswordResetAllowedHTTP(method, path) {
 				expectPermission()
 			}
@@ -217,11 +218,11 @@ func TestResetHTTPRestrictedSession(t *testing.T) {
 		input := encryptedResetInput(t, m.credentials, challenge.ChallengeID, "new-secret", passwordResetCredentialType)
 		body, _ := json.Marshal(input)
 		// Authentication and configured permissions precede the password transaction.
-		mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WillReturnRows(sqlmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)))
+		mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)))
 		expectPermission()
 		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT password, credential_version, login_count, status").WillReturnRows(sqlmock.NewRows([]string{"password", "credential_version", "login_count", "status"}).AddRow(passwordHash(t, authTestPassword), int64(1), int64(0), userStatusActive))
-		mock.ExpectExec("UPDATE t_user SET password").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectQuery("SELECT password, credential_version, login_count, status").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password", "credential_version", "login_count", "status"}).AddRow(passwordHash(t, authTestPassword), int64(1), int64(0), userStatusActive))
+		mock.ExpectExec("UPDATE t_user SET password").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 		mock.ExpectCommit()
 		r := httptest.NewRequest(http.MethodPatch, "/reset/pwd", strings.NewReader(string(body)))
 		r.Header.Set("Authorization", "Bearer "+token)

@@ -1,14 +1,16 @@
 package dictionary
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func values(raw string) UIPreferences {
@@ -99,24 +101,24 @@ func TestUIPreferenceDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	baseline, _ := json.Marshal(seedUIPreferences(t))
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(UIPreferenceDictionaryKey).WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(baseline, true))
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(UIPreferenceDictionaryKey).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(baseline, true))
 	if _, err := m.UIPreferenceDefaults(t.Context(), UIPreferenceClient); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	if _, err := m.UIPreferenceDefaults(t.Context(), UIPreferenceClient); !errors.Is(err, ErrRequiredMissing) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(UIPreferenceDictionaryKey).WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, false))
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(UIPreferenceDictionaryKey).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, false))
 	if _, err := m.UIPreferenceDefaults(t.Context(), UIPreferenceClient); !errors.Is(err, ErrRequiredDisabled) {
 		t.Fatal(err)
 	}
 
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WillReturnError(sql.ErrConnDone)
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.UIPreferenceDefaults(t.Context(), UIPreferenceClient); err == nil {
 		t.Fatal("missing database error")
 	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, true))
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, true))
 	if _, err := m.UIPreferenceDefaults(t.Context(), UIPreferenceClient); err == nil {
 		t.Fatal("invalid defaults")
 	}

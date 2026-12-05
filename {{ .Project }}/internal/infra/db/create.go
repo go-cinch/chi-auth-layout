@@ -2,18 +2,18 @@ package db
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net/url"
 	"strings"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func isMissingDatabase(err error) bool {
-	var target *pq.Error
+	var target *pgconn.PgError
 	return errors.As(err, &target) && target.Code == "3D000"
 }
 
@@ -23,13 +23,13 @@ func createDatabase(ctx context.Context, dsn string) error {
 		return err
 	}
 
-	admin, err := sql.Open(postgresDriver, adminDSN)
+	admin, err := pgx.Connect(ctx, adminDSN)
 	if err != nil {
 		return fmt.Errorf("open database server: %w", err)
 	}
-	defer admin.Close()
-	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+quotePostgresIdentifier(name)); err != nil {
-		var target *pq.Error
+	defer func() { _ = admin.Close(context.WithoutCancel(ctx)) }()
+	if _, err := admin.Exec(ctx, "CREATE DATABASE "+quotePostgresIdentifier(name)); err != nil {
+		var target *pgconn.PgError
 		if !errors.As(err, &target) || target.Code != "42P04" {
 			return fmt.Errorf("create database: %w", err)
 		}

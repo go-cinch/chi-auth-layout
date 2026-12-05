@@ -3,8 +3,9 @@ package auth
 import (
 	"context"
 	"errors"
-	"github.com/lib/pq"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -20,7 +21,7 @@ func (m *Module) populateEmailInfo(ctx context.Context, value *UserInfo) error {
 	if !ok {
 		return ErrUnauthorized
 	}
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT COALESCE(email, ''), email_verified_at FROM t_user WHERE id = $1 AND code = $2`, identity.UserID, identity.Code).Scan(&value.Email, &value.EmailVerifiedAt); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(email, ''), email_verified_at FROM t_user WHERE id = $1 AND code = $2`, identity.UserID, identity.Code).Scan(&value.Email, &value.EmailVerifiedAt); err != nil {
 		return err
 	}
 	value.EmailBindingRequired = value.Email == "" && m.requiresEmailBinding()
@@ -80,7 +81,7 @@ func (m *Module) BindEmail(ctx context.Context, input EmailBindInput) (*LoginRes
 		var current string
 		var version, count int64
 		var status int16
-		err := m.store.SQL(txCtx).QueryRowContext(txCtx, `SELECT COALESCE(email, ''), credential_version, login_count, status FROM t_user WHERE id = $1 AND code = $2 FOR NO KEY UPDATE`, identity.UserID, identity.Code).Scan(&current, &version, &count, &status)
+		err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT COALESCE(email, ''), credential_version, login_count, status FROM t_user WHERE id = $1 AND code = $2 FOR NO KEY UPDATE`, identity.UserID, identity.Code).Scan(&current, &version, &count, &status)
 		if err != nil {
 			return err
 		}
@@ -103,9 +104,9 @@ func (m *Module) BindEmail(ctx context.Context, input EmailBindInput) (*LoginRes
 			return err
 		}
 		now := time.Now().UnixMilli()
-		_, err = m.store.SQL(txCtx).ExecContext(txCtx, `UPDATE t_user SET email = $1, email_verified_at = $2, updated_at = $2, credential_version = credential_version + 1 WHERE id = $3`, email, now, identity.UserID)
+		_, err = m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET email = $1, email_verified_at = $2, updated_at = $2, credential_version = credential_version + 1 WHERE id = $3`, email, now, identity.UserID)
 		if err != nil {
-			var constraint *pq.Error
+			var constraint *pgconn.PgError
 			if errors.As(err, &constraint) && constraint.Code == "23505" {
 				return ErrEmailOccupied
 			}
@@ -143,7 +144,7 @@ func (m *Module) SendBindEmailCode(ctx context.Context, input EmailCodeInput, ip
 		return nil, err
 	}
 	var unavailable bool
-	err = m.store.SQL(ctx).QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM t_user WHERE (id = $1 AND email IS NOT NULL) OR email = $2 OR (id <> $1 AND LOWER(TRIM(username)) = $2))`, identity.UserID, email).Scan(&unavailable)
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM t_user WHERE (id = $1 AND email IS NOT NULL) OR email = $2 OR (id <> $1 AND LOWER(TRIM(username)) = $2))`, identity.UserID, email).Scan(&unavailable)
 	if err != nil {
 		return nil, err
 	}

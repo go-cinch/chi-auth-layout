@@ -2,24 +2,26 @@ package audit
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"reflect"
 	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
-func setup(t *testing.T) (*Module, sqlmock.Sqlmock) {
+func setup(t *testing.T) (*Module, pgxmock.PgxPoolIface) {
 	t.Helper()
-	database, mock, err := sqlmock.New()
+	mock, err := pgxmock.NewPool()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,35 +29,35 @@ func setup(t *testing.T) (*Module, sqlmock.Sqlmock) {
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Error(err)
 		}
-		database.Close()
+		mock.Close()
 	})
 	limits, _ := pagination.New(100, 100)
-	return New(&db.Store{DB: database}, limits, config.DefaultAudit()), mock
+	return New(&db.Store{DB: mock}, limits, config.DefaultAudit()), mock
 }
 
 // Fixtures spell out SQL column order independently of the production projection.
 const metadataColumns = "id,occurred_at,kind,user_id,username,module,method,path,ip,user_agent,trace_id,error_code,status,duration_ms,operation,resource_type,resource_id,step_up_fingerprint,step_up_verified_at,outcome"
 
-func eventRows() *sqlmock.Rows {
-	return sqlmock.NewRows(strings.Split(metadataColumns, ","))
+func eventRows() *pgxmock.Rows {
+	return pgxmock.NewRows(strings.Split(metadataColumns, ","))
 }
 
-func row() *sqlmock.Rows {
+func row() *pgxmock.Rows {
 	return eventRows().AddRow(1, int64(100000), "login", 1, "alice", "auth", "POST", "/pub/login", "127.0.0.1", "agent", "trace", "", 200, 12, "login", "session", "", "fingerprint", int64(90000), "success")
 }
 
-func detailRow() *sqlmock.Rows {
-	return sqlmock.NewRows(strings.Split(metadataColumns+",header,request_params,response_params", ",")).AddRow(1, int64(100000), "login", 1, "alice", "auth", "POST", "/pub/login", "127.0.0.1", "agent", "trace", "", 200, 12, "login", "session", "", "fingerprint", int64(90000), "success", []byte(`{"x-test":"header"}`), []byte(`{"input":1}`), []byte(`{"output":2}`))
+func detailRow() *pgxmock.Rows {
+	return pgxmock.NewRows(strings.Split(metadataColumns+",header,request_params,response_params", ",")).AddRow(1, int64(100000), "login", 1, "alice", "auth", "POST", "/pub/login", "127.0.0.1", "agent", "trace", "", 200, 12, "login", "session", "", "fingerprint", int64(90000), "success", []byte(`{"x-test":"header"}`), []byte(`{"input":1}`), []byte(`{"output":2}`))
 }
 
 func TestLoginRecoveryAuditRollsBackBothRecordsOnError(t *testing.T) {
 	m, mock := setup(t)
 	mock.ExpectBegin()
-	mock.ExpectExec("INSERT INTO t_audit_event").WillReturnResult(sqlmock.NewResult(1, 1))
-	mock.ExpectExec("INSERT INTO t_audit_event").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectExec("INSERT INTO t_audit_event").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("INSERT INTO t_audit_event").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	mock.ExpectRollback()
 	err := m.RecordHTTP(t.Context(), auditctx.Event{Kind: "login", Operation: "login", AdditionalUserOperation: "recover_totp_recovery_code"})
-	if !errors.Is(err, sqlmock.ErrCancelled) {
+	if !errors.Is(err, pgconn.ErrConnClosed) {
 		t.Fatalf("expected recovery operation write error, got %v", err)
 	}
 }
@@ -66,7 +68,7 @@ func TestRecordAndRead(t *testing.T) {
 	if err := m.RecordHTTP(ctx, auditctx.Event{Kind: "invalid"}); !errors.Is(err, ErrFilter) {
 		t.Fatal(err)
 	}
-	mock.ExpectExec("INSERT INTO t_audit_event").WillReturnResult(sqlmock.NewResult(1, 1))
+	mock.ExpectExec("INSERT INTO t_audit_event").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	if err := m.RecordHTTP(ctx, auditctx.Event{Kind: "login", Username: strings.Repeat("中", 300) + "\n", Status: 200, OccurredAt: 100000}); err != nil {
 		t.Fatal(err)
 	}
@@ -78,11 +80,11 @@ func TestRecordAndRead(t *testing.T) {
 	if err != nil || e.Username != "alice" || e.OccurredAt != 100000 {
 		t.Fatal(e, err)
 	}
-	mock.ExpectQuery("SELECT .* WHERE .*kind=").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	if _, err := m.Get(ctx, "operation", 2); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* WHERE .*kind=").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT .* WHERE .*kind=").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.Get(ctx, "login", 2); err == nil {
 		t.Fatal("missing failure")
 	}
@@ -90,8 +92,8 @@ func TestRecordAndRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	f := Filter{Kind: "login", Query: "a%_", Module: "auth", Result: "failure"}
-	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT .* ORDER BY occurred_at").WillReturnRows(row())
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT .* ORDER BY occurred_at").WithArgs(anySQLArgs{}).WillReturnRows(row())
 	p, err := m.List(ctx, f)
 	if err != nil || p.Total != 1 || len(p.Items) != 1 {
 		t.Fatal(p, err)
@@ -103,30 +105,30 @@ func TestRecordAndRead(t *testing.T) {
 		t.Fatal(p, err)
 	}
 	f.Page = nil
-	mock.ExpectQuery("SELECT COUNT").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err = m.List(ctx, f); err == nil {
 		t.Fatal("count failure")
 	}
-	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT .* ORDER BY occurred_at").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT .* ORDER BY occurred_at").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err = m.List(ctx, f); err == nil {
 		t.Fatal("list failure")
 	}
-	mock.ExpectQuery("SELECT DISTINCT").WillReturnRows(sqlmock.NewRows([]string{"username"}).AddRow("alice"))
+	mock.ExpectQuery("SELECT DISTINCT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username"}).AddRow("alice"))
 	v, err := m.Options(ctx, f)
 	if err != nil || len(v) != 1 {
 		t.Fatal(v, err)
 	}
-	mock.ExpectQuery("SELECT DISTINCT").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT DISTINCT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err = m.Options(ctx, f); err == nil {
 		t.Fatal("options failure")
 	}
-	mock.ExpectQuery("SELECT .* LIMIT").WillReturnRows(row())
+	mock.ExpectQuery("SELECT .* LIMIT").WithArgs(anySQLArgs{}).WillReturnRows(row())
 	items, err := m.Export(ctx, f)
 	if err != nil || len(items) != 1 {
 		t.Fatal(items, err)
 	}
-	mock.ExpectQuery("SELECT .* LIMIT").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT .* LIMIT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err = m.Export(ctx, f); err == nil {
 		t.Fatal("export failure")
 	}
@@ -145,10 +147,10 @@ func TestReadProjectionCompatibility(t *testing.T) {
 				rows = detailRow()
 			}
 			if operation == "list" {
-				mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
+				mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
 			}
 			// An exact SELECT list catches payload loading in metadata-only reads.
-			mock.ExpectQuery(regexp.QuoteMeta(query + " FROM t_audit_event")).WillReturnRows(rows).RowsWillBeClosed()
+			mock.ExpectQuery(regexp.QuoteMeta(query + " FROM t_audit_event")).WithArgs(anySQLArgs{}).WillReturnRows(rows).RowsWillBeClosed()
 			var value *Event
 			var err error
 			switch operation {
@@ -363,4 +365,35 @@ func TestOptionalTimeBoundsAndBlankKeyword(t *testing.T) {
 			t.Fatal(value.Query, clause, args)
 		}
 	}
+}
+
+type anySQLArgs struct{}
+
+func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
+	maxIndex := 0
+	inQuote := false
+	for index := 0; index < len(sql); index++ {
+		if sql[index] == '\'' {
+			inQuote = !inQuote
+			continue
+		}
+		if inQuote || sql[index] != '$' {
+			continue
+		}
+		value := 0
+		digits := 0
+		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
+			index++
+			digits++
+			value = value*10 + int(sql[index]-'0')
+		}
+		if digits > 0 && value > maxIndex {
+			maxIndex = value
+		}
+	}
+	args := make([]any, maxIndex)
+	for index := range args {
+		args[index] = pgxmock.AnyArg()
+	}
+	return sql, args, nil
 }

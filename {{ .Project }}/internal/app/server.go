@@ -26,7 +26,7 @@ func (a *Application) newRouter(cfg *config.Config, mounted []modules.HTTPModule
 {{- if .Computed.enable_health_check_final }}
 	healthChecks := make([]server.HealthCheck, 0, 2)
 
-	healthChecks = append(healthChecks, a.db.DB.PingContext)
+	healthChecks = append(healthChecks, a.db.Ping)
 
 {{- if .Computed.enable_redis_final }}
 	healthChecks = append(healthChecks, func(ctx context.Context) error {

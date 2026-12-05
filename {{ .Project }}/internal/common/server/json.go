@@ -16,6 +16,7 @@ type ErrorResponse struct {
 }
 
 func WriteJSON(w http.ResponseWriter, status int, body any) {
+	recordWrittenType(w, status, body)
 	data, err := json.Marshal(body)
 	if err != nil {
 		slog.Error("encode json response failed: "+err.Error(),

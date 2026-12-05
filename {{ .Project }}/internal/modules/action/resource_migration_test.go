@@ -2,21 +2,20 @@ package action
 
 import (
 	"bytes"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
+
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
 	"reflect"
 	"strings"
 	"testing"
-
-	"github.com/DATA-DOG/go-sqlmock"
 )
 
 type jsonDocumentArg []byte
 
-func (want jsonDocumentArg) Match(value driver.Value) bool {
+func (want jsonDocumentArg) Match(value any) bool {
 	var raw []byte
 	switch v := value.(type) {
 	case string:
@@ -96,7 +95,7 @@ func TestCatalogPublishNarrowsExistingWildcardBinding(t *testing.T) {
 				return config
 			}
 			config := migrate()
-			want := []ResourceBinding{ {ResourceKey: key, Operation: "read", FeatureKeys: []string{key + ":query"}} }
+			want := []ResourceBinding{ {ResourceKey: key, Operation: "read", FeatureKeys: []string{key + ":query"}}}
 			if !reflect.DeepEqual(*config.Bindings, want) || len(config.Endpoints) != 1 || config.Endpoints[0].Method != "GET" || config.Endpoints[0].Path != "/user" {
 				t.Fatalf("expected only configured read access: %+v", config)
 			}
@@ -127,7 +126,7 @@ func TestResourceMovePreservesActionIdentityAndMigratesExplicitSelections(t *tes
 	ordinary := `{"bindings":[{"resource_key":"admin:system:user","operation":"read","feature_keys":["admin:system:user:query"]}],"ui":[],"endpoints":[]}`
 	legacy := `{"resource_key":"admin:system:user","operation":"read","feature_keys":["admin:system:user:query"],"ui":[],"endpoints":[]}`
 	defaults := `{"builtin":"default","resource_keys":["admin:system:user"],"feature_keys":["admin:system:user:query"],"ui":[],"endpoints":[]}`
-	mock.ExpectQuery("SELECT id, word, action_group, config FROM t_action").WillReturnRows(sqlmock.NewRows([]string{"id", "word", "action_group", "config"}).
+	mock.ExpectQuery("SELECT id, word, action_group, config FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "word", "action_group", "config"}).
 		AddRow(9, "admin:read:business:people", "admin:business:people", []byte(ordinary)).
 		AddRow(10, "admin:read:business:legacy", "admin:business:legacy", []byte(legacy)).
 		AddRow(2, "admin:default:system:default", "admin:system:general", []byte(defaults)))
@@ -139,7 +138,7 @@ func TestResourceMovePreservesActionIdentityAndMigratesExplicitSelections(t *tes
 		{10, "admin:read:business:legacy", "admin:business:legacy", legacy},
 		{2, "admin:default:system:default", "admin:system:general", defaults},
 	} {
-		mock.ExpectExec("UPDATE t_action SET word").WithArgs(row.word, row.group, jsonDocumentArg(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(row.config, oldKey, newKey), `"ui":[]`, `"ui":[{"menu_key":"admin:menu:system:user","menu_path":"/system/user","page_entry":true,"button_keys":["admin:btn:system:user:query"]}]`), `"endpoints":[]`, `"endpoints":[{"protocol":"http","method":"GET","path":"/user"}]`)), sqlmock.AnyArg(), row.id).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("UPDATE t_action SET word").WithArgs(row.word, row.group, jsonDocumentArg(strings.ReplaceAll(strings.ReplaceAll(strings.ReplaceAll(row.config, oldKey, newKey), `"ui":[]`, `"ui":[{"menu_key":"admin:menu:system:user","menu_path":"/system/user","page_entry":true,"button_keys":["admin:btn:system:user:query"]}]`), `"endpoints":[]`, `"endpoints":[{"protocol":"http","method":"GET","path":"/user"}]`)), pgxmock.AnyArg(), row.id).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	}
 	value := after
 	if valid, err := m.ReconcileResourcePermissions(t.Context(), before, value, map[string]string{oldKey: newKey}, map[string]string{oldKey + ":query": newKey + ":query"}); err != nil || !valid {
@@ -162,7 +161,7 @@ func TestResourceMigrationRejectsDanglingAndInvalidUpdates(t *testing.T) {
 		t.Fatal(valid, err)
 	}
 
-	mock.ExpectQuery("SELECT id, word, action_group, config FROM t_action").WillReturnRows(sqlmock.NewRows([]string{"id", "word", "action_group", "config"}).AddRow(9, "admin:read:business:people", "admin:business:people", []byte(`{"bindings":[{"resource_key":"admin:system:user","operation":"read","feature_keys":[]}],"ui":[],"endpoints":[]}`)))
+	mock.ExpectQuery("SELECT id, word, action_group, config FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "word", "action_group", "config"}).AddRow(9, "admin:read:business:people", "admin:business:people", []byte(`{"bindings":[{"resource_key":"admin:system:user","operation":"read","feature_keys":[]}],"ui":[],"endpoints":[]}`)))
 	if valid, err := m.ReconcileResourcePermissions(t.Context(), before, value, nil, nil); err != nil || valid {
 		t.Fatalf("dangling binding accepted: %v", err)
 	}
@@ -256,7 +255,7 @@ func TestResourceMigrationValidatesAllRowsBeforeWriting(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			m, mock := newTestModule(t)
-			mock.ExpectQuery("SELECT id, word, action_group, config FROM t_action.*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"id", "word", "action_group", "config"}).
+			mock.ExpectQuery("SELECT id, word, action_group, config FROM t_action.*FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "word", "action_group", "config"}).
 				AddRow(9, "admin:read:business:people", "admin:business:people", []byte(`{"resource_key":"admin:system:user","operation":"read","feature_keys":[],"ui":[],"endpoints":[]}`)).
 				AddRow(10, "admin:read:business:invalid", "admin:business:people", []byte(test.config)))
 			valid, err := m.ReconcileResourcePermissions(t.Context(), before, after, map[string]string{"admin:system:user": "admin:people:person"}, map[string]string{"admin:system:user:query": "admin:people:person:query"})

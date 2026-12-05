@@ -22,7 +22,7 @@ func (m *Module) Summary(ctx context.Context, fields ...string) (*report.Managem
 	projection.Add("counts", `COUNT(*) FILTER (WHERE enabled)`, &enabled)
 	projection.Add("counts", `COUNT(*) FILTER (WHERE NOT enabled)`, &disabled)
 	query := projection.SQL("t_dictionary")
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, query).Scan(projection.Targets...); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query).Scan(projection.Targets...); err != nil {
 		return nil, fmt.Errorf("summarize dictionary: %w", err)
 	}
 	value.Counts["enabled"] = enabled

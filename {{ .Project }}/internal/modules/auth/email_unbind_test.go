@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestUnlinkProofUsesAccountHistory(t *testing.T) {
@@ -27,15 +27,15 @@ func TestUnlinkProofUsesAccountHistory(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			m, mock, ctx, identity, _ := newVerificationTest(t)
 			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"email", "fallback"}).AddRow(tc.address, tc.method))
+			mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(tc.address, tc.method))
 			if tc.address != "" && tc.method == "password" && tc.password != "" {
-				mock.ExpectQuery("SELECT password FROM").WillReturnRows(sqlmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pw")))
+				mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pw")))
 			}
 			if tc.want != nil {
 				mock.ExpectRollback()
 			} else {
-				mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
-				mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+				mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 				mock.ExpectCommit()
 			}
 			err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: tc.password, VerificationCode: tc.code})
@@ -70,15 +70,17 @@ func TestUnlinkLinkStateAndNotification(t *testing.T) {
 			}
 			token := id + "." + m.emailCodes.digest("unlink-link", id)
 			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT u.id").WillReturnRows(sqlmock.NewRows([]string{"id", "version", "email"}).AddRow(3, int64(1), "owner@example.test"))
-			mock.ExpectQuery("SELECT recipient,credential_version").WillReturnRows(sqlmock.NewRows([]string{"email", "version", "expires", "delivered", "consumed", "confirmed"}).AddRow("owner@example.test", tc.version, time.Now().Add(tc.offset).UnixMilli(), tc.delivered, tc.consumed, tc.confirmed))
+			mock.ExpectQuery("SELECT u.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "version", "email"}).AddRow(3, int64(1), "owner@example.test"))
+			mock.ExpectQuery("SELECT recipient,credential_version").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "version", "expires", "delivered", "consumed", "confirmed"}).AddRow("owner@example.test", tc.version, time.Now().Add(tc.offset).UnixMilli(), tc.delivered, tc.consumed, tc.confirmed))
 			if tc.want != nil {
 				mock.ExpectRollback()
 			} else {
 				if !tc.confirmed {
 					for _, query := range []string{"UPDATE t_user SET email=NULL", "UPDATE t_auth_email_code SET consumed=TRUE", "UPDATE t_auth_email_code SET unlink_confirmed", "INSERT INTO t_auth_email_code"} {
-						mock.ExpectExec(query).WillReturnResult(sqlmock.NewResult(0, 1))
- if query == "INSERT INTO t_auth_email_code" { expectEmailSeal(mock) }
+						mock.ExpectExec(query).WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+						if query == "INSERT INTO t_auth_email_code" {
+							expectEmailSeal(mock)
+						}
 					}
 				}
 				mock.ExpectCommit()
@@ -128,11 +130,11 @@ func TestProfileUnlinkStatusAndRequest(t *testing.T) {
 	const address = "owner@example.test"
 	path := "/email/unbind/status?browser_uuid=" + emailTestUUID
 	row := func(email, method string) {
-		mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email", "fallback"}).AddRow(email, method))
+		mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(email, method))
 	}
 	row(address, "verification")
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(123))
-	mock.ExpectQuery("SELECT verification_id,expired_at").WillReturnRows(sqlmock.NewRows([]string{"id", "expired_at"}).AddRow("public-ticket-id", 456))
+	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(123))
+	mock.ExpectQuery("SELECT verification_id,expired_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "expired_at"}).AddRow("public-ticket-id", 456))
 	r := emailHTTP(t, m, ctx, "GET", path, nil)
 	var state EmailUnlinkStatus
 	if err := json.Unmarshal(r.Body.Bytes(), &state); err != nil || r.Code != 200 || !state.Bound || !state.CanSend || state.Fallback != "verification" || state.VerificationID != "public-ticket-id" {
@@ -160,17 +162,19 @@ func TestProfileUnlinkStatusAndRequest(t *testing.T) {
 	}
 	row(address, "password")
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT email FROM t_user").WithArgs(identity.UserID, identity.CredentialVersion, address, userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(address))
+	mock.ExpectQuery("SELECT email FROM t_user").WithArgs(identity.UserID, identity.CredentialVersion, address, userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(address))
 	for range 3 {
-		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	}
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(0))
+	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(0))
 	for range 3 {
-		mock.ExpectExec("INSERT INTO t_auth_email_cooldown").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("INSERT INTO t_auth_email_cooldown").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	}
 	for _, q := range []string{"UPDATE t_auth_email_code", "INSERT INTO t_auth_email_code"} {
-		mock.ExpectExec(q).WillReturnResult(sqlmock.NewResult(0, 1))
- if q == "INSERT INTO t_auth_email_code" { expectEmailSeal(mock) }
+		mock.ExpectExec(q).WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+		if q == "INSERT INTO t_auth_email_code" {
+			expectEmailSeal(mock)
+		}
 	}
 	mock.ExpectCommit()
 	r = emailHTTP(t, m, ctx, "POST", "/email/unbind/request", req)
@@ -179,9 +183,11 @@ func TestProfileUnlinkStatusAndRequest(t *testing.T) {
 		t.Fatal(err, r.Code)
 	}
 	m.emailCodes.config.Templates = testEmailTemplateIDs()
- m.emailCodes.SetEmailTemplates(testEmailTemplates{})
- _, body, _, err := m.emailCodes.deliveryMessage(t.Context(), issued.VerificationID, emailAttempt{purpose: "unlink", account: "tester"})
- if err != nil { t.Fatal(err) }
+	m.emailCodes.SetEmailTemplates(testEmailTemplates{})
+	_, body, _, err := m.emailCodes.deliveryMessage(t.Context(), issued.VerificationID, emailAttempt{purpose: "unlink", account: "tester"})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.Contains(body, "/#/auth/unbind-email#token="+issued.VerificationID+".") || strings.Contains(r.Body.String(), m.emailCodes.digest("unlink-link", issued.VerificationID)) {
 		t.Fatal("incorrect link or exposed email proof")
 	}
@@ -224,15 +230,15 @@ func TestUnlinkTOTPHeaderTransport(t *testing.T) {
 	}
 	for _, used := range []bool{false, true} {
 		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email", "fallback"}).AddRow(address, "verification"))
+		mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(address, "verification"))
 		if used {
 			expectTOTPFactor(t, m, mock, secret, step)
 			mock.ExpectRollback()
 		} else {
 			expectTOTPFactor(t, m, mock, secret, -1)
-			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, sqlmock.AnyArg(), int64(3)).WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, pgxmock.AnyArg(), int64(3)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectCommit()
 		}
 		r := emailHTTP(t, m, ctx, "POST", path, body, code)
@@ -244,7 +250,7 @@ func TestUnlinkTOTPHeaderTransport(t *testing.T) {
 
 func TestUnlinkPasswordChallengeTransport(t *testing.T) {
 	m, mock, ctx, identity, _ := newVerificationTest(t)
-	attachTestEmail(t,m)
+	attachTestEmail(t, m)
 	const address = "owner@example.test"
 	challenge, err := m.credentials.challenge(ctx, unlinkCredentialType, 3)
 	if err != nil {
@@ -266,12 +272,12 @@ func TestUnlinkPasswordChallengeTransport(t *testing.T) {
 	}
 	delete(payload, "email")
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email", "fallback"}).AddRow(address, "password"))
-	mock.ExpectQuery("SELECT password FROM").WillReturnRows(sqlmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pw")))
-	mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(sqlmock.AnyArg(),identity.UserID,address,identity.CredentialVersion,sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0,1))
-expectEmailSeal(mock)
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(address, "password"))
+	mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pw")))
+	mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(pgxmock.AnyArg(), identity.UserID, address, identity.CredentialVersion, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	expectEmailSeal(mock)
 	mock.ExpectCommit()
 	if status := send(); status != 200 {
 		t.Fatal(status)

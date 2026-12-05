@@ -20,7 +20,7 @@ func TestUserAccountActionsPostgres(t *testing.T) {
 	catalog := testLocalization(t, store)
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(t.Context(), query, args...); err != nil {
+		if _, err := store.DB.Exec(t.Context(), query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -37,7 +37,7 @@ func TestUserAccountActionsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRowContext(t.Context(), "SELECT id,username,code,credential_version FROM t_user WHERE id=2").Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(t.Context(), "SELECT id,username,code,credential_version FROM t_user WHERE id=2").Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	token, _, err := manager.Issue(identity)

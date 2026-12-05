@@ -2,12 +2,13 @@ package action
 
 import (
 	"context"
-	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"reflect"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
 
@@ -22,7 +23,7 @@ func (c assignmentCatalog) ActionCatalog(context.Context) (localization.Catalog,
 
 type selectedAssignmentConfig struct{ binding ResourceBinding }
 
-func (a selectedAssignmentConfig) Match(v driver.Value) bool {
+func (a selectedAssignmentConfig) Match(v any) bool {
 	raw, ok := v.(string)
 	if !ok {
 		return false
@@ -53,10 +54,10 @@ func TestResolveAssignmentReusesOnlyExactGrant(t *testing.T) {
 			bindings := []ResourceBinding{candidate}
 			raw, _ := json.Marshal(Config{Bindings: &bindings})
 			mock.ExpectBegin()
-			mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-			mock.ExpectQuery("SELECT code, word, config").WillReturnRows(sqlmock.NewRows([]string{"code", "word", "config"}).AddRow("ABCDEFGH", "admin:read:system:user", raw))
+			mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			mock.ExpectQuery("SELECT code, word, config").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"code", "word", "config"}).AddRow("ABCDEFGH", "admin:read:system:user", raw))
 			if !existing {
-				mock.ExpectExec("INSERT INTO t_action").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), "admin:system:user", sqlmock.AnyArg(), selectedAssignmentConfig{binding}).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("INSERT INTO t_action").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), "admin:system:user", pgxmock.AnyArg(), selectedAssignmentConfig{binding}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			}
 			mock.ExpectCommit()
 			var codes []string
@@ -90,38 +91,38 @@ func TestAssignmentValidationAndFailures(t *testing.T) {
 	}
 	valid := ResourceBinding{ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: []string{"admin:system:user:query"}}
 	for _, bindings := range [][]ResourceBinding{ {valid, valid}, { {ResourceKey: "missing", Operation: "read", FeatureKeys: []string{}}}, { {ResourceKey: valid.ResourceKey, Operation: "read", FeatureKeys: []string{"foreign"}}}} {
-		mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 		if _, err := m.ResolveAssignment(ctx, "role", "update", bindings); !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
 	}
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.ResolveAssignment(ctx, "user", "create", nil); err == nil {
 		t.Fatal("lock failure")
 	}
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	m.definitions = nil
 	if _, err := m.ResolveAssignment(ctx, "user", "create", nil); err == nil {
 		t.Fatal("missing catalog")
 	}
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-	m.definitions = assignmentCatalog{err: sqlmock.ErrCancelled}
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	m.definitions = assignmentCatalog{err: pgconn.ErrConnClosed}
 	if _, err := m.ResolveAssignment(ctx, "user", "create", nil); err == nil {
 		t.Fatal("catalog failure")
 	}
 	m.definitions = assignmentCatalog{value: catalog}
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	if values, err := m.ResolveAssignment(ctx, "user", "create", []ResourceBinding{}); err != nil || len(values) != 0 {
 		t.Fatal(values, err)
 	}
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	invalid := valid
 	invalid.FeatureKeys = nil
 	if _, err := m.ResolveAssignment(ctx, "user", "create", []ResourceBinding{invalid}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("implicit all accepted", err)
 	}
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("SELECT code, word, config").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectQuery("SELECT code, word, config").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.ResolveAssignment(ctx, "user", "create", []ResourceBinding{valid}); err == nil {
 		t.Fatal("candidate failure")
 	}

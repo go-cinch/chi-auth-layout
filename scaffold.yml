@@ -4,7 +4,7 @@ messages:
   pre: |
     # Go-Cinch Auth Service Generator
 
-    Generates an authentication service with PostgreSQL, chi or Gin HTTP routing, and optional gRPC.
+    Generates an authentication service with PostgreSQL, chi HTTP routing, and optional gRPC.
     Optional infrastructure is selected at scaffold time.
 
   post: |
@@ -39,13 +39,6 @@ questions:
     prompt:
       message: Go module name (leave empty to use service_name)?
 
-  - name: http_router
-    prompt:
-      message: HTTP router?
-      type: select
-      options: [chi, gin]
-      default: "chi"
-
   - name: http_port
     prompt:
       message: HTTP server port?
@@ -58,6 +51,11 @@ questions:
   - name: email_audit_url
     prompt:
       message: Trusted web URL for email audit links (optional)?
+
+  - name: email_logo_url
+    prompt:
+      message: Mail-template logo URL?
+      default: https://vben-antd-vue3-admin.go-cinch.top/logo.png
 
   - name: http_timeout
     prompt:
@@ -98,11 +96,11 @@ questions:
 
 computed:
   brand_domain_final: '{{ $domain := toLower (trim (or .Scaffold.brand_domain "go-cinch.top")) }}{{ if or (gt (len $domain) 253) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])$" $domain)) }}{{ template "brand_domain must be a valid domain without scheme, port or path" . }}{{ end }}{{ $domain }}'
+  email_logo_url_final: '{{ $logo := trim (or .Scaffold.email_logo_url "https://vben-antd-vue3-admin.go-cinch.top/logo.png") }}{{ if or (gt (len $logo) 65536) (regexMatch "[[:space:]\"''<>\\\\]|\\$template\\$" $logo) (not (regexMatch "^(https?://[^/[:space:]]+(/.*)?|data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+)$" $logo)) }}{{ template "email_logo_url must be an http(s) URL or data:image base64 URI without quotes, spaces or angle brackets" . }}{{ end }}{{ $logo }}'
   # JSON preserves string names such as "true"; Scaffold coerces scalar computed values.
   brand: '{{ $raw := trim (or .Scaffold.brand_name "go cinch") }}{{ if not (regexMatch "^[A-Za-z][A-Za-z0-9]*([ _-]+[A-Za-z0-9]+)*$" $raw) }}{{ template "brand_name must start with a letter and contain only English letters, digits, spaces, underscores or hyphens" . }}{{ end }}{{ $lower := toLower (regexReplaceAll "[ _-]+" $raw " ") }}{{ dict "title" (toTitleCase $lower) "admin_title" (printf "%s Admin" (toTitleCase $lower)) "lower" $lower "slug" (replace " " "-" $lower) | toJSON }}'
   # Scaffold 0.13.1 swallows sprig fail errors. An undefined Go template
   # action raises a native rendering error before any project files are written.
-  http_router_final: '{{ $router := or .Scaffold.http_router "chi" }}{{ if or (eq $router "chi") (eq $router "gin") }}{{ $router }}{{ else }}{{ template "http_router must be chi or gin" . }}{{ end }}'
   service_name_final: '{{ or .Scaffold.service_name .Scaffold.Project }}'
   service_name_kebab: '{{ toKebabCase (or .Scaffold.service_name .Scaffold.Project) }}'
   service_name_snake: '{{ toSnakeCase (or .Scaffold.service_name .Scaffold.Project) }}'
@@ -115,15 +113,6 @@ computed:
   only_super_final: '{{ $enabled := or .Scaffold.only_super "true" }}{{ if or (eq $enabled "true") (eq $enabled "false") }}{{ eq $enabled "true" }}{{ else }}{{ template "only_super must be true or false" . }}{{ end }}'
 
 features:
-  - value: '{{ eq .Computed.http_router_final "gin" }}'
-    globs:
-      - "**/internal/common/logging/gin.go"
-      - "**/internal/common/logging/gin_test.go"
-
-  - value: '{{ eq .Computed.http_router_final "chi" }}'
-    globs:
-      - "**/internal/common/server/writer.go"
-
   - value: '{{ .Computed.enable_health_check_final }}'
     globs:
       - "**/internal/common/server/health.go"
@@ -165,7 +154,6 @@ presets:
   full:
     service_name: ""
     module_name: ""
-    http_router: "chi"
     http_port: "8080"
     http_timeout: "30s"
     enable_health_check: "true"

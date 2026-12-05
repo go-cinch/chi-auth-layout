@@ -2,11 +2,12 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -16,7 +17,7 @@ func (m *Module) totpEnabled() bool {
 
 func (m *Verification) hasTOTP(ctx context.Context, userID int64) (bool, error) {
 	var enabled bool
-	err := m.db.SQL(ctx).QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM t_user_totp WHERE user_id = $1)`, userID).Scan(&enabled)
+	err := m.db.SQL(ctx).QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM t_user_totp WHERE user_id = $1)`, userID).Scan(&enabled)
 	return enabled, err
 }
 
@@ -44,8 +45,8 @@ func (m *Verification) consumeTOTPCode(ctx context.Context, identity authn.Ident
 func (m *Verification) consumeLockedTOTPCode(txCtx context.Context, identity authn.Identity, code string) error {
 	var ciphertext string
 	var lastStep, periodSeconds int64
-	err := m.db.SQL(txCtx).QueryRowContext(txCtx, `SELECT secret_ciphertext, last_used_step, period_seconds FROM t_user_totp WHERE user_id = $1 FOR UPDATE`, identity.UserID).Scan(&ciphertext, &lastStep, &periodSeconds)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.db.SQL(txCtx).QueryRow(txCtx, `SELECT secret_ciphertext, last_used_step, period_seconds FROM t_user_totp WHERE user_id = $1 FOR UPDATE`, identity.UserID).Scan(&ciphertext, &lastStep, &periodSeconds)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrTOTPEnrollmentRequired
 	}
 	if err != nil {
@@ -65,7 +66,7 @@ func (m *Verification) consumeLockedTOTPCode(txCtx context.Context, identity aut
 	if err != nil {
 		return err
 	}
-	_, err = m.db.SQL(txCtx).ExecContext(txCtx, `UPDATE t_user_totp SET last_used_step = $1, updated_at = $2 WHERE user_id = $3`, step, now.UnixMilli(), identity.UserID)
+	_, err = m.db.SQL(txCtx).Exec(txCtx, `UPDATE t_user_totp SET last_used_step = $1, updated_at = $2 WHERE user_id = $3`, step, now.UnixMilli(), identity.UserID)
 	return err
 }
 

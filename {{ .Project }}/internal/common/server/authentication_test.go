@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/go-chi/chi/v5"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -15,11 +16,6 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- else }}
-	"github.com/go-chi/chi/v5"
-{{- end }}
 )
 
 type authenticationFailureValidator struct{ err error }
@@ -101,15 +97,13 @@ func (m *guardOrderModule) handle(w http.ResponseWriter, _ *http.Request) {
 	*m.events = append(*m.events, "handler")
 	w.WriteHeader(http.StatusNoContent)
 }
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *guardOrderModule) HTTP(r *gin.RouterGroup) { r.POST("", gin.WrapF(m.handle)) }
-{{ else -}}
+
 func (m *guardOrderModule) HTTP() http.Handler {
 	r := chi.NewRouter()
 	r.Post("/", m.handle)
 	return r
 }
-{{ end -}}
+
 type guardOrderValidator struct{ events *[]string }
 
 func (v guardOrderValidator) ValidateIdentity(context.Context, authn.Identity) error {

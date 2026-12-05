@@ -9,15 +9,13 @@ import (
 
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/config"
-{{- if eq .Computed.http_router_final "gin" }}
-
-	"github.com/gin-gonic/gin"
-{{- end }}
 )
 
 func TestResolveClientIP(t *testing.T) {
- trusted, err := parseTrustedProxies("0.0.0.0/0,::/0")
- if err != nil { t.Fatal(err) }
+	trusted, err := parseTrustedProxies("0.0.0.0/0,::/0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, test := range []struct {
 		name, remote, verified, forwarded, real, want string
 	}{
@@ -77,15 +75,9 @@ func (clientIPAuditModule) Name() string { return "/client-ip" }
 
 func (clientIPAuditModule) Public() bool { return true }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (clientIPAuditModule) HTTP(r *gin.RouterGroup) {
-	r.GET("", func(c *gin.Context) { _, _ = io.WriteString(c.Writer, clientIP(c.Request)+"|"+c.Request.RemoteAddr) })
-}
-{{ else -}}
 func (clientIPAuditModule) HTTP() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, clientIP(r)+"|"+r.RemoteAddr) })
 }
-{{ end }}
 
 func TestClientIPRouterAudit(t *testing.T) {
 	for _, test := range []struct {
@@ -101,7 +93,7 @@ func TestClientIPRouterAudit(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var cfg config.Config
- cfg.HTTP.ClientIP.TrustedProxies = "0.0.0.0/0,::/0"
+			cfg.HTTP.ClientIP.TrustedProxies = "0.0.0.0/0,::/0"
 			recorder := &recordedAudit{target: auditctx.Target{Kind: "login", Module: "test"}}
 			router, err := NewRouter(&cfg, nil, nil, clientIPAuditModule{recorder})
 			if err != nil {
@@ -145,23 +137,33 @@ func TestClientIPLocalHTTP(t *testing.T) {
 }
 
 func TestClientIPTrustBoundary(t *testing.T) {
- trusted, err := parseTrustedProxies(" 192.0.2.0/24, ,2001:db8:1::/64 ")
- if err != nil { t.Fatal(err) }
- for _, tc := range []struct { remote, want string }{
-  {"192.0.2.10:1234", "203.0.113.8"},
-  {"198.51.100.2:1234", "198.51.100.2"},
-  {"[2001:db8:1::2]:1234", "203.0.113.8"},
-  {"[2001:db8:2::2]:1234", "2001:db8:2::2"},
- } {
-  request := httptest.NewRequest("GET", "/", nil)
-  request.RemoteAddr = tc.remote
-  request.Header.Set("X-Verified-Client-IP", "203.0.113.8")
-  if got := RequestClientIP(withClientIP(request, trusted...)); got != tc.want { t.Fatalf("%s: %s != %s", tc.remote, got, tc.want) }
-  if got := RequestClientIP(withClientIP(request)); got != peerIP(tc.remote) { t.Fatal("default must ignore forwarding headers") }
-  request.Header.Add("X-Verified-Client-IP", "203.0.113.9")
-  if got := resolveClientIP(request, trusted...); got != peerIP(tc.remote) { t.Fatal("duplicate headers accepted") }
- }
- cfg := &config.Config{}
- cfg.HTTP.ClientIP.TrustedProxies = "invalid"
- if _, err := NewRouter(cfg, nil, nil); err == nil { t.Fatal("invalid trusted proxy accepted") }
+	trusted, err := parseTrustedProxies(" 192.0.2.0/24, ,2001:db8:1::/64 ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ remote, want string }{
+		{"192.0.2.10:1234", "203.0.113.8"},
+		{"198.51.100.2:1234", "198.51.100.2"},
+		{"[2001:db8:1::2]:1234", "203.0.113.8"},
+		{"[2001:db8:2::2]:1234", "2001:db8:2::2"},
+	} {
+		request := httptest.NewRequest("GET", "/", nil)
+		request.RemoteAddr = tc.remote
+		request.Header.Set("X-Verified-Client-IP", "203.0.113.8")
+		if got := RequestClientIP(withClientIP(request, trusted...)); got != tc.want {
+			t.Fatalf("%s: %s != %s", tc.remote, got, tc.want)
+		}
+		if got := RequestClientIP(withClientIP(request)); got != peerIP(tc.remote) {
+			t.Fatal("default must ignore forwarding headers")
+		}
+		request.Header.Add("X-Verified-Client-IP", "203.0.113.9")
+		if got := resolveClientIP(request, trusted...); got != peerIP(tc.remote) {
+			t.Fatal("duplicate headers accepted")
+		}
+	}
+	cfg := &config.Config{}
+	cfg.HTTP.ClientIP.TrustedProxies = "invalid"
+	if _, err := NewRouter(cfg, nil, nil); err == nil {
+		t.Fatal("invalid trusted proxy accepted")
+	}
 }

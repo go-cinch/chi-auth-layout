@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
@@ -67,8 +67,8 @@ func validRecoveryCode(value string) bool {
 
 func (m *Module) verifyRecoveryCode(txCtx context.Context, identity authn.Identity, recoveryCode string) (bool, error) {
 	var recoveryID int64
-	err := m.store.SQL(txCtx).QueryRowContext(txCtx, `SELECT recovery.id FROM t_user_recovery_code AS recovery JOIN t_user_totp AS factor ON factor.user_id = recovery.user_id WHERE recovery.user_id = $1 AND recovery.code_hash = $2 FOR UPDATE OF recovery`, identity.UserID, recoveryDigest(recoveryCode)).Scan(&recoveryID)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT recovery.id FROM t_user_recovery_code AS recovery JOIN t_user_totp AS factor ON factor.user_id = recovery.user_id WHERE recovery.user_id = $1 AND recovery.code_hash = $2 FOR UPDATE OF recovery`, identity.UserID, recoveryDigest(recoveryCode)).Scan(&recoveryID)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrVerificationInvalid
 	}
 	return err == nil, err
@@ -100,8 +100,8 @@ func (m *Module) replaceVerifiedFactor(ctx context.Context, pending mfaPending, 
 		identity := pending.Identity
 		var version, loginCount int64
 		var status int16
-		err := m.store.SQL(txCtx).QueryRowContext(txCtx, `SELECT credential_version, status, login_count FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&version, &status, &loginCount)
-		if errors.Is(err, sql.ErrNoRows) {
+		err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT credential_version, status, login_count FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&version, &status, &loginCount)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnauthorized
 		}
 		if err != nil {
@@ -114,13 +114,13 @@ func (m *Module) replaceVerifiedFactor(ctx context.Context, pending mfaPending, 
 		if err != nil || !valid {
 			return err
 		} // commit incorrect email-code attempts without changing the factor
-		if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `DELETE FROM t_user_recovery_code WHERE user_id = $1`, identity.UserID); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `DELETE FROM t_user_recovery_code WHERE user_id = $1`, identity.UserID); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `DELETE FROM t_user_totp WHERE user_id = $1`, identity.UserID); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `DELETE FROM t_user_totp WHERE user_id = $1`, identity.UserID); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = $3, updated_at = $1 WHERE id = $2`, time.Now().UnixMilli(), identity.UserID, byRecoveryCode); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = $3, updated_at = $1 WHERE id = $2`, time.Now().UnixMilli(), identity.UserID, byRecoveryCode); err != nil {
 			return err
 		}
 		identity.CredentialVersion++

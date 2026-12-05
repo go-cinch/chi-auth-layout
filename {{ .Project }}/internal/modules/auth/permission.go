@@ -228,7 +228,7 @@ FROM t_action AS catalog
 WHERE catalog.scope = $2
 AND EXISTS (SELECT 1 FROM deduplicated WHERE occurrence = 1 AND code = catalog.code)
 ORDER BY catalog.id`
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query, userID, scope)
+	rows, err := m.store.SQL(ctx).Query(ctx, query, userID, scope)
 	if err != nil {
 		return Permission{}, fmt.Errorf("query current user permissions: %w", err)
 	}

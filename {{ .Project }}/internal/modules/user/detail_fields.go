@@ -2,11 +2,11 @@ package user
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
@@ -34,8 +34,8 @@ func (m *Module) GetSelected(ctx context.Context, id int64, fields report.Fields
 	if fields.Has("permission_sources") && !fields.Has("id") {
 		projection.Require("id", &value.ID)
 	}
-	err := m.store.SQL(ctx).QueryRowContext(ctx, projection.SQL("t_user")+" WHERE id = $1", args...).Scan(projection.Targets...)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL("t_user")+" WHERE id = $1", args...).Scan(projection.Targets...)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {

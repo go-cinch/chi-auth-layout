@@ -1,6 +1,6 @@
 # {{ .Computed.service_name_final }}
 
-A PostgreSQL authentication service using **{{ .Computed.http_router_final }}** {{ if .Computed.enable_grpc_final }}with optional gRPC{{ else }}for HTTP{{ end }}.
+A PostgreSQL authentication service using **chi** {{ if .Computed.enable_grpc_final }}with optional gRPC{{ else }}for HTTP{{ end }}.
 
 Authentication, business modules and embedded SQL migrations are always included.
 Set `database.migrate: false` in `conf/database.yml` when migrations are managed

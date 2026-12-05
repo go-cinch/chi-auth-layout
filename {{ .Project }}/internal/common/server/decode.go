@@ -11,6 +11,7 @@ import (
 // DecodeJSON reads one bounded JSON value and rejects unknown fields and
 // trailing data. Callers own response headers and business-field validation.
 func DecodeJSON(w http.ResponseWriter, r *http.Request, input any, category BodyLimit) error {
+	recordDecodedType(w, r, input)
 	return decodeJSON(w, r, input, requestBodyLimit(r, category))
 }
 

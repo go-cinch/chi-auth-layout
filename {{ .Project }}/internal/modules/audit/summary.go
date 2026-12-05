@@ -2,13 +2,12 @@ package audit
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"time"
-	"{{ .Computed.module_name_final }}/internal/common/report"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgtype"
+	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
 type Bucket struct {
@@ -21,12 +20,12 @@ type Bucket struct {
 
 type HeatCell struct {
 	MFAChallenge int64 `json:"mfa_challenge,omitempty"`
-	StartedAt int64 `json:"started_at"`
-	EndedAt   int64 `json:"ended_at"`
-	Weekday   int   `json:"weekday"`
-	Hour      int   `json:"hour"`
-	Count     int64 `json:"count"`
-	Failed    int64 `json:"failed"`
+	StartedAt    int64 `json:"started_at"`
+	EndedAt      int64 `json:"ended_at"`
+	Weekday      int   `json:"weekday"`
+	Hour         int   `json:"hour"`
+	Count        int64 `json:"count"`
+	Failed       int64 `json:"failed"`
 }
 type Breakdown struct {
 	Name   string `json:"name"`
@@ -121,8 +120,8 @@ func (m *Module) summaryChartFilter(ctx context.Context, f Filter, clause string
 		return f, nil
 	}
 	chartFilter := f
-	var first, last sql.NullInt64
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT MIN(occurred_at), MAX(occurred_at) FROM t_audit_event"+clause, args...).Scan(&first, &last); err != nil {
+	var first, last pgtype.Int8
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT MIN(occurred_at), MAX(occurred_at) FROM t_audit_event"+clause, args...).Scan(&first, &last); err != nil {
 		return f, err
 	}
 	// Missing public bounds remain absent. Only chart allocation uses data extents.
@@ -149,7 +148,7 @@ func (m *Module) summaryChartFilter(ctx context.Context, f Filter, clause string
 }
 
 func (m *Module) loadSummaryMetrics(ctx context.Context, clause string, args []any, result *Summary) error {
-	err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE `+successSQL+`),COUNT(*) FILTER (WHERE `+failureSQL+`),COUNT(DISTINCT NULLIF(username,'')),COUNT(DISTINCT NULLIF(ip,'')),COALESCE(AVG(duration_ms),0),COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms),0) FROM t_audit_event`+clause, args...).Scan(&result.Total, &result.Success, &result.Failed, &result.UniqueUsers, &result.UniqueIPs, &result.AverageMS, &result.P95MS)
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE `+successSQL+`),COUNT(*) FILTER (WHERE `+failureSQL+`),COUNT(DISTINCT NULLIF(username,'')),COUNT(DISTINCT NULLIF(ip,'')),COALESCE(AVG(duration_ms),0),COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms),0) FROM t_audit_event`+clause, args...).Scan(&result.Total, &result.Success, &result.Failed, &result.UniqueUsers, &result.UniqueIPs, &result.AverageMS, &result.P95MS)
 	if err != nil {
 		return err
 	}
@@ -190,9 +189,9 @@ func (m *Module) loadSummaryTrend(ctx context.Context, f Filter, clause string, 
 	// A one-sided filter may gain newer rows after we read its matching extents.
 	// Use the exclusive end as a sentinel so those rows cannot enter the last bin.
 	starts = append(starts, *f.To)
-	bucketArgs := append(append([]any{}, args...), pq.Array(starts))
+	bucketArgs := append(append([]any{}, args...), starts)
 	query := fmt.Sprintf(`SELECT width_bucket(occurred_at,$%d::bigint[]),COUNT(*) FILTER (WHERE `+successSQL+`),COUNT(*) FILTER (WHERE `+failureSQL+`),COUNT(*) FILTER (WHERE `+challengeSQL+`) FROM t_audit_event`, len(bucketArgs))
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query+clause+" GROUP BY 1", bucketArgs...)
+	rows, err := m.store.SQL(ctx).Query(ctx, query+clause+" GROUP BY 1", bucketArgs...)
 	if err != nil {
 		return err
 	}
@@ -217,8 +216,8 @@ func (m *Module) loadSummaryHeatmap(ctx context.Context, f Filter, clause string
 	for i, cell := range result.Heatmap {
 		thresholds[i] = cell.StartedAt
 	}
-	heatArgs := append(append([]any{}, args...), pq.Array(thresholds))
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, fmt.Sprintf("SELECT width_bucket(occurred_at,$%d::bigint[]),COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+"),COUNT(*) FILTER (WHERE "+challengeSQL+") FROM t_audit_event", len(heatArgs))+clause+" GROUP BY 1", heatArgs...)
+	heatArgs := append(append([]any{}, args...), thresholds)
+	rows, err := m.store.SQL(ctx).Query(ctx, fmt.Sprintf("SELECT width_bucket(occurred_at,$%d::bigint[]),COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+"),COUNT(*) FILTER (WHERE "+challengeSQL+") FROM t_audit_event", len(heatArgs))+clause+" GROUP BY 1", heatArgs...)
 	if err != nil {
 		return err
 	}
@@ -252,7 +251,7 @@ func (m *Module) breakdown(ctx context.Context, clause string, args []any, field
 	if field == "username" {
 		ranking = "3 DESC,2 DESC,1"
 	}
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, "SELECT "+field+",COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+") FROM t_audit_event"+clause+" GROUP BY "+field+extra+" ORDER BY "+ranking+" LIMIT 10", args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, "SELECT "+field+",COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+") FROM t_audit_event"+clause+" GROUP BY "+field+extra+" ORDER BY "+ranking+" LIMIT 10", args...)
 	if err != nil {
 		return nil, err
 	}

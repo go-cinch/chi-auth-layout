@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/lib/pq"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/server"
@@ -25,7 +25,7 @@ func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query); err != nil {
+		if _, err := store.DB.Exec(ctx, query); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -55,7 +55,7 @@ func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
 		t.Fatal(err)
 	}
 	var notices, interactive, total int
-	if err := store.DB.QueryRowContext(ctx, `SELECT
+	if err := store.DB.QueryRow(ctx, `SELECT
 		count(*) FILTER (WHERE queue='auth_email_notice' AND args=jsonb_build_object('ticket_id','pending-notice'::text)),
 		count(*) FILTER (WHERE queue='auth_email_interactive' AND args=jsonb_build_object('ticket_id',$1::text)),
 		count(*) FROM river_job WHERE kind='auth_email_deliver'`, otp.VerificationID).Scan(&notices, &interactive, &total); err != nil ||
@@ -70,14 +70,14 @@ func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
 	t.Cleanup(stop)
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 		var sent, scans int
-		if err := store.DB.QueryRowContext(ctx, `SELECT
+		if err := store.DB.QueryRow(ctx, `SELECT
 			(SELECT count(*) FROM t_auth_email_code WHERE delivered),
 			(SELECT count(*) FROM river_job WHERE kind='auth_sensitive_activity_scan' AND queue='email_sensitive_activity_notification' AND state='completed')`).Scan(&sent, &scans); err != nil {
 			t.Fatal(err)
 		}
 		if sent == 1 && scans >= 1 {
 			var skipped bool
-			if err := store.DB.QueryRowContext(ctx, `SELECT consumed AND NOT delivered FROM t_auth_email_code WHERE verification_id='pending-notice'`).Scan(&skipped); err != nil || !skipped {
+			if err := store.DB.QueryRow(ctx, `SELECT consumed AND NOT delivered FROM t_auth_email_code WHERE verification_id='pending-notice'`).Scan(&skipped); err != nil || !skipped {
 				t.Fatal("unsigned legacy notice not rejected", err)
 			}
 			return
@@ -107,13 +107,13 @@ func TestRiverEmailDebugAdmissionDeliveryAndConsumption(t *testing.T) {
 		return codes.Send(ctx, uuid, "127.0.0.1", "bind", address, address, 1, 1)
 	}
 	// Queue admission is still mandatory and a rejected insert rolls back cooldowns.
-	if _, err := store.DB.ExecContext(ctx, `ALTER TABLE river_job ADD CONSTRAINT reject_debug_job CHECK (queue <> 'auth_email_interactive')`); err != nil {
+	if _, err := store.DB.Exec(ctx, `ALTER TABLE river_job ADD CONSTRAINT reject_debug_job CHECK (queue <> 'auth_email_interactive')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := send(); !errors.Is(err, auth.ErrEmailUnavailable) {
 		t.Fatal("debug skipped queue admission", err)
 	}
-	if _, err := store.DB.ExecContext(ctx, `ALTER TABLE river_job DROP CONSTRAINT reject_debug_job`); err != nil {
+	if _, err := store.DB.Exec(ctx, `ALTER TABLE river_job DROP CONSTRAINT reject_debug_job`); err != nil {
 		t.Fatal(err)
 	}
 	ticket, err := send()
@@ -172,7 +172,7 @@ func TestRiverEmailDebugAdmissionDeliveryAndConsumption(t *testing.T) {
 		t.Fatal("debug code accepted before queue delivery")
 	}
 	var queued int
-	if err := store.DB.QueryRowContext(ctx, `SELECT count(*) FROM river_job WHERE queue='auth_email_interactive' AND args=jsonb_build_object('ticket_id',$1::text)`, ticket.VerificationID).Scan(&queued); err != nil || queued != 1 {
+	if err := store.DB.QueryRow(ctx, `SELECT count(*) FROM river_job WHERE queue='auth_email_interactive' AND args=jsonb_build_object('ticket_id',$1::text)`, ticket.VerificationID).Scan(&queued); err != nil || queued != 1 {
 		t.Fatal("missing queued delivery", queued, err)
 	}
 	stop, err := codes.StartWorkers(ctx)
@@ -184,7 +184,7 @@ func TestRiverEmailDebugAdmissionDeliveryAndConsumption(t *testing.T) {
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 		var delivered bool
 		var attempts int
-		if err := store.DB.QueryRowContext(ctx, `SELECT delivered, delivery_attempts FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&delivered, &attempts); err != nil {
+		if err := store.DB.QueryRow(ctx, `SELECT delivered, delivery_attempts FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&delivered, &attempts); err != nil {
 			t.Fatal(err)
 		}
 		if delivered && len(poll()) > 0 {
@@ -245,11 +245,11 @@ func TestRiverEmailFifthAttemptAndIndependentKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rowID int64
-	if err = store.DB.QueryRowContext(ctx, `SELECT id FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&rowID); err != nil || rowID <= 0 {
+	if err = store.DB.QueryRow(ctx, `SELECT id FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&rowID); err != nil || rowID <= 0 {
 		t.Fatal("ticket must have an independent numeric primary key", rowID, err)
 	}
 	var cooldownID int64
-	if err = store.DB.QueryRowContext(ctx, `SELECT id FROM t_auth_email_cooldown WHERE cooldown_key=$1`, "ip:127.0.0.1").Scan(&cooldownID); err != nil || cooldownID <= 0 {
+	if err = store.DB.QueryRow(ctx, `SELECT id FROM t_auth_email_cooldown WHERE cooldown_key=$1`, "ip:127.0.0.1").Scan(&cooldownID); err != nil || cooldownID <= 0 {
 		t.Fatal("cooldown must have an independent numeric primary key", cooldownID, err)
 	}
 	for _, check := range []struct{ query, code, constraint string }{
@@ -258,9 +258,9 @@ func TestRiverEmailFifthAttemptAndIndependentKeys(t *testing.T) {
             SELECT verification_id,client_ip,purpose,identifier,recipient,credential_version,code_hash,expired_at FROM t_auth_email_code WHERE verification_id=$1`, "23505", "uk_auth_email_code_verification_id"},
 		{`INSERT INTO t_auth_email_cooldown(cooldown_key,retry_at) SELECT cooldown_key,retry_at FROM t_auth_email_cooldown WHERE $1 <> '' LIMIT 1`, "23505", "uk_auth_email_cooldown_key"},
 	} {
-		_, err = store.DB.ExecContext(ctx, check.query, ticket.VerificationID)
-		var constraint *pq.Error
-		if !errors.As(err, &constraint) || string(constraint.Code) != check.code || constraint.Constraint != check.constraint {
+		_, err = store.DB.Exec(ctx, check.query, ticket.VerificationID)
+		var constraint *pgconn.PgError
+		if !errors.As(err, &constraint) || string(constraint.Code) != check.code || constraint.ConstraintName != check.constraint {
 			t.Fatalf("expected %s, got %v", check.constraint, err)
 		}
 	}
@@ -272,7 +272,7 @@ func TestRiverEmailFifthAttemptAndIndependentKeys(t *testing.T) {
 	for deadline := time.Now().Add(25 * time.Second); time.Now().Before(deadline); {
 		var delivered, consumed bool
 		var attempts int
-		if err = store.DB.QueryRowContext(ctx, `SELECT delivered,consumed,delivery_attempts FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&delivered, &consumed, &attempts); err != nil {
+		if err = store.DB.QueryRow(ctx, `SELECT delivered,consumed,delivery_attempts FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&delivered, &consumed, &attempts); err != nil {
 			t.Fatal(err)
 		}
 		if delivered {

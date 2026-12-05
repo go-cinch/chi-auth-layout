@@ -3,9 +3,10 @@ package auth
 import (
 	"context"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/lib/pq"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 )
 
@@ -22,17 +23,17 @@ func TestRegister(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT nextval").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	mock.ExpectRollback()
 	if err := m.Register(ctx, RegisterInput{Username: "new-user", Password: "secret1"}); err == nil || errors.Is(err, ErrInvalidRegistration) {
 		t.Fatalf("sequence error: %v", err)
 	}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT nextval").WillReturnRows(sqlmock.NewRows([]string{"nextval"}).AddRow(int64(36)))
+	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"nextval"}).AddRow(int64(36)))
 	mock.ExpectExec("INSERT INTO t_user").WithArgs(
-		int64(36), "new-user", sqlmock.AnyArg(), sqlmock.AnyArg(), "",
-	).WillReturnError(&pq.Error{Code: "23505", Constraint: "uk_user_username"})
+		int64(36), "new-user", pgxmock.AnyArg(), pgxmock.AnyArg(), "",
+	).WillReturnError(&pgconn.PgError{Code: "23505", ConstraintName: "uk_user_username"})
 	mock.ExpectRollback()
 	if err := m.Register(ctx, RegisterInput{Username: "new-user", Password: "secret1"}); !errors.Is(err, ErrUsernameExists) {
 		t.Fatalf("duplicate username: %v", err)
@@ -42,21 +43,21 @@ func TestRegister(t *testing.T) {
 	}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT nextval").WillReturnRows(sqlmock.NewRows([]string{"nextval"}).AddRow(int64(38)))
-	mock.ExpectExec("INSERT INTO t_user").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectCommit().WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"nextval"}).AddRow(int64(38)))
+	mock.ExpectExec("INSERT INTO t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectCommit().WillReturnError(pgconn.ErrConnClosed)
 	if err := m.Register(ctx, RegisterInput{Username: "uncommitted-user", Password: "x"}); err == nil || state.Snapshot().ResourceID != "" {
 		t.Fatal("failed commit must not publish a registration target")
 	}
 
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT nextval").WillReturnRows(sqlmock.NewRows([]string{"nextval"}).AddRow(int64(37)))
+	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"nextval"}).AddRow(int64(37)))
 	mock.ExpectExec("INSERT INTO t_user").WithArgs(
-		int64(37), "new-user", sqlmock.AnyArg(), sqlmock.AnyArg(), "",
-	).WillReturnResult(sqlmock.NewResult(0, 0))
+		int64(37), "new-user", pgxmock.AnyArg(), pgxmock.AnyArg(), "",
+	).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	mock.ExpectExec("INSERT INTO t_user").WithArgs(
-		int64(37), "new-user", sqlmock.AnyArg(), sqlmock.AnyArg(), "",
-	).WillReturnResult(sqlmock.NewResult(0, 1))
+		int64(37), "new-user", pgxmock.AnyArg(), pgxmock.AnyArg(), "",
+	).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	if err := m.Register(ctx, RegisterInput{Username: "new-user", Password: "x"}); err != nil {
 		t.Fatalf("register: %v", err)
@@ -75,23 +76,23 @@ func TestUsernameAvailability(t *testing.T) {
 		}
 	}
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("new-user").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 	value, err := m.UsernameAvailability(ctx, "new-user")
 	if err != nil || !value.Available {
 		t.Fatalf("available username: %#v %v", value, err)
 	}
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("existing-user").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(true))
+		WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(true))
 	value, err = m.UsernameAvailability(ctx, "existing-user")
 	if err != nil || value.Available {
 		t.Fatalf("existing username: %#v %v", value, err)
 	}
-	mock.ExpectQuery("SELECT EXISTS").WithArgs("broken-user").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT EXISTS").WithArgs("broken-user").WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.UsernameAvailability(ctx, "broken-user"); err == nil {
 		t.Fatal("database failure was ignored")
 	}
 	mock.ExpectQuery("SELECT EXISTS").WithArgs("用户 名称").
-		WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(false))
+		WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
 	value, err = m.UsernameAvailability(ctx, "  用户 名称  ")
 	if err != nil || !value.Available {
 		t.Fatalf("trimmed username: %#v %v", value, err)

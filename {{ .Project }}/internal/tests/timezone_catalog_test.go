@@ -9,7 +9,7 @@ func TestTimezoneCatalogMigration(t *testing.T) {
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	var raw []byte
-	if err := store.DB.QueryRowContext(ctx, `SELECT value FROM t_dictionary WHERE dictionary_key='TIMEZONE_OPTIONS' AND enabled`).Scan(&raw); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT value FROM t_dictionary WHERE dictionary_key='TIMEZONE_OPTIONS' AND enabled`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	catalog, err := dictionary.ParseTimezoneCatalog(raw)

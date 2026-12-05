@@ -6,9 +6,6 @@ import (
 	"net/http"
 	"time"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
 
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
@@ -45,19 +42,7 @@ func (*Module) Name() string {
 
 func (*Module) Public() bool { return true }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) HTTP(r *gin.RouterGroup) {
-	handler := gin.WrapH(m.handlerHTTP())
-	r.GET("", handler)
-	r.HEAD("", handler)
-	r.GET("/*filepath", handler)
-	r.HEAD("/*filepath", handler)
-}
-
-func (m *Module) handlerHTTP() http.Handler {
-{{ else -}}
 func (m *Module) HTTP() http.Handler {
-{{ end -}}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			server.WriteError(w, r, http.StatusMethodNotAllowed, apperror.MethodNotAllowed)

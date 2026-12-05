@@ -8,10 +8,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 )
@@ -25,10 +21,10 @@ type sentEmail struct {
 	Purpose        string `json:"purpose,omitempty"`
 	Code           string `json:"code,omitempty"`
 	SentAt         int64  `json:"sent_at"`
-    SubjectSHA256  string `json:"subject_sha256,omitempty"`
-    TextSHA256     string `json:"text_sha256,omitempty"`
-    HTMLSHA256     string `json:"html_sha256,omitempty"`
-    Simulated      bool   `json:"simulated,omitempty"`
+	SubjectSHA256  string `json:"subject_sha256,omitempty"`
+	TextSHA256     string `json:"text_sha256,omitempty"`
+	HTMLSHA256     string `json:"html_sha256,omitempty"`
+	Simulated      bool   `json:"simulated,omitempty"`
 }
 
 type sentEmailQueue struct {
@@ -85,12 +81,8 @@ func (q *sentEmailQueue) authorized(headers []string) bool {
 	return subtle.ConstantTimeCompare(token[:], q.token[:]) == 1
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) sentEmails(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) sentEmails(w http.ResponseWriter, r *http.Request) {
-{{ end }}
+
 	w.Header().Set("Cache-Control", "no-store")
 	queue := m.emailCodes.sentQueue
 	if !queue.authorized(r.Header.Values("Authorization")) {

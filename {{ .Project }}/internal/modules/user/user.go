@@ -2,7 +2,6 @@ package user
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,11 +9,14 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/code"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -184,7 +186,7 @@ func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, 
 		args = append(args, time.Now().UnixMilli())
 	}
 	query := "SELECT " + userReadColumns(now) + " FROM t_user WHERE id = $1"
-	value, err := m.scan(executor.QueryRowContext(ctx, query, args...))
+	value, err := m.scan(executor.QueryRow(ctx, query, args...))
 	if err != nil {
 		return nil, err
 	}
@@ -207,15 +209,15 @@ func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, 
 func (m *Module) scan(row interface{ Scan(...any) error }) (*User, error) {
 	var value User
 	var createdAt, updatedAt int64
-	var roleID sql.NullInt64
+	var roleID pgtype.Int8
 	var codes string
-	var lastLoggedInAt sql.NullInt64
+	var lastLoggedInAt pgtype.Int8
 	var metadata []byte
 	err := row.Scan(
 		&value.ID, &createdAt, &updatedAt, &roleID, &codes, &value.Username,
 		&value.Code, &lastLoggedInAt, &value.Status, &metadata, &value.Wrong, &value.LoginCount,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -290,7 +292,7 @@ func (m *Module) Create(ctx context.Context, input CreateUserInput) (*User, erro
 			return err
 		}
 		var id int64
-		if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT nextval('t_user_id_seq')`).Scan(&id); err != nil {
+		if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT nextval('t_user_id_seq')`).Scan(&id); err != nil {
 			return err
 		}
 		// Keep registration and message publication on the same database clock.
@@ -300,15 +302,12 @@ func (m *Module) Create(ctx context.Context, input CreateUserInput) (*User, erro
 			if err != nil {
 				return err
 			}
-			result, err := m.store.SQL(ctx).ExecContext(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, action, username, code, password, status, metadata, wrong) VALUES ($1, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, $2, $3, $4, $5, $6, $7, $8, 0) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
+			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, action, username, code, password, status, metadata, wrong) VALUES ($1, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, $2, $3, $4, $5, $6, $7, $8, 0) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
 				id, nullableRole(input.RoleID), strings.Join(codes, ","), input.Username, userCode, string(password), StatusActive, metadata)
 			if err != nil {
 				return mapWriteError(err)
 			}
-			count, err := result.RowsAffected()
-			if err != nil {
-				return err
-			}
+			count := result.RowsAffected()
 			if count == 1 {
 				inserted = true
 				break
@@ -401,21 +400,18 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserInput) (*
 			add("action", strings.Join(codes, ","))
 		}
 		if input.Metadata != nil {
-			args = append(args, metadata, pq.Array(userActionMetadataKeys))
+			args = append(args, metadata, userActionMetadataKeys)
 			// Replace editable keys and preserve action-owned values from the current row.
 			sets = append(sets, fmt.Sprintf("metadata = $%d::jsonb || COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(t_user.metadata) WHERE key = ANY($%d::text[])), '{}'::jsonb)", len(args)-1, len(args)))
 		}
 		add("updated_at", time.Now().UnixMilli())
 		args = append(args, id)
 		query := "UPDATE t_user SET " + strings.Join(sets, ", ") + " WHERE id = $" + strconv.Itoa(len(args))
-		result, err := m.store.SQL(ctx).ExecContext(ctx, query, args...)
+		result, err := m.store.SQL(ctx).Exec(ctx, query, args...)
 		if err != nil {
 			return mapWriteError(err)
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
+		count := result.RowsAffected()
 		if count == 0 {
 			return ErrNotFound
 		}
@@ -443,20 +439,17 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 		}
 		// Keep sender detachment and its timestamp in the same transaction as
 		// account deletion; parent locks also block concurrent message creation.
-		if _, err := m.store.SQL(ctx).ExecContext(ctx, `SELECT id FROM t_user WHERE id = ANY($1) ORDER BY id FOR UPDATE`, pq.Array(ids)); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `SELECT id FROM t_user WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids); err != nil {
 			return fmt.Errorf("lock deleted users: %w", err)
 		}
-		if _, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_msg SET sender_id = NULL, updated_at = $2 WHERE sender_id = ANY($1)`, pq.Array(ids), time.Now().UnixMilli()); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_msg SET sender_id = NULL, updated_at = $2 WHERE sender_id = ANY($1)`, ids, time.Now().UnixMilli()); err != nil {
 			return fmt.Errorf("detach deleted senders: %w", err)
 		}
-		result, err := m.store.SQL(ctx).ExecContext(ctx, `DELETE FROM t_user WHERE id = ANY($1)`, pq.Array(ids))
+		result, err := m.store.SQL(ctx).Exec(ctx, `DELETE FROM t_user WHERE id = ANY($1)`, ids)
 		if err != nil {
 			return fmt.Errorf("delete user: %w", err)
 		}
-		count, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("delete user result: %w", err)
-		}
+		count := result.RowsAffected()
 		if count == 0 {
 			return ErrNotFound
 		}
@@ -492,7 +485,7 @@ func (m *Module) List(ctx context.Context, input ListUsersInput) (*ListUsersResu
 	}
 	now := time.Now().UnixMilli()
 	where, args := filters(input, now)
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM t_user"+where, args...).Scan(&value.Total); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_user"+where, args...).Scan(&value.Total); err != nil {
 		return nil, fmt.Errorf("count users: %w", err)
 	}
 	offset := int64(page-1) * int64(size)
@@ -508,7 +501,7 @@ func (m *Module) List(ctx context.Context, input ListUsersInput) (*ListUsersResu
 	columns := userReadColumns("$" + strconv.Itoa(len(args)))
 	args = append(args, size, offset)
 	query := "SELECT " + columns + " FROM t_user" + where + " ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query, args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
 	}
@@ -520,11 +513,9 @@ func (m *Module) List(ctx context.Context, input ListUsersInput) (*ListUsersResu
 		}
 		value.Items = append(value.Items, *item)
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
 	}
 	if err := m.enrichList(ctx, value.Items, nil); err != nil {
 		return nil, err
@@ -553,7 +544,7 @@ func expiredLockSQL(nowPlaceholder string) string {
 }
 
 func (m *Module) SummariesByGroup(ctx context.Context, executor db.SQLExecutor, groupID int64) ([]Summary, error) {
-	rows, err := executor.QueryContext(ctx, `SELECT u.id, u.username, u.code FROM t_user AS u JOIN t_user_user_group_relation AS relation ON relation.user_id = u.id WHERE relation.user_group_id = $1 ORDER BY u.id`, groupID)
+	rows, err := executor.Query(ctx, `SELECT u.id, u.username, u.code FROM t_user AS u JOIN t_user_user_group_relation AS relation ON relation.user_id = u.id WHERE relation.user_group_id = $1 ORDER BY u.id`, groupID)
 	if err != nil {
 		return nil, fmt.Errorf("list user group members: %w", err)
 	}
@@ -578,7 +569,7 @@ func (m *Module) SummariesByGroups(ctx context.Context, executor db.SQLExecutor,
 	if len(groupIDs) == 0 {
 		return result, nil
 	}
-	rows, err := executor.QueryContext(ctx, `SELECT relation.user_group_id, u.id, u.username, u.code FROM t_user AS u JOIN t_user_user_group_relation AS relation ON relation.user_id = u.id WHERE relation.user_group_id = ANY($1) ORDER BY relation.user_group_id, u.id`, pq.Array(groupIDs))
+	rows, err := executor.Query(ctx, `SELECT relation.user_group_id, u.id, u.username, u.code FROM t_user AS u JOIN t_user_user_group_relation AS relation ON relation.user_id = u.id WHERE relation.user_group_id = ANY($1) ORDER BY relation.user_group_id, u.id`, groupIDs)
 	if err != nil {
 		return nil, fmt.Errorf("list user group members: %w", err)
 	}
@@ -606,7 +597,7 @@ func (m *Module) ValidateIDs(ctx context.Context, executor db.SQLExecutor, ids [
 		return ids, nil
 	}
 	var count int64
-	if err := executor.QueryRowContext(ctx, `SELECT COUNT(*) FROM t_user WHERE id = ANY($1)`, pq.Array(ids)).Scan(&count); err != nil {
+	if err := executor.QueryRow(ctx, `SELECT COUNT(*) FROM t_user WHERE id = ANY($1)`, ids).Scan(&count); err != nil {
 		return nil, fmt.Errorf("validate users: %w", err)
 	}
 	if count != int64(len(ids)) {
@@ -671,7 +662,7 @@ func filters(input ListUsersInput, now int64) (string, []any) {
 		args = append(args, input.Statuses[0])
 		parts = append(parts, statusColumn+" = $"+strconv.Itoa(len(args)))
 	} else if len(input.Statuses) > 1 {
-		args = append(args, pq.Array(input.Statuses))
+		args = append(args, input.Statuses)
 		parts = append(parts, statusColumn+" = ANY($"+strconv.Itoa(len(args))+")")
 	}
 	if input.CreatedFrom != nil {
@@ -722,7 +713,7 @@ func addMultiLikeFilter(parts *[]string, args *[]any, column, value string) {
 	for _, item := range values {
 		patterns = append(patterns, like(item))
 	}
-	*args = append(*args, pq.Array(patterns))
+	*args = append(*args, patterns)
 	*parts = append(*parts, "EXISTS (SELECT 1 FROM unnest($"+strconv.Itoa(len(*args))+"::text[]) AS candidate(value) WHERE LOWER("+column+") LIKE LOWER(candidate.value) ESCAPE '!')")
 }
 
@@ -837,7 +828,7 @@ func normalizeReferenceIDs(ids []int64) ([]int64, error) {
 }
 
 func mapWriteError(err error) error {
-	var target *pq.Error
+	var target *pgconn.PgError
 	if errors.As(err, &target) && target.Code == "23505" {
 		return ErrConflict
 	}

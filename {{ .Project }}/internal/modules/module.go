@@ -5,9 +5,6 @@ import (
 	"net/http"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
 {{- if .Computed.enable_grpc_final }}
 	"google.golang.org/grpc"
 {{- end }}
@@ -15,11 +12,7 @@ import (
 
 type HTTPModule interface {
 	Name() string
-{{- if eq .Computed.http_router_final "gin" }}
-	HTTP(*gin.RouterGroup)
-{{- else }}
 	HTTP() http.Handler
-{{- end }}
 }
 
 // ConfigurableHTTPModule declares the YAML scalar used by a module mount.
@@ -101,4 +94,10 @@ type HTTPLocalizer interface {
 type HTTPAuthenticationPolicy interface {
 	HTTPModule
 	AllowRestrictedHTTP(method, path string) bool
+}
+
+// HTTPSensitiveTargetPolicy reports routes that require sensitive step-up verification.
+type HTTPSensitiveTargetPolicy interface {
+	HTTPModule
+	SensitiveHTTPTarget(method, target string) bool
 }

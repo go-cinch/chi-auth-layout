@@ -2,11 +2,11 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
@@ -23,18 +23,18 @@ type StatusQuery struct {
 }
 
 type StatusRequirements struct {
-	TOTPOnboardingHidden           *bool `json:"totp_onboarding_hidden,omitempty"`
-	PasswordResetOnboardingHidden *bool `json:"password_reset_onboarding_hidden,omitempty"`
-	EmailOnboardingHidden         *bool `json:"email_onboarding_hidden,omitempty"`
-	TOTPSkipAllowed                *bool `json:"totp_skip_allowed,omitempty"`
+	TOTPOnboardingHidden          *bool  `json:"totp_onboarding_hidden,omitempty"`
+	PasswordResetOnboardingHidden *bool  `json:"password_reset_onboarding_hidden,omitempty"`
+	EmailOnboardingHidden         *bool  `json:"email_onboarding_hidden,omitempty"`
+	TOTPSkipAllowed               *bool  `json:"totp_skip_allowed,omitempty"`
 	PasswordResetReason           string `json:"password_reset_reason,omitempty"`
-	PasswordResetSkipAllowed      *bool `json:"password_reset_skip_allowed,omitempty"`
-	PasswordResetRequired         *bool `json:"password_reset_required,omitempty"`
-	TOTPEnrollmentRequired         *bool `json:"totp_enrollment_required,omitempty"`
-	EmailBindingRequired          *bool `json:"email_binding_required,omitempty"`
-	CaptchaRequired               *bool `json:"captcha_required,omitempty"`
-	EnrollmentRequired            *bool `json:"enrollment_required,omitempty"`
-	PasswordRequired              *bool `json:"password_required,omitempty"`
+	PasswordResetSkipAllowed      *bool  `json:"password_reset_skip_allowed,omitempty"`
+	PasswordResetRequired         *bool  `json:"password_reset_required,omitempty"`
+	TOTPEnrollmentRequired        *bool  `json:"totp_enrollment_required,omitempty"`
+	EmailBindingRequired          *bool  `json:"email_binding_required,omitempty"`
+	CaptchaRequired               *bool  `json:"captcha_required,omitempty"`
+	EnrollmentRequired            *bool  `json:"enrollment_required,omitempty"`
+	PasswordRequired              *bool  `json:"password_required,omitempty"`
 }
 
 type StatusMethods struct {
@@ -183,7 +183,7 @@ func (m *Module) Status(ctx context.Context, q StatusQuery) (*StatusResult, erro
 		emailRequired := false
 		if m.requiresEmailBinding() {
 			var email string
-			err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT COALESCE(email, '') FROM t_user WHERE id=$1 AND code=$2", identity.UserID, identity.Code).Scan(&email)
+			err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COALESCE(email, '') FROM t_user WHERE id=$1 AND code=$2", identity.UserID, identity.Code).Scan(&email)
 			if err != nil {
 				return nil, err
 			}
@@ -353,8 +353,8 @@ func (m *Module) unlinkFlowStatus(ctx context.Context, identity authn.Identity, 
 		return err
 	}
 	result.EmailCode.RetryAt = retry
-	err = e.store.SQL(ctx).QueryRowContext(ctx, `SELECT verification_id,expired_at FROM t_auth_email_code WHERE user_id=$1 AND credential_version=$2 AND recipient=$3 AND purpose='unlink' AND NOT consumed AND expired_at>$4 ORDER BY created_at DESC LIMIT 1`, identity.UserID, identity.CredentialVersion, address, result.ServerTime).Scan(&result.EmailCode.VerificationID, &result.EmailCode.ExpiredAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	err = e.store.SQL(ctx).QueryRow(ctx, `SELECT verification_id,expired_at FROM t_auth_email_code WHERE user_id=$1 AND credential_version=$2 AND recipient=$3 AND purpose='unlink' AND NOT consumed AND expired_at>$4 ORDER BY created_at DESC LIMIT 1`, identity.UserID, identity.CredentialVersion, address, result.ServerTime).Scan(&result.EmailCode.VerificationID, &result.EmailCode.ExpiredAt)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	return err

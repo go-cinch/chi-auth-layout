@@ -22,7 +22,7 @@ func TestSensitiveMailScansCommittedBursts(t *testing.T) {
 	}
 	exec := func(q string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, q, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, q, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -51,7 +51,7 @@ func TestSensitiveMailScansCommittedBursts(t *testing.T) {
 	check := func(uid, count int, phrase string) {
 		t.Helper()
 		var n int
-		if err := store.DB.QueryRowContext(ctx, `SELECT count(*) FROM t_auth_email_code WHERE user_id=$1 AND purpose='sensitive_notice' AND notice_detail LIKE '%' || $2 || '%'`, uid, phrase).Scan(&n); err != nil || n != count {
+		if err := store.DB.QueryRow(ctx, `SELECT count(*) FROM t_auth_email_code WHERE user_id=$1 AND purpose='sensitive_notice' AND notice_detail LIKE '%' || $2 || '%'`, uid, phrase).Scan(&n); err != nil || n != count {
 			t.Fatalf("user %d got %d notices for %q: %v", uid, n, phrase, err)
 		}
 	}
@@ -82,7 +82,7 @@ func TestSensitiveMailSummaryCountsCommittedWindow(t *testing.T) {
 	}
 	exec := func(q string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, q, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, q, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -97,26 +97,26 @@ func TestSensitiveMailSummaryCountsCommittedWindow(t *testing.T) {
 	}{ {"create", false}, {"delete", false}, {"update", true}, {"create", true}, {"update", false}, {"update", false}} {
 		exec(`INSERT INTO t_sensitive_operation(user_id,operation_kind,permission_related,created_at) VALUES (109,$1,$2,$3)`, event.kind, event.permission, now)
 	}
-    // Already processed events on both exact bounds verify [from,to): include
-    // the lower bound, exclude the upper bound, without shifting the pending endpoint.
-    exec(`INSERT INTO t_sensitive_operation(user_id,operation_kind,created_at,scan_id)
+	// Already processed events on both exact bounds verify [from,to): include
+	// the lower bound, exclude the upper bound, without shifting the pending endpoint.
+	exec(`INSERT INTO t_sensitive_operation(user_id,operation_kind,created_at,scan_id)
         VALUES (109,'other',$1,-1),(109,'other',$2,-1)`,
-        now+1-10*time.Minute.Milliseconds(), now+1)
-	tx, err := store.DB.BeginTx(ctx, nil)
+		now+1-10*time.Minute.Milliseconds(), now+1)
+	tx, err := store.DB.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO t_sensitive_operation(user_id,operation_kind,permission_related,created_at) VALUES (109,'delete',TRUE,$1)`, now); err != nil {
+	if _, err = tx.Exec(ctx, `INSERT INTO t_sensitive_operation(user_id,operation_kind,permission_related,created_at) VALUES (109,'delete',TRUE,$1)`, now); err != nil {
 		t.Fatal(err)
 	}
-	if err = tx.Rollback(); err != nil {
+	if err = tx.Rollback(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if err = codes.ScanSensitiveOperations(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var raw string
-	if err = store.DB.QueryRowContext(ctx, `SELECT notice_detail FROM t_auth_email_code WHERE user_id=109 AND purpose='sensitive_notice'`).Scan(&raw); err != nil {
+	if err = store.DB.QueryRow(ctx, `SELECT notice_detail FROM t_auth_email_code WHERE user_id=109 AND purpose='sensitive_notice'`).Scan(&raw); err != nil {
 		t.Fatal(err)
 	}
 	var counts map[string]int
@@ -134,14 +134,14 @@ func TestSensitiveMailSummaryCountsCommittedWindow(t *testing.T) {
 
 	// Payload changes must still be sealed, and a repeat scan must not enqueue another notice.
 	var signature string
-	if err = store.DB.QueryRowContext(ctx, `SELECT delivery_mac FROM t_auth_email_code WHERE user_id=109 AND purpose='sensitive_notice'`).Scan(&signature); err != nil || len(signature) != 64 {
+	if err = store.DB.QueryRow(ctx, `SELECT delivery_mac FROM t_auth_email_code WHERE user_id=109 AND purpose='sensitive_notice'`).Scan(&signature); err != nil || len(signature) != 64 {
 		t.Fatal("unsealed summary", err)
 	}
 	if err = codes.ScanSensitiveOperations(ctx); err != nil {
 		t.Fatal(err)
 	}
 	var n int
-	if err = store.DB.QueryRowContext(ctx, `SELECT count(*) FROM t_auth_email_code WHERE user_id=109 AND purpose='sensitive_notice'`).Scan(&n); err != nil || n != 1 {
+	if err = store.DB.QueryRow(ctx, `SELECT count(*) FROM t_auth_email_code WHERE user_id=109 AND purpose='sensitive_notice'`).Scan(&n); err != nil || n != 1 {
 		t.Fatal("duplicate notice", n, err)
 	}
 }

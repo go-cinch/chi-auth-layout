@@ -1,17 +1,19 @@
 package audit
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
 func TestDetailPayloadSelection(t *testing.T) {
 	m, mock := setup(t)
-	mock.ExpectQuery("SELECT id, header FROM t_audit_event WHERE .*kind").WithArgs("login", int64(7)).WillReturnRows(sqlmock.NewRows([]string{"id", "header"}).AddRow(7, []byte(`{"user_agent":"test"}`)))
+	mock.ExpectQuery("SELECT id, header FROM t_audit_event WHERE .*kind").WithArgs("login", int64(7)).WillReturnRows(pgxmock.NewRows([]string{"id", "header"}).AddRow(7, []byte(`{"user_agent":"test"}`)))
 	value, err := m.GetSelected(t.Context(), "login", 7, report.Fields{"header", "id"})
 	if err != nil {
 		t.Fatal(err)
@@ -31,11 +33,11 @@ func TestDetailPayloadSelection(t *testing.T) {
 	if _, err := m.GetSelected(t.Context(), "login", 0, report.Fields{"id"}); err == nil {
 		t.Fatal("bad id")
 	}
-	mock.ExpectQuery("SELECT id FROM t_audit_event").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT id FROM t_audit_event").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	if _, err := m.GetSelected(t.Context(), "login", 7, report.Fields{"id"}); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id FROM t_audit_event").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT id FROM t_audit_event").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.GetSelected(t.Context(), "login", 7, report.Fields{"id"}); err == nil {
 		t.Fatal("lost database failure")
 	}

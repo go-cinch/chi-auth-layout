@@ -2,13 +2,13 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
@@ -64,8 +64,8 @@ func (m *Module) ResetPassword(ctx context.Context, input PasswordResetInput) (*
 		var currentHash string
 		var version, count int64
 		var status int16
-		err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT password, credential_version, login_count, status FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&currentHash, &version, &count, &status)
-		if errors.Is(err, sql.ErrNoRows) {
+		err := m.store.SQL(ctx).QueryRow(ctx, `SELECT password, credential_version, login_count, status FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&currentHash, &version, &count, &status)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnauthorized
 		}
 		if err != nil {
@@ -90,7 +90,7 @@ func (m *Module) ResetPassword(ctx context.Context, input PasswordResetInput) (*
 			return fmt.Errorf("hash reset password: %w", err)
 		}
 		now := time.Now().UnixMilli()
-		_, err = m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user SET password = $1, credential_version = credential_version + 1, login_count = 1, last_logged_in_at = $2, wrong = 0, admin_password_reset_pending = FALSE, metadata = metadata - 'password_change_failures' - 'password_reset_skipped', updated_at = $2 WHERE id = $3 AND code = $4`, string(hash), now, identity.UserID, identity.Code)
+		_, err = m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET password = $1, credential_version = credential_version + 1, login_count = 1, last_logged_in_at = $2, wrong = 0, admin_password_reset_pending = FALSE, metadata = metadata - 'password_change_failures' - 'password_reset_skipped', updated_at = $2 WHERE id = $3 AND code = $4`, string(hash), now, identity.UserID, identity.Code)
 		if err != nil {
 			return fmt.Errorf("reset password: %w", err)
 		}

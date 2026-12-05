@@ -14,7 +14,7 @@ const historyBatchSize = 500
 // Each batch commits independently so cancellation/retries preserve progress.
 func (e *EmailCodes) CleanupHistory(ctx context.Context) error {
 	var now int64
-	if err := e.store.SQL(ctx).QueryRowContext(ctx,
+	if err := e.store.SQL(ctx).QueryRow(ctx,
 		`SELECT FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint`).Scan(&now); err != nil {
 		return fmt.Errorf("read history cleanup time: %w", err)
 	}
@@ -40,14 +40,11 @@ func (e *EmailCodes) CleanupHistory(ctx context.Context) error {
 	for _, table := range tables {
 		var total int64
 		for {
-			result, err := e.store.SQL(ctx).ExecContext(ctx, table.query, cutoff, historyBatchSize)
+			result, err := e.store.SQL(ctx).Exec(ctx, table.query, cutoff, historyBatchSize)
 			if err != nil {
 				return fmt.Errorf("clean history from %s: %w", table.name, err)
 			}
-			count, err := result.RowsAffected()
-			if err != nil {
-				return fmt.Errorf("count history removed from %s: %w", table.name, err)
-			}
+			count := result.RowsAffected()
 			total += count
 			if count < historyBatchSize {
 				break

@@ -8,12 +8,11 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/DATA-DOG/go-sqlmock"
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ end }}
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 
 	"{{ .Computed.module_name_final }}/internal/common/report"
@@ -45,7 +44,7 @@ func TestCatalogFieldSelectionAndEffectivePermissions(t *testing.T) {
 	if err != nil || value.ResourceCatalog.Resources == nil {
 		t.Fatal(value, err)
 	}
-	mock.ExpectQuery("SELECT id, word FROM t_action ORDER BY id").WillReturnRows(sqlmock.NewRows([]string{"id", "word"}).AddRow(4, "admin:read:system:user"))
+	mock.ExpectQuery("SELECT id, word FROM t_action ORDER BY id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "word"}).AddRow(4, "admin:read:system:user"))
 	value, err = m.Catalog(t.Context(), report.Fields{"defined_actions"})
 	if err != nil || value.DefinedActions == nil {
 		t.Fatal(value, err)
@@ -66,8 +65,8 @@ func TestCatalogFieldSelectionAndEffectivePermissions(t *testing.T) {
 	if calls != policy.calls {
 		t.Fatal("invalid requests loaded permissions")
 	}
-	policy.failure = sqlmock.ErrCancelled
-	if _, err := m.Effective(t.Context(), "admin", report.Fields{"btn"}); !errors.Is(err, sqlmock.ErrCancelled) {
+	policy.failure = pgconn.ErrConnClosed
+	if _, err := m.Effective(t.Context(), "admin", report.Fields{"btn"}); !errors.Is(err, pgconn.ErrConnClosed) {
 		t.Fatal(err)
 	}
 	policy.allowed = false
@@ -80,13 +79,9 @@ func TestCatalogHTTP(t *testing.T) {
 	m, _ := newTestModule(t)
 	policy := &catalogPolicy{actionPolicy: actionPolicy{allowed: true}}
 	m.SetPermissionAdministration(policy)
-{{ if eq .Computed.http_router_final "gin" }}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else }}
+
 	handler := m.HTTP()
-{{ end }}
+
 	for _, test := range []struct {
 		path   string
 		status int

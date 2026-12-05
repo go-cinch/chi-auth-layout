@@ -2,12 +2,13 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"net/http/httptest"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
@@ -29,7 +30,7 @@ func TestTOTPAuthenticatorOnlyAndInvalidation(t *testing.T) {
 		t.Fatal("stale identity accepted", err)
 	}
 	expectVerificationLock(mock, 1)
-	mock.ExpectQuery("SELECT secret_ciphertext").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT secret_ciphertext").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	mock.ExpectRollback()
 	if err := m.verification.consumeTOTP(ctx, identity, "123456"); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal(err)
@@ -80,7 +81,7 @@ func TestTOTPTestPreservesSensitiveGrantAndAudit(t *testing.T) {
 			code, _ := totpCode(secret, step)
 			expectVerificationLock(mock, 1)
 			expectTOTPFactor(t, m, mock, secret, -1)
-			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, sqlmock.AnyArg(), identity.UserID).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, pgxmock.AnyArg(), identity.UserID).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectCommit()
 			result, err := m.TestTOTP(auditCtx, " "+code+" ")
 			if err != nil || result == nil || !result.Verified {
@@ -151,7 +152,7 @@ func TestTOTPTestRejectsUnauthorizedAndUnavailableState(t *testing.T) {
 		t.Fatal("stale identity accepted", err)
 	}
 	expectVerificationLock(mock, 1)
-	mock.ExpectQuery("SELECT secret_ciphertext").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT secret_ciphertext").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	mock.ExpectRollback()
 	if _, err := m.TestTOTP(ctx, "123456"); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal("unbound account accepted", err)
@@ -233,11 +234,11 @@ func TestTOTPVerificationUsesBindingPeriod(t *testing.T) {
 			}
 			factor := func(lastStep int64) {
 				mock.ExpectQuery("SELECT secret_ciphertext, last_used_step, period_seconds").WithArgs(identity.UserID).
-					WillReturnRows(sqlmock.NewRows([]string{"secret", "step", "period_seconds"}).AddRow(sealed, lastStep, tc.stored))
+					WillReturnRows(pgxmock.NewRows([]string{"secret", "step", "period_seconds"}).AddRow(sealed, lastStep, tc.stored))
 			}
 			expectVerificationLock(mock, 1)
 			factor(step - 1)
-			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, sqlmock.AnyArg(), identity.UserID).WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, pgxmock.AnyArg(), identity.UserID).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectCommit()
 			if err := m.verification.consumeTOTP(ctx, identity, code); err != nil {
 				t.Fatal("stored period was ignored", err)
@@ -268,7 +269,7 @@ func TestTOTPVerificationRejectsInvalidStoredPeriod(t *testing.T) {
 		}
 		expectVerificationLock(mock, 1)
 		mock.ExpectQuery("SELECT secret_ciphertext, last_used_step, period_seconds").WithArgs(identity.UserID).
-			WillReturnRows(sqlmock.NewRows([]string{"secret", "step", "period_seconds"}).AddRow(sealed, 0, seconds))
+			WillReturnRows(pgxmock.NewRows([]string{"secret", "step", "period_seconds"}).AddRow(sealed, 0, seconds))
 		mock.ExpectRollback()
 		if err := m.verification.consumeTOTP(ctx, identity, "123456"); !errors.Is(err, ErrVerificationInvalid) {
 			t.Fatal("invalid binding period accepted", seconds, err)
@@ -287,7 +288,7 @@ func TestTOTPDebugPreservesFactorChecksAndRateLimits(t *testing.T) {
 	for range 2 {
 		expectVerificationLock(mock, 1)
 		expectTOTPFactor(t, m, mock, secret, step)
-		mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, sqlmock.AnyArg(), identity.UserID).WillReturnResult(sqlmock.NewResult(0, 1))
+		mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, pgxmock.AnyArg(), identity.UserID).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 		mock.ExpectCommit()
 		if result, err := m.TestTOTP(ctx, "999999"); err != nil || !result.Verified {
 			t.Fatal("debug code must be reusable", err)
@@ -305,7 +306,7 @@ func TestTOTPDebugPreservesFactorChecksAndRateLimits(t *testing.T) {
 		t.Fatal("stale identity accepted", err)
 	}
 	expectVerificationLock(mock, 1)
-	mock.ExpectQuery("SELECT secret_ciphertext").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT secret_ciphertext").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	mock.ExpectRollback()
 	if _, err := m.TestTOTP(ctx, "999999"); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal("missing factor accepted", err)

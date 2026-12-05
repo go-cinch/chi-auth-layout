@@ -96,14 +96,15 @@ func (m *Module) client() (*mail.Client, error) {
 
 // TestReady excludes debug mode: test sends must never report simulated delivery.
 func (m *Module) TestReady() bool { return m.Ready() && !m.config.Debug }
+
 func (m *Module) SimulatesDelivery() bool { return m.Ready() && m.config.Debug }
 
 func (m *Module) SendHTML(ctx context.Context, recipient, subject, plain, html string) error {
-    return m.send(ctx, recipient, subject, plain, html)
+	return m.send(ctx, recipient, subject, plain, html)
 }
 
 func (m *Module) Send(ctx context.Context, recipient, subject, body string) error {
-    return m.send(ctx, recipient, subject, body, "")
+	return m.send(ctx, recipient, subject, body, "")
 }
 
 func (m *Module) send(ctx context.Context, recipient, subject, body, html string) error {
@@ -122,7 +123,9 @@ func (m *Module) send(ctx context.Context, recipient, subject, body, html string
 	}
 	message.Subject(subject)
 	message.SetBodyString(mail.TypeTextPlain, body)
-    if html != "" { message.AddAlternativeString(mail.TypeTextHTML, html) }
+	if html != "" {
+		message.AddAlternativeString(mail.TypeTextHTML, html)
+	}
 	message.SetMessageID()
 	message.SetDate()
 	client, err := m.client()

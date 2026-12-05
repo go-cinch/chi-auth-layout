@@ -2,10 +2,11 @@ package auth
 
 import (
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"net/url"
 	"testing"
 	"time"
+
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -22,7 +23,7 @@ func TestTOTPEnrollmentConfirmsAndRotatesCredentials(t *testing.T) {
 			m.verification.config.TOTPPeriod = time.Minute
 			m.verification.config.TOTPEnrollmentTTL = 90 * time.Second
 			started := time.Now()
-			mock.ExpectQuery("SELECT password FROM").WithArgs(int64(3), int64(1)).WillReturnRows(sqlmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
+			mock.ExpectQuery("SELECT password FROM").WithArgs(int64(3), int64(1)).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
 			expectTOTPBound(mock, false)
 			setup, err := m.BeginTOTPEnrollment(ctx, "pass")
 			if err != nil {
@@ -50,12 +51,12 @@ func TestTOTPEnrollmentConfirmsAndRotatesCredentials(t *testing.T) {
 			}
 			expectVerificationLock(mock, 1)
 			expectTOTPBound(mock, false)
-			mock.ExpectExec("INSERT INTO t_user_totp").WithArgs(identity.UserID, sqlmock.AnyArg(), sqlmock.AnyArg(), int64(60)).WillReturnResult(sqlmock.NewResult(1, 1))
-			mock.ExpectExec("DELETE FROM t_user_recovery_code").WillReturnResult(sqlmock.NewResult(0, 0))
+			mock.ExpectExec("INSERT INTO t_user_totp").WithArgs(identity.UserID, pgxmock.AnyArg(), pgxmock.AnyArg(), int64(60)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			mock.ExpectExec("DELETE FROM t_user_recovery_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 			for range 10 {
-				mock.ExpectExec("INSERT INTO t_user_recovery_code").WillReturnResult(sqlmock.NewResult(1, 1))
+				mock.ExpectExec("INSERT INTO t_user_recovery_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			}
-			mock.ExpectExec("UPDATE t_user SET credential_version").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("UPDATE t_user SET credential_version").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			mock.ExpectCommit()
 			result, err := m.ConfirmTOTPEnrollment(ctx, code)
 			if err != nil {
@@ -112,7 +113,7 @@ func TestTOTPEnrollmentPolicyAndUnavailableStore(t *testing.T) {
 func TestTOTPLoginEnrollmentGrantIsolation(t *testing.T) {
 	m, mock, ctx, identity, state := newVerificationTest(t)
 	expectPassword := func() {
-		mock.ExpectQuery("SELECT password FROM").WithArgs(identity.UserID, identity.CredentialVersion).WillReturnRows(sqlmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
+		mock.ExpectQuery("SELECT password FROM").WithArgs(identity.UserID, identity.CredentialVersion).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
 	}
 	expectPassword()
 	if _, err := m.BeginTOTPEnrollment(ctx, ""); !errors.Is(err, ErrIncorrectPassword) {

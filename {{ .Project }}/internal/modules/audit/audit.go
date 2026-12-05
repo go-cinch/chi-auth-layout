@@ -175,7 +175,7 @@ func (m *Module) insertEvent(ctx context.Context, event auditctx.Event, delivery
 			" ON CONFLICT (delivery_id,kind) WHERE delivery_id IS NOT NULL DO NOTHING"
 		args = append(args, deliveryID)
 	}
-	_, err := m.store.SQL(ctx).ExecContext(ctx, query, args...)
+	_, err := m.store.SQL(ctx).Exec(ctx, query, args...)
 	return err
 }
 
@@ -313,7 +313,7 @@ func (m *Module) List(ctx context.Context, f Filter) (*Page, error) {
 		return result, nil
 	}
 	clause, args := where(f)
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM t_audit_event"+clause, args...).Scan(&result.Total); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_audit_event"+clause, args...).Scan(&result.Total); err != nil {
 		return nil, err
 	}
 	args = append(args, s, int64(p-1)*int64(s))
@@ -335,7 +335,7 @@ func (m *Module) Options(ctx context.Context, f Filter) ([]string, error) {
 		return nil, err
 	}
 	clause, args := where(f)
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, "SELECT DISTINCT username FROM t_audit_event"+clause+" AND username <> '' ORDER BY username LIMIT 10", args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, "SELECT DISTINCT username FROM t_audit_event"+clause+" AND username <> '' ORDER BY username LIMIT 10", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -360,7 +360,7 @@ func (m *Module) Export(ctx context.Context, f Filter) ([]Event, error) {
 	args = append(args, m.settings.ExportMaxRows+1)
 	var sample Event
 	projection := listProjection(&sample, nil)
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, projection.SQL("t_audit_event")+clause+order(f)+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, projection.SQL("t_audit_event")+clause+order(f)+fmt.Sprintf(" LIMIT $%d", len(args)), args...)
 	if err != nil {
 		return nil, err
 	}

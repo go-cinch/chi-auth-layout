@@ -2,20 +2,21 @@ package report
 
 import (
 	"context"
-	"database/sql"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Querier executes the selected projection using a database or transaction.
 // Consumers need no connection management or mutation methods.
 type Querier interface {
-	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	Query(context.Context, string, ...any) (pgx.Rows, error)
 }
 
 // ReadRecords executes only the server-owned projections selected by the caller.
 func ReadRecords[T any](ctx context.Context, executor Querier, fields Fields, build func(*T, Fields) Projection, suffix string, args ...any) ([]T, error) {
 	var sample T
 	projection := build(&sample, fields)
-	rows, err := executor.QueryContext(ctx, projection.SQL("")+suffix, args...)
+	rows, err := executor.Query(ctx, projection.SQL("")+suffix, args...)
 	if err != nil {
 		return nil, err
 	}

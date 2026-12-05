@@ -177,8 +177,10 @@ func TestDSNCredentialsInQueriesAndOptions(t *testing.T) {
 }
 
 func TestVerificationHeadersAreAlwaysRedacted(t *testing.T) {
- policy := New()
- for _, key := range []string{"X-TOTP-Code", "X-Recovery-Code", "X-MFA-Ticket", "X-Step-Up-Challenge", "X-Step-Up-Credential"} {
-  if !policy.IsSensitive(key) { t.Errorf("verification credential %s is not redacted", key) }
- }
+	policy := New()
+	for _, key := range []string{"X-TOTP-Code", "X-Recovery-Code", "X-MFA-Ticket", "X-Step-Up-Challenge", "X-Step-Up-Credential"} {
+		if !policy.IsSensitive(key) {
+			t.Errorf("verification credential %s is not redacted", key)
+		}
+	}
 }

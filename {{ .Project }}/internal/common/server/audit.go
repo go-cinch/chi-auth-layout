@@ -2,20 +2,16 @@ package server
 
 import (
 	"context"
-"{{ .Computed.module_name_final }}/internal/common/config"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
+	"{{ .Computed.module_name_final }}/internal/common/config"
 
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/redact"
 	"{{ .Computed.module_name_final }}/internal/modules"
-{{ if eq .Computed.http_router_final "gin" }}
-
-	"github.com/gin-gonic/gin"
-{{ end }}
 )
 
 func auditRecorder(mounted []modules.Module) modules.HTTPAuditRecorder {
@@ -58,50 +54,6 @@ func finishAudit(recorder modules.HTTPAuditRecorder, r *http.Request, s *auditct
 	}
 }
 
-{{ if eq .Computed.http_router_final "gin" }}
-type auditWriter struct {
-	gin.ResponseWriter
-	buffer *auditBuffer
-}
-
-func (w *auditWriter) Write(p []byte) (int, error) {
-	n, err := w.ResponseWriter.Write(p)
-	_, _ = w.buffer.Write(p[:n])
-	return n, err
-}
-
-func (w *auditWriter) WriteString(s string) (int, error) { return w.Write([]byte(s)) }
-
-func Audit(recorder modules.HTTPAuditRecorder, policy redact.Policy, settings config.AuditConfig) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if recorder == nil {
-			c.Next()
-			return
-		}
-		target := recorder.AuditTarget(c.Request.Method, c.Request.URL.Path)
-		if target.Kind == "" {
-			c.Next()
-			return
-		}
-		start := time.Now()
-		requestHeader := auditHeaders(c.Request, policy, settings.PayloadLimit)
-		ctx, state := auditctx.WithState(c.Request.Context())
-		c.Request = c.Request.WithContext(ctx)
-		request, response := &auditBuffer{limit: settings.PayloadLimit}, &auditBuffer{limit: settings.PayloadLimit}
-		if target.Kind == "operation" && !target.OmitPayload {
-			if c.Request.Body != nil && !auditFile(c.Request.Header) {
-				c.Request.Body = &auditBody{ReadCloser: c.Request.Body, buffer: request}
-
-			}
-
-			c.Writer = &auditWriter{ResponseWriter: c.Writer, buffer: response}
-		}
-		c.Next()
-		finishAudit(recorder, c.Request, state, target, c.Writer.Status(), start, c.Writer.Header(), request, response, policy, requestHeader, settings)
-
-	}
-}
-{{ else }}
 func Audit(recorder modules.HTTPAuditRecorder, policy redact.Policy, settings config.AuditConfig) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -134,4 +86,3 @@ func Audit(recorder modules.HTTPAuditRecorder, policy redact.Policy, settings co
 
 	}
 }
-{{ end }}

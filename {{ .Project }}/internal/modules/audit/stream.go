@@ -10,7 +10,13 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+{{- if .Computed.enable_trace_final }}
+	"go.opentelemetry.io/otel/attribute"
+{{- end }}
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
+{{- if .Computed.enable_trace_final }}
+	"{{ .Computed.module_name_final }}/internal/common/tracing"
+{{- end }}
 	"{{ .Computed.module_name_final }}/internal/infra/rds"
 )
 
@@ -48,14 +54,33 @@ func decodeDelivery(fields map[string]any) (auditctx.Event, string, error) {
 	return event, id, nil
 }
 
-func (m *Module) persistDelivery(ctx context.Context, fields map[string]any) error {
+func (m *Module) persistDelivery(ctx context.Context, fields map[string]any) (err error) {
 	event, id, err := decodeDelivery(fields)
 	if err != nil {
 		return err
 	}
+{{- if .Computed.enable_trace_final }}
+	attrs := make([]attribute.KeyValue, 0, 4)
+	attrs = append(attrs,
+		attribute.String("messaging.system", "redis_stream"),
+		attribute.String("messaging.destination.name", m.settings.Stream),
+		attribute.String("audit.kind", event.Kind),
+	)
+	if event.TraceID != "" {
+		attrs = append(attrs, attribute.String("audit.trace_id", event.TraceID))
+	}
+	ctx, endTrace := tracing.StartConsumer(ctx, "audit.persist_delivery", attrs...)
+	defer func() {
+		if ctx.Err() != nil {
+			endTrace(nil)
+			return
+		}
+		endTrace(err)
+	}()
+{{- end }}
 	const retries = 3
 	for attempt := 0; attempt <= retries; attempt++ {
-		if attempt > 0 && !waitStream(ctx, (100*time.Millisecond) << (attempt-1)) {
+		if attempt > 0 && !waitStream(ctx, (100*time.Millisecond)<<(attempt-1)) {
 			return ctx.Err()
 		}
 		txCtx, cancel := context.WithTimeout(ctx, m.settings.RecordTimeout)

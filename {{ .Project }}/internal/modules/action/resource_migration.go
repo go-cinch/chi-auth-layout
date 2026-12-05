@@ -37,7 +37,7 @@ func (m *Module) ReconcileResourcePermissions(ctx context.Context, before, after
 		config      []byte
 	}
 	changes := []change{}
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, `SELECT id, word, action_group, config FROM t_action ORDER BY id FOR UPDATE`)
+	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT id, word, action_group, config FROM t_action ORDER BY id FOR UPDATE`)
 	if err != nil {
 		return false, err
 	}
@@ -59,14 +59,12 @@ func (m *Module) ReconcileResourcePermissions(ctx context.Context, before, after
 			changes = append(changes, current)
 		}
 	}
+	rows.Close()
 	if err := rows.Err(); err != nil {
 		return false, err
 	}
-	if err := rows.Close(); err != nil {
-		return false, err
-	}
 	for _, current := range changes {
-		if _, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_action SET word = $1, action_group = $2, config = $3::jsonb, updated_at = $4 WHERE id = $5`, current.word, current.group, string(current.config), time.Now().UnixMilli(), current.id); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET word = $1, action_group = $2, config = $3::jsonb, updated_at = $4 WHERE id = $5`, current.word, current.group, string(current.config), time.Now().UnixMilli(), current.id); err != nil {
 			return false, mapWriteError(err)
 		}
 	}

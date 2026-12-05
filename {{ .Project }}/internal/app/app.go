@@ -96,6 +96,9 @@ func New(ctx context.Context, confPath string) (*Application, error) {
 	}
 
 	if err := cfg.ValidateServer(); err != nil { return nil, err }
+	if err := cfg.ValidateTesting(); err != nil {
+		return nil, err
+	}
 
 	authPath, err := config.NormalizeHTTPPath(cfg.Auth.Path)
 	if err != nil {

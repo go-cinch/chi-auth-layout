@@ -2,14 +2,16 @@ package mailtemplate
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -39,7 +41,7 @@ func TestSendEditorSnapshot(t *testing.T) {
 	m, mock := testModule(t)
 	sender := &testSender{ready: true}
 	m.SetTestSender(sender)
-	mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WillReturnRows(recordRow(true, 1, 0, true))
+	mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 1, 0, true))
 	expectRecipient(mock, "test@example.com")
 	input := testInput()
 	input.Content.Subject = "Unsaved"
@@ -50,7 +52,7 @@ func TestSendEditorSnapshot(t *testing.T) {
 	if sender.calls != 1 || sender.subject != "Unsaved" || sender.recipient != "test@example.com" || sender.plain != "Code: edited <value>" || !strings.Contains(sender.html, "edited &lt;value&gt;") {
 		t.Fatal("snapshot or explicit parameters lost")
 	}
-	// sqlmock expects only a read: sending must never save or publish the template.
+	// pgxmock expects only a read: sending must never save or publish the template.
 }
 
 func TestSendValidationAndFailures(t *testing.T) {
@@ -73,9 +75,9 @@ func TestSendValidationAndFailures(t *testing.T) {
 			t.Fatal("invalid send accepted", err)
 		}
 	}
-	for _, failure := range []error{sql.ErrNoRows, sql.ErrConnDone} {
+	for _, failure := range []error{pgx.ErrNoRows, pgconn.ErrConnClosed} {
 		m, mock := testModule(t)
-		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WillReturnError(failure)
+		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(anySQLArgs{}).WillReturnError(failure)
 		if err := m.TestSend(testRequest(t, httptest.NewRequest("POST", "/", nil)).Context(), 1, testInput()); err == nil {
 			t.Fatal("database error ignored")
 		}
@@ -85,7 +87,7 @@ func TestSendValidationAndFailures(t *testing.T) {
 		if sender != nil {
 			m.SetTestSender(sender)
 		}
-		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WillReturnRows(recordRow(true, 1, 0, true))
+		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 1, 0, true))
 		expectRecipient(mock, "test@example.com")
 		if err := m.TestSend(testRequest(t, httptest.NewRequest("POST", "/", nil)).Context(), 1, testInput()); err == nil {
 			t.Fatal("delivery error ignored")
@@ -111,8 +113,8 @@ func testRequest(t *testing.T, request *http.Request) *http.Request {
 	return request
 }
 
-func expectRecipient(mock sqlmock.Sqlmock, address string) {
-	mock.ExpectQuery("SELECT COALESCE\\(CASE WHEN email_verified_at IS NOT NULL THEN email END, ''\\) FROM t_user WHERE id=\\$1 AND credential_version=\\$2").WithArgs(int64(7), int64(3)).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(address))
+func expectRecipient(mock pgxmock.PgxPoolIface, address string) {
+	mock.ExpectQuery("SELECT COALESCE\\(CASE WHEN email_verified_at IS NOT NULL THEN email END, ''\\) FROM t_user WHERE id=\\$1 AND credential_version=\\$2").WithArgs(int64(7), int64(3)).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(address))
 }
 
 func TestSendRequiresCurrentVerifiedAccountEmail(t *testing.T) {
@@ -120,18 +122,18 @@ func TestSendRequiresCurrentVerifiedAccountEmail(t *testing.T) {
 		m, mock := testModule(t)
 		sender := &testSender{ready: true}
 		m.SetTestSender(sender)
-		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WillReturnRows(recordRow(true, 1, 0, true))
+		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 1, 0, true))
 		expectRecipient(mock, address)
 		err := m.TestSend(testRequest(t, httptest.NewRequest("POST", "/", nil)).Context(), 1, testInput())
 		if !errors.Is(err, ErrEmailRequired) || sender.calls != 0 {
 			t.Fatalf("unbound account sent email: %v", err)
 		}
 	}
-	for _, failure := range []error{sql.ErrNoRows, sql.ErrConnDone} {
+	for _, failure := range []error{pgx.ErrNoRows, pgconn.ErrConnClosed} {
 		m, mock := testModule(t)
 		sender := &testSender{ready: true}
 		m.SetTestSender(sender)
-		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WillReturnRows(recordRow(true, 1, 0, true))
+		mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 1, 0, true))
 		mock.ExpectQuery("SELECT COALESCE").WithArgs(int64(7), int64(3)).WillReturnError(failure)
 		err := m.TestSend(testRequest(t, httptest.NewRequest("POST", "/", nil)).Context(), 1, testInput())
 		if err == nil || sender.calls != 0 {

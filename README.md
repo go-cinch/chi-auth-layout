@@ -1,8 +1,7 @@
 # Go-Cinch Auth Layout
 
-A Go authentication service scaffold with PostgreSQL, built on `net/http`, with
-[`go-chi/chi`](https://github.com/go-chi/chi) (default) or
-[`gin-gonic/gin`](https://github.com/gin-gonic/gin).
+A Go authentication service scaffold with PostgreSQL, built on `net/http` and
+[`go-chi/chi`](https://github.com/go-chi/chi).
 
 Every generated project includes authentication, PostgreSQL support, embedded
 migrations and the auth, user, role, action, usergroup, dictionary and msg
@@ -17,9 +16,20 @@ an explicit empty override; business module paths such as `/user` stay unchanged
 OpenAPI generation resolves the same YAML and environment value.
 
 The `full` preset enables gRPC, Redis, tracing support and health checks. These
-remain optional, and the HTTP router can be chi or Gin.
+remain optional.
 TOTP defaults to enabled when Redis support is included. Generating without Redis
 also sets `auth.totp.enabled` to `false` in `conf/auth.yml`.
+
+Stored TOTP secrets and verification state are encrypted with
+`auth.verification.encryptionKey`, a random base64 32-byte key generated per
+project and independent of `auth.session.jwt.key`; rotating the JWT key no
+longer affects enrolled authenticators. In production, mount the key via
+`auth.verification.encryptionKeyFile` (takes precedence) or
+`SERVICE_AUTH_VERIFICATION_ENCRYPTIONKEY`.
+
+`auth.testing.*` switches (fixed email/TOTP codes, the email queue endpoint and
+captcha skips) only work when `server.env` is `dev`; startup fails if any is
+enabled in another environment.
 
 ## Generate with Make
 
@@ -35,21 +45,10 @@ make full PROJECT=my-service
 The HTTP port defaults to `8080`. Set `HTTP_PORT` in Make or `http_port` in Scaffold
 to choose another port.
 
-The router defaults to chi. Select Gin with:
-
-```bash
-make full PROJECT=my-service HTTP_ROUTER=gin
-```
-
-`HTTP_ROUTER` accepts only `chi` or `gin`. Router selection happens at generation
-time; generated projects contain only the chosen router implementation and dependency.
-Omitting `HTTP_ROUTER` is equivalent to `HTTP_ROUTER=chi`.
-
 Set `ENABLE_GRPC=false` to omit gRPC support:
 
 ```bash
 make full PROJECT=my-service ENABLE_GRPC=false
-make full PROJECT=my-service HTTP_ROUTER=gin ENABLE_GRPC=false
 ```
 
 This removes RPC adapters, clients, configuration, Proto generation and debug tools.
@@ -93,7 +92,7 @@ make local
 This deletes the entire `../demos/auth` directory and generates fresh source for
 the `auth` project on the selected HTTP port, removing obsolete packages and other local
 files. It also works when the demo does not exist yet.
-`HTTP_ROUTER`, `HTTP_PORT`, `ENABLE_GRPC` and `ONLY_SUPER` select the same options as `make full`.
+`HTTP_PORT`, `ENABLE_GRPC` and `ONLY_SUPER` select the same options as `make full`.
 The [local debug script](scripts/local-debug.sh) supplies the separate workspace-specific ports
 when generating Auth and a selected PC demo together.
 
@@ -109,7 +108,8 @@ make local DELETE_OLD_SQL=true
 ```
 
 `DELETE_OLD_CREDENTIALS=false` is a separate default: both SQL modes preserve
-`auth.session.jwt.key`, `auth.session.jwt.issuer`, `auth.verification.encryptionKeyFile`,
+`auth.session.jwt.key`, `auth.session.jwt.issuer`, `auth.verification.encryptionKey`,
+`auth.verification.encryptionKeyFile`,
 `auth.totp.period`, `auth.challengeEncryption.privateKeyFile` and
 `auth.challengeEncryption.keyId`. Existing values, including explicitly empty
 paths, override the generated defaults; other fields receive the current template
@@ -124,8 +124,8 @@ Explicitly discard the old credential settings and use newly generated defaults:
 make local DELETE_OLD_CREDENTIALS=true
 ```
 
-This rotates the JWT key and can make existing TOTP authenticators unusable; it does not
-reset the database. Retained factors require their original encryption key,
+This rotates the JWT key and the MFA encryption key, which makes existing TOTP
+authenticators unusable; it does not reset the database. Retained factors require their original encryption key,
 or an explicit migration/reset. The schema stores each binding's TOTP period;
 `auth.totp.period` now only controls new enrollments (default `30s`). If generation or the final rebuild fails, the
 previous SQL, authentication configuration, local key files and binary are restored
@@ -138,7 +138,7 @@ existing database may need migration reconciliation before the service starts.
 
 The **Sync Auth to Demos** workflow calls this same `make local` target.
 Push-triggered runs use the Makefile defaults. Manual runs can override
-`DELETE_OLD_SQL`, `HTTP_ROUTER`, `ENABLE_GRPC` and `ONLY_SUPER`; selecting `default` leaves
+`DELETE_OLD_SQL`, `ENABLE_GRPC` and `ONLY_SUPER`; selecting `default` leaves
 the corresponding Makefile setting in control.
 
 ## Generate with Scaffold
@@ -152,7 +152,6 @@ scaffold new https://github.com/go-cinch/chi-auth-layout \
   Project=my-service
 ```
 
-Pass `http_router=gin` to `scaffold new` to select Gin, or choose it interactively.
 Pass `enable_grpc=false` to omit gRPC with `scaffold new`.
 Interactive generation can also adjust the HTTP port, timeout, Redis, tracing
 and health checks. PostgreSQL and the business modules are always included,
@@ -207,8 +206,10 @@ sender domain, so it stays empty.
 
 Other brand-dependent values already use `BRAND_NAME`: the sender display name,
 TOTP account label, login copy, copyright company name, and mail-template
-HTML/text branding. The mail templates still embed the default logo image;
-replace that image separately for a custom visual identity. The trusted email
+HTML/text branding. Set `EMAIL_LOGO_URL` (Scaffold: `email_logo_url`) to replace
+the mail-template logo URL with any `http(s)://` URL or `data:image/*;base64,...`
+URI (defaults to `https://vben-antd-vue3-admin.go-cinch.top/logo.png`,
+independent of `BRAND_DOMAIN`). The trusted email
 unlink/audit URLs remain explicit `email_unlink_url`/`email_audit_url` inputs
 because their frontend origin, route and hash mode depend on the deployment.
 `make local` keeps its explicit local frontend URL defaults.
@@ -238,30 +239,17 @@ change; configuration values are loaded at startup.
 HTTP modules implement `modules.HTTPModule`; gRPC modules implement
 `modules.GRPCModule`. Each provides a `New` constructor and a compile-time
 interface assertion. `make gen` generates configuration, Proto bindings, module
-registrations and OpenAPI. Build, test, lint and run targets invoke it automatically.
+registrations and OpenAPI; `make codegen` runs the compile-time generators
+automatically before `build`, `test`, `lint` and `run`.
 
 ## Module Routing
 
-Chi modules expose `HTTP() http.Handler` and construct a chi subrouter. Gin
-modules implement `HTTP(r *gin.RouterGroup)` and register relative routes on the
-provided group. The application creates one engine and adds the `Name()` prefix.
-Business resource paths use singular nouns: the `user` module returns `/user`
-from `Name()`, including for collection routes.
-Business operations continue to accept `context.Context`; Gin handlers pass
-`c.Request.Context()` and use the shared JSON helpers with `c.Writer`.
+Modules expose `HTTP() http.Handler` and construct a chi subrouter. The
+application mounts each module under the `Name()` prefix. Business resource
+paths use singular nouns: the `user` module returns `/user` from `Name()`,
+including for collection routes.
 
-Gin uses explicit logging, tracing, recovery and timeout middleware, JSON 404/405
-responses, and disables automatic trailing-slash redirects. `/docs` explicitly
-redirects to `/docs/`. Request timeouts cancel the context; handlers must observe
-cancellation. Set `GIN_MODE=release` when running a Gin service in production. Gin startup diagnostics use the existing slog JSON logger: route registrations are INFO, warnings are WARN, other debug messages are DEBUG, and internal errors are ERROR. `log.level` filters these records; release mode retains Gin's suppression of debug startup output.
-
-OpenAPI generation supports literal chi routes, inline `Route`/`Group` callbacks,
-Gin `Group` prefixes and native handlers. Gin `:id` and `*filepath` become OpenAPI
-path parameters. Use literal route paths and register routes directly inside the
-module's `HTTP` method (including inline groups); dynamic paths and registration
-in separate helper functions are not inferred. Gin route middleware is skipped
-when finding the final handler. Shared JSON helpers and native Gin JSON/status
-responses are recognized. Regenerate with `make api`; do not edit generated files.
+OpenAPI generation is driven by `make docs` (also invoked by `make api` and `make gen`), which discovers routes via `chi.Walk`, analyzes handler inputs/outputs without code annotations, and merges runtime traffic and `DecodeJSON`/`WriteJSON` Go types captured under `-tags=docsrecord` into `internal/docs/openapi.yaml`. Do not edit generated files directly.
 
 ## Validate the Layout
 
@@ -269,10 +257,10 @@ responses are recognized. Regenerate with `make api`; do not edit generated file
 make test
 ```
 
-This validates both routers with the full preset and with optional features
-disabled, both seed modes, generation without a preset, post-generation hooks, invalid selectors
-and dependency isolation. Every combination must retain auth, PostgreSQL,
-business modules, migrations and the root font license.
+This validates the full preset and optional features disabled, both seed modes,
+generation without a preset, post-generation hooks, invalid selectors and
+dependency isolation. Every combination must retain auth, PostgreSQL, business
+modules, migrations and the root font license.
 
 ## Environment Overrides
 

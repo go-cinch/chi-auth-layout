@@ -26,7 +26,11 @@ if [ -d './internal/infra/db/migrations' ]; then
 fi
 
 printf '\nGenerating typed configuration...\n'
-make gen
+if [ "${SCAFFOLD_SKIP_TESTS:-false}" = 'true' ]; then
+  DOCS_SKIP_TRAFFIC=true make gen
+else
+  make gen
+fi
 
 printf '\nFormatting generated project...\n'
 gofmt -w .

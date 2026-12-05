@@ -88,6 +88,7 @@ auth:
       key: "generated-test-key"
       issuer: generated
   verification:
+    encryptionKey: "generated-encryption-key"
     encryptionKeyFile: ""
   totp:
     period: 1m
@@ -379,3 +380,21 @@ PY
   fi
   printf 'PASS legacy verification configuration preserves key material (%s)\n' "$mode"
 done
+
+
+setup_case dedicated-encryption
+cat > "$auth_config" <<'YAML'
+auth:
+  session:
+    jwt:
+      key: "original-test-key"
+      issuer: old
+  verification:
+    encryptionKey: "original-encryption-key"
+    encryptionKeyFile: ""
+YAML
+run_local DELETE_OLD_SQL=true
+rg -q 'encryptionKey: "original-encryption-key"' "$auth_config"
+run_local DELETE_OLD_SQL=true DELETE_OLD_CREDENTIALS=true
+rg -q 'encryptionKey: "generated-encryption-key"' "$auth_config"
+printf 'PASS dedicated MFA key is preserved unless credentials are replaced\n'

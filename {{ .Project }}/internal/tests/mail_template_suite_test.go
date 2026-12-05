@@ -30,7 +30,7 @@ func TestApprovedMailSuiteContractsPostgres(t *testing.T) {
 	placeholder := regexp.MustCompile(`\x7b\x7b\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\x7d\x7d`)
 	for id, expected := range contracts {
 		var pk int64
-		if err := store.DB.QueryRowContext(t.Context(), "SELECT id FROM t_mail_template WHERE template_id=$1", id).Scan(&pk); err != nil {
+		if err := store.DB.QueryRow(t.Context(), "SELECT id FROM t_mail_template WHERE template_id=$1", id).Scan(&pk); err != nil {
 			t.Fatal(err)
 		}
 		record, err := module.Get(t.Context(), pk)
@@ -97,14 +97,14 @@ func TestMailTemplateBaselinePublicationAndRestart(t *testing.T) {
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	var templates, versions, initial int
-	err := store.DB.QueryRowContext(ctx, `SELECT
+	err := store.DB.QueryRow(ctx, `SELECT
         (SELECT count(*) FROM t_mail_template),
         (SELECT count(*) FROM t_mail_template_version),
         (SELECT count(*) FROM t_mail_template_version WHERE version=1 AND published_by=0)`).Scan(&templates, &versions, &initial)
 	if err != nil || templates != 9 || versions != 9 || initial != 9 {
 		t.Fatal("expected nine initial publications", templates, versions, initial, err)
 	}
-	if _, err := store.DB.ExecContext(ctx, `UPDATE t_mail_template SET name='Keep draft',has_draft=TRUE,revision=2 WHERE template_id='auth.sign_in_code'`); err != nil {
+	if _, err := store.DB.Exec(ctx, `UPDATE t_mail_template SET name='Keep draft',has_draft=TRUE,revision=2 WHERE template_id='auth.sign_in_code'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := db.MigrateUp(ctx, store.DB); err != nil {
@@ -113,13 +113,13 @@ func TestMailTemplateBaselinePublicationAndRestart(t *testing.T) {
 	var name string
 	var draft bool
 	var version, revision int
-	if err := store.DB.QueryRowContext(ctx, `SELECT name,has_draft,published_version,revision FROM t_mail_template WHERE template_id='auth.sign_in_code'`).Scan(&name, &draft, &version, &revision); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT name,has_draft,published_version,revision FROM t_mail_template WHERE template_id='auth.sign_in_code'`).Scan(&name, &draft, &version, &revision); err != nil {
 		t.Fatal(err)
 	}
 	if name != "Keep draft" || !draft || version != 1 || revision != 2 {
 		t.Fatal("restart overwrote a saved draft")
 	}
-	if err := store.DB.QueryRowContext(ctx, `SELECT count(*) FROM t_mail_template_version`).Scan(&versions); err != nil || versions != 9 {
+	if err := store.DB.QueryRow(ctx, `SELECT count(*) FROM t_mail_template_version`).Scan(&versions); err != nil || versions != 9 {
 		t.Fatal("restart created seed publications", versions, err)
 	}
 }

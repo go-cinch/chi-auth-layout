@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
@@ -96,8 +96,8 @@ func (m *Module) unlinkAccount(ctx context.Context, identity authn.Identity, loc
 	if lock {
 		query += " FOR NO KEY UPDATE OF u"
 	}
-	err := m.store.SQL(ctx).QueryRowContext(ctx, query, identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive).Scan(&a.email, &a.fallback)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive).Scan(&a.email, &a.fallback)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return a, ErrUnauthorized
 	}
 	return a, err
@@ -121,8 +121,8 @@ func (m *Module) emailUnlinkStatus(ctx context.Context, identity authn.Identity,
 	if err != nil {
 		return nil, err
 	}
-	err = e.store.SQL(ctx).QueryRowContext(ctx, `SELECT verification_id,expired_at FROM t_auth_email_code WHERE user_id=$1 AND credential_version=$2 AND recipient=$3 AND purpose='unlink' AND NOT consumed AND expired_at>$4 ORDER BY created_at DESC LIMIT 1`, identity.UserID, identity.CredentialVersion, a.email, state.ServerTime).Scan(&state.VerificationID, &state.ExpiredAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	err = e.store.SQL(ctx).QueryRow(ctx, `SELECT verification_id,expired_at FROM t_auth_email_code WHERE user_id=$1 AND credential_version=$2 AND recipient=$3 AND purpose='unlink' AND NOT consumed AND expired_at>$4 ORDER BY created_at DESC LIMIT 1`, identity.UserID, identity.CredentialVersion, a.email, state.ServerTime).Scan(&state.VerificationID, &state.ExpiredAt)
+	if errors.Is(err, pgx.ErrNoRows) {
 		err = nil
 	}
 	return state, err
@@ -170,7 +170,7 @@ func (m *Module) verifyUnlinkProof(ctx context.Context, identity authn.Identity,
 				return ErrUnlinkThrottled
 			}
 			var hash string
-			if err := m.store.SQL(tx).QueryRowContext(tx, `SELECT password FROM t_user WHERE id=$1`, identity.UserID).Scan(&hash); err != nil {
+			if err := m.store.SQL(tx).QueryRow(tx, `SELECT password FROM t_user WHERE id=$1`, identity.UserID).Scan(&hash); err != nil {
 				return err
 			}
 			if !VerifyPassword(hash, proof.Password) {
@@ -182,9 +182,13 @@ func (m *Module) verifyUnlinkProof(ctx context.Context, identity authn.Identity,
 		default:
 			return ErrUnlinkFactor
 		}
-		if err := m.clearBoundEmail(tx, identity.UserID); err != nil { return err }
-        if m.sensitiveEmailEnabled() { return m.emailCodes.unlinkNotice(tx, identity.UserID, identity.CredentialVersion, a.email) }
-        return nil
+		if err := m.clearBoundEmail(tx, identity.UserID); err != nil {
+			return err
+		}
+		if m.sensitiveEmailEnabled() {
+			return m.emailCodes.unlinkNotice(tx, identity.UserID, identity.CredentialVersion, a.email)
+		}
+		return nil
 	})
 }
 
@@ -192,10 +196,10 @@ func (m *Module) verifyUnlinkProof(ctx context.Context, identity authn.Identity,
 // identity; pending email credentials for this address stop working immediately.
 func (m *Module) clearBoundEmail(ctx context.Context, userID int64) error {
 	now := time.Now().UnixMilli()
-	if _, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user SET email=NULL,email_verified_at=NULL,updated_at=$2 WHERE id=$1`, userID, now); err != nil {
+	if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET email=NULL,email_verified_at=NULL,updated_at=$2 WHERE id=$1`, userID, now); err != nil {
 		return err
 	}
-	_, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_auth_email_code SET consumed=TRUE,updated_at=$2 WHERE user_id=$1 AND purpose IN ('login','unlink','sensitive','totp_reset','sensitive_notice','totp_bound','totp_rebound','email_linked') AND NOT consumed`, userID, now)
+	_, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_auth_email_code SET consumed=TRUE,updated_at=$2 WHERE user_id=$1 AND purpose IN ('login','unlink','sensitive','totp_reset','sensitive_notice','totp_bound','totp_rebound','email_linked') AND NOT consumed`, userID, now)
 	return err
 }
 
@@ -215,8 +219,8 @@ func (m *Module) confirmUnlinkToken(ctx context.Context, token string) (EmailUnl
 		var version int64
 		var current string
 		// Always lock the owner before the ticket, including during resends.
-		err := db.QueryRowContext(tx, `SELECT u.id,u.credential_version,COALESCE(u.email,'') FROM t_auth_email_code t JOIN t_user u ON u.id=t.user_id WHERE t.verification_id=$1 AND t.purpose='unlink' AND u.status=$2 FOR NO KEY UPDATE OF u`, id, userStatusActive).Scan(&uid, &version, &current)
-		if errors.Is(err, sql.ErrNoRows) {
+		err := db.QueryRow(tx, `SELECT u.id,u.credential_version,COALESCE(u.email,'') FROM t_auth_email_code t JOIN t_user u ON u.id=t.user_id WHERE t.verification_id=$1 AND t.purpose='unlink' AND u.status=$2 FOR NO KEY UPDATE OF u`, id, userStatusActive).Scan(&uid, &version, &current)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnlinkInvalid
 		}
 		if err != nil {
@@ -225,7 +229,7 @@ func (m *Module) confirmUnlinkToken(ctx context.Context, token string) (EmailUnl
 		var recipient string
 		var sent, consumed bool
 		var expires, issuedVersion int64
-		err = db.QueryRowContext(tx, `SELECT recipient,credential_version,expired_at,delivered,consumed,unlink_confirmed FROM t_auth_email_code WHERE verification_id=$1 FOR UPDATE`, id).Scan(&recipient, &issuedVersion, &expires, &sent, &consumed, &result.AlreadyConfirmed)
+		err = db.QueryRow(tx, `SELECT recipient,credential_version,expired_at,delivered,consumed,unlink_confirmed FROM t_auth_email_code WHERE verification_id=$1 FOR UPDATE`, id).Scan(&recipient, &issuedVersion, &expires, &sent, &consumed, &result.AlreadyConfirmed)
 		if err != nil {
 			return err
 		}
@@ -241,15 +245,18 @@ func (m *Module) confirmUnlinkToken(ctx context.Context, token string) (EmailUnl
 		if err = m.clearBoundEmail(tx, uid); err != nil {
 			return err
 		}
-		if _, err = db.ExecContext(tx, `UPDATE t_auth_email_code SET unlink_confirmed=TRUE, updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint WHERE verification_id=$1`, id); err != nil {
+		if _, err = db.Exec(tx, `UPDATE t_auth_email_code SET unlink_confirmed=TRUE, updated_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint WHERE verification_id=$1`, id); err != nil {
 			return err
 		}
 		notice, err := randomSessionValue()
 		if err != nil {
 			return err
 		}
-		_, err = db.ExecContext(tx, `INSERT INTO t_auth_email_code(verification_id,browser_uuid,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts) SELECT $2,browser_uuid,client_ip,'unlink_notice',identifier,user_id,recipient,credential_version,'',$3,0 FROM t_auth_email_code WHERE verification_id=$1`, id, notice, time.Now().Add(24*time.Hour).UnixMilli())
-		if err != nil { return emailInsertError(err) }; return m.emailCodes.sealEmail(tx, notice)
+		_, err = db.Exec(tx, `INSERT INTO t_auth_email_code(verification_id,browser_uuid,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts) SELECT $2,browser_uuid,client_ip,'unlink_notice',identifier,user_id,recipient,credential_version,'',$3,0 FROM t_auth_email_code WHERE verification_id=$1`, id, notice, time.Now().Add(24*time.Hour).UnixMilli())
+		if err != nil {
+			return emailInsertError(err)
+		}
+		return m.emailCodes.sealEmail(tx, notice)
 	})
 	if err == nil {
 		operation := "confirm_email_unlink"

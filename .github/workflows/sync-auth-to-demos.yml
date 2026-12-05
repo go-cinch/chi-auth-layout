@@ -14,14 +14,6 @@ on:
           - default
           - "true"
           - "false"
-      http_router:
-        description: HTTP_ROUTER (default uses the Makefile setting)
-        type: choice
-        default: default
-        options:
-          - default
-          - chi
-          - gin
       enable_grpc:
         description: ENABLE_GRPC (default uses the Makefile setting)
         type: choice
@@ -106,13 +98,12 @@ jobs:
           DELETE_OLD_SQL: ${{ vars.DELETE_OLD_SQL || 'false' }}
           ONLY_SUPER: "false"
           INPUT_DELETE_OLD_SQL: ${{ inputs.delete_old_sql }}
-          INPUT_HTTP_ROUTER: ${{ inputs.http_router }}
           INPUT_ENABLE_GRPC: ${{ inputs.enable_grpc }}
           INPUT_ONLY_SUPER: ${{ inputs.only_super }}
         run: |
           set -euo pipefail
           set --
-          for option in DELETE_OLD_SQL HTTP_ROUTER ENABLE_GRPC ONLY_SUPER; do
+          for option in DELETE_OLD_SQL ENABLE_GRPC ONLY_SUPER; do
             input_name="INPUT_${option}"
             value="${!input_name}"
             if [ -n "$value" ] && [ "$value" != default ]; then

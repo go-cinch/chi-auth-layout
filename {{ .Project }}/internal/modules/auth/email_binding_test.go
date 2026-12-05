@@ -1,8 +1,9 @@
 package auth
 
 import (
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestDisabledEmailDoesNotRequireBinding(t *testing.T) {
@@ -11,7 +12,7 @@ func TestDisabledEmailDoesNotRequireBinding(t *testing.T) {
 	sender.disabled = true
 	m.emailCodes.config.RequireBinding = true
 	ctx := authenticatedContext(t, manager, m.sessions)
-	mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email", "email_verified_at"}).AddRow("", nil))
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "email_verified_at"}).AddRow("", nil))
 	var info UserInfo
 	if err := m.populateEmailInfo(ctx, &info); err != nil || info.EmailBindingRequired {
 		t.Fatalf("unexpected binding policy: required=%t, err=%v", info.EmailBindingRequired, err)

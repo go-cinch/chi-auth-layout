@@ -6,10 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestUserGroupHTTP(t *testing.T) {
@@ -17,13 +15,7 @@ func TestUserGroupHTTP(t *testing.T) {
 	if m.Name() != "/user-group" {
 		t.Fatal(m.Name())
 	}
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	request := func(method, target, body string, want int) string {
 		t.Helper()
 		recorder := httptest.NewRecorder()
@@ -34,21 +26,21 @@ func TestUserGroupHTTP(t *testing.T) {
 		return recorder.Body.String()
 	}
 	request(http.MethodGet, "/bad", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(int64(1)).WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(int64(1)).WillReturnError(pgconn.ErrConnClosed)
 	request(http.MethodGet, "/1", "", http.StatusInternalServerError)
 	expectGroupGet(mock, 1, "Read Only", "readonly")
 	request(http.MethodGet, "/1", "", http.StatusOK)
 	request(http.MethodPost, "/", `{}`, http.StatusBadRequest)
 	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_user_group").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4))
-	mock.ExpectExec("DELETE FROM t_user_user_group_relation").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectQuery("INSERT INTO t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(4))
+	mock.ExpectExec("DELETE FROM t_user_user_group_relation").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	expectGroupGet(mock, 4, "Auditors", "auditor")
 	mock.ExpectCommit()
 	request(http.MethodPost, "/", `{"name":"Auditors","word":"auditor","action_codes":[],"user_ids":[]}`, http.StatusOK)
 	request(http.MethodPatch, "/bad", `{}`, http.StatusBadRequest)
 	request(http.MethodPatch, "/1", `{}`, http.StatusBadRequest)
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user_group SET name").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user_group SET name").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	expectGroupGet(mock, 1, "Updated", "readonly")
 	mock.ExpectCommit()
 	request(http.MethodPatch, "/1", `{"name":"Updated"}`, http.StatusOK)
@@ -56,38 +48,32 @@ func TestUserGroupHTTP(t *testing.T) {
 	request(http.MethodGet, "/?p=wrong", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?s=1&s=2", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?broken=%zz", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	listBody := request(http.MethodGet, "/", "", http.StatusOK)
 	if !strings.Contains(listBody, `"t":0`) || strings.Contains(listBody, `"total"`) {
 		t.Fatalf("list response: %s", listBody)
 	}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request(http.MethodGet, "/?p=1&s=2", "", http.StatusOK)
-	mock.ExpectExec("DELETE FROM t_user_group").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("DELETE FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	request(http.MethodDelete, "/1", "", http.StatusOK)
-	mock.ExpectExec("DELETE FROM t_user_group").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("DELETE FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	request(http.MethodDelete, "/99", "", http.StatusNotFound)
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE id").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(0))
 	mock.ExpectRollback()
 	request(http.MethodPost, "/", `{"name":"Missing","word":"missing","user_ids":[99]}`, http.StatusNotFound)
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user_group").WillReturnResult(sqlmock.NewResult(0, 0))
+	mock.ExpectExec("UPDATE t_user_group").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
 	mock.ExpectRollback()
 	request(http.MethodPatch, "/99", `{"name":"Missing"}`, http.StatusNotFound)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	request(http.MethodGet, "/", "", http.StatusInternalServerError)
 }
 
 func TestMemberAndSelectionHTTP(t *testing.T) {
 	m, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	request := func(method, target, body string, want int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -116,28 +102,28 @@ func TestMemberAndSelectionHTTP(t *testing.T) {
 	}
 	request("GET", "/1/member?p=0", "", 200)
 	request("GET", "/1/member?s=-1", "", 200)
-	mock.ExpectQuery("SELECT id FROM").WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(1))
-	mock.ExpectQuery("SELECT COUNT").WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT u.id").WillReturnRows(sqlmock.NewRows([]string{"id", "username", "code"}).AddRow(3, "reader", "USER0003"))
+	mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(1))
+	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
+	mock.ExpectQuery("SELECT u.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code"}).AddRow(3, "reader", "USER0003"))
 	body := request("GET", "/1/member?p=1&s=20&q=reader", "", 200)
 	if !strings.Contains(body, `"t":1`) || !strings.Contains(body, `"username":"reader"`) {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery("SELECT id FROM").WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}))
 	request("GET", "/99/member", "", 404)
-	mock.ExpectQuery("SELECT id FROM").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	request("GET", "/1/member", "", 500)
-	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WillReturnRows(groupRows(1, "Group", "group"))
-	mock.ExpectQuery("SELECT g.id").WillReturnRows(sqlmock.NewRows([]string{"id", "count"}).AddRow(1, 1000))
+	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(groupRows(1, "Group", "group"))
+	mock.ExpectQuery("SELECT g.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "count"}).AddRow(1, 1000))
 	body = request("GET", "/1?f=member_count", "", 200)
 	if strings.Contains(body, `"users"`) || strings.Contains(body, `"actions"`) || !strings.Contains(body, `"member_count":1000`) {
 		t.Fatal(body)
 	}
 	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user_group SET updated_at").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("DELETE FROM t_user_user_group_relation WHERE user_group_id = .* AND user_id = ANY").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WillReturnRows(groupRows(1, "Group", "group"))
-	mock.ExpectQuery("SELECT g.id").WillReturnRows(sqlmock.NewRows([]string{"id", "count"}).AddRow(1, 999))
+	mock.ExpectExec("UPDATE t_user_group SET updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("DELETE FROM t_user_user_group_relation WHERE user_group_id = .* AND user_id = ANY").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(groupRows(1, "Group", "group"))
+	mock.ExpectQuery("SELECT g.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "count"}).AddRow(1, 999))
 	mock.ExpectCommit()
 	body = request("PATCH", "/1?f=member_count", `{"remove_user_ids":[3]}`, 200)
 	if strings.Contains(body, `"users"`) || !strings.Contains(body, `"member_count":999`) {

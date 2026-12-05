@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/lib/pq"
 	"sort"
 	"strings"
 	"time"
@@ -29,13 +28,13 @@ func (m *Module) ListGroups(ctx context.Context, keyword string) (*ListActionGro
 		args = append(args, like(keyword))
 		clause := `LOWER(action_group) LIKE LOWER($1) ESCAPE '!'`
 		if matched := matchingLabelWords(m.catalogSource.Current().Labels(i18n.Locale(ctx, ""), "groups"), keyword); len(matched) > 0 {
-			args = append(args, pq.Array(matched))
+			args = append(args, matched)
 			clause += " OR action_group = ANY($2)"
 		}
 		query += " AND (" + clause + ")"
 	}
 	query += ` GROUP BY LOWER(action_group) ORDER BY LOWER(action_group) LIMIT 20`
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query, args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list action groups: %w", err)
 	}
@@ -91,7 +90,7 @@ func (m *Module) ReconcilePermissionGroups(ctx context.Context, moves map[string
 	}
 	sort.Strings(keys)
 	for _, from := range keys {
-		if _, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_action SET action_group = $2, updated_at = $3 WHERE action_group = $1`, from, moves[from], time.Now().UnixMilli()); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET action_group = $2, updated_at = $3 WHERE action_group = $1`, from, moves[from], time.Now().UnixMilli()); err != nil {
 			return false, err
 		}
 	}
@@ -99,7 +98,7 @@ func (m *Module) ReconcilePermissionGroups(ctx context.Context, moves map[string
 		return true, nil
 	}
 	var used bool
-	err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM t_action WHERE action_group = ANY($1))`, pq.Array(removed)).Scan(&used)
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM t_action WHERE action_group = ANY($1))`, removed).Scan(&used)
 	return !used, err
 }
 

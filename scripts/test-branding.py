@@ -9,26 +9,28 @@ import tempfile
 
 LAYOUT = Path(__file__).resolve().parents[1]
 SCAFFOLD = os.environ.get('SCAFFOLD', 'scaffold')
+DEFAULT_LOGO = 'https://vben-antd-vue3-admin.go-cinch.top/logo.png'
 
 with tempfile.TemporaryDirectory(prefix='auth-branding-') as temporary:
     output = Path(temporary)
-    for index, (name, title, lower, domain_input, domain) in enumerate([
-        ('', 'Go Cinch', 'go cinch', None, 'go-cinch.top'),
-        ('acme', 'Acme', 'acme', '', 'go-cinch.top'),
-        ('acme', 'Acme', 'acme', '   ', 'go-cinch.top'),
-        ('this is my project', 'This Is My Project', 'this is my project', 'brand.example.co.uk', 'brand.example.co.uk'),
-        ('  THIS__is--MY   project  ', 'This Is My Project', 'this is my project', '  MAIL.Brand-2.EXAMPLE  ', 'mail.brand-2.example'),
-        ('true', 'True', 'true', 'xn--bcher-kva.example', 'xn--bcher-kva.example'),
-        ('zenwell', 'Zenwell', 'zenwell', 'zenwell.example', 'zenwell.example'),
+    for index, (name, title, lower, domain_input, domain, logo_input, expected_logo) in enumerate([
+        ('', 'Go Cinch', 'go cinch', None, 'go-cinch.top', None, DEFAULT_LOGO),
+        ('acme', 'Acme', 'acme', '', 'go-cinch.top', '', DEFAULT_LOGO),
+        ('acme', 'Acme', 'acme', '   ', 'go-cinch.top', '   ', DEFAULT_LOGO),
+        ('this is my project', 'This Is My Project', 'this is my project', 'brand.example.co.uk', 'brand.example.co.uk', None, DEFAULT_LOGO),
+        ('  THIS__is--MY   project  ', 'This Is My Project', 'this is my project', '  MAIL.Brand-2.EXAMPLE  ', 'mail.brand-2.example', '  https://cdn.assets.example:8443/mail/brand-mark.svg?c=2563eb&v=2  ', 'https://cdn.assets.example:8443/mail/brand-mark.svg?c=2563eb&v=2'),
+        ('true', 'True', 'true', 'xn--bcher-kva.example', 'xn--bcher-kva.example', 'data:image/png;base64,iVBORw0KGgo=', 'data:image/png;base64,iVBORw0KGgo='),
+        ('zenwell', 'Zenwell', 'zenwell', 'zenwell.example', 'zenwell.example', 'https://static.zenwell.example/custom/logo.webp', 'https://static.zenwell.example/custom/logo.webp'),
     ]):
         project = output / f'auth-{index}'
         domain_args = [] if domain_input is None else [f'brand_domain={domain_input}']
+        logo_args = [] if logo_input is None else [f'email_logo_url={logo_input}']
         preset_args = [] if index == 0 else ['--preset=full']
         subprocess.run([
             SCAFFOLD, 'new', str(LAYOUT), '--force', f'--output-dir={output}',
             '--run-hooks=never', '--no-prompt', *preset_args,
             f'Project={project.name}', f'brand_name={name}',
-            *domain_args,
+            *domain_args, *logo_args,
         ], check=True, capture_output=True, text=True)
         auth_config = (project / 'conf/auth.yml').read_text()
         assert f'accountNamePrefix: "{lower} admin"' in auth_config
@@ -66,6 +68,7 @@ with tempfile.TemporaryDirectory(prefix='auth-branding-') as temporary:
             for locale in template.values():
                 assert locale['text'].startswith(title + '\n')
                 assert f'alt="{title}"' in locale['html']
+                assert f'src="{expected_logo}"' in locale['html']
         assert (project / 'go.mod').read_text().startswith(f'module {project.name}\n')
         fixture = (project / 'internal/modules/auth/auth_test.go').read_text()
         password = lower.replace(' ', '-')[:64] + '123'
@@ -81,9 +84,10 @@ with tempfile.TemporaryDirectory(prefix='auth-branding-') as temporary:
                 continue
             assert not re.search(r'(?<!go[ _-])cinch', text, re.I), path
             if name:
-                # The domain is independent and may intentionally keep its default.
-                assert not re.search(r'cinch', text.replace(domain, '') + relative, re.I), path
-        print(f'PASS auth brand {name or "default"!r}, domain {domain!r}', flush=True)
+                # Domain and mail logo URL are independent and may intentionally keep their defaults.
+                scrubbed = text.replace(domain, '').replace(expected_logo, '')
+                assert not re.search(r'cinch', scrubbed + relative, re.I), path
+        print(f'PASS auth brand {name or "default"!r}, domain {domain!r}, logo {expected_logo!r}', flush=True)
 
     for index, invalid in enumerate(["O'Reilly", '<script>', '---', 'acme\nother']):
         project = output / f'invalid-{index}'
@@ -114,3 +118,21 @@ with tempfile.TemporaryDirectory(prefix='auth-branding-') as temporary:
         assert 'brand_domain must' in result.stdout + result.stderr, invalid
         assert not project.exists(), 'invalid domain wrote project files'
     print('PASS auth invalid domains rejected before rendering', flush=True)
+
+    for index, invalid in enumerate([
+        'ftp://cdn.example/logo.png', '/relative/logo.png', 'javascript:alert(1)',
+        'https://cdn.example/"onerror="alert(1)', "https://cdn.example/'logo.png",
+        'https://cdn.example/<svg>', 'https://cdn.example/has space.png',
+        'https://cdn.example/$template$/logo.png', 'https://cdn.example/logo.png\nother',
+        'data:text/html;base64,PHNjcmlwdD4=',
+    ]):
+        project = output / f'invalid-logo-{index}'
+        result = subprocess.run([
+            SCAFFOLD, 'new', str(LAYOUT), '--force', f'--output-dir={output}',
+            '--run-hooks=never', '--no-prompt', f'Project={project.name}',
+            f'email_logo_url={invalid}',
+        ], capture_output=True, text=True)
+        assert result.returncode != 0, invalid
+        assert 'email_logo_url must' in result.stdout + result.stderr, invalid
+        assert not project.exists(), 'invalid email_logo_url wrote project files'
+    print('PASS auth invalid email_logo_url rejected before rendering', flush=True)

@@ -2,7 +2,6 @@ package audit
 
 import (
 	"encoding/csv"
-"{{ .Computed.module_name_final }}/internal/common/config"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -12,16 +11,13 @@ import (
 	"unicode"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
+	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/modules"
 	"{{ .Computed.module_name_final }}/internal/modules/auth"
 
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ else }}
 	"github.com/go-chi/chi/v5"
-{{ end }}
 )
 
 var _ modules.HTTPModule = (*Module)(nil)
@@ -29,21 +25,9 @@ var _ modules.HTTPAuditRecorder = (*Module)(nil)
 
 func (*Module) Name() string { return "/audit" }
 
-{{ if eq .Computed.http_router_final "gin" }}
-func (m *Module) HTTP(r *gin.RouterGroup) {
-	r.GET("/login", m.list)
-	r.GET("/login/summary", m.summary)
-	r.GET("/login/option", m.options)
-	r.GET("/login/export", m.export)
-	r.GET("/login/detail/:id", m.get)
-	r.GET("/operation", m.list)
-	r.GET("/operation/summary", m.summary)
-	r.GET("/operation/option", m.options)
-	r.GET("/operation/export", m.export)
-	r.GET("/operation/detail/:id", m.get)
-{{ else }}
 func (m *Module) HTTP() http.Handler {
 	r := chi.NewRouter()
+	server.RecordHTTP(r, m)
 	r.Get("/login", m.list)
 	r.Get("/login/summary", m.summary)
 	r.Get("/login/option", m.options)
@@ -55,7 +39,7 @@ func (m *Module) HTTP() http.Handler {
 	r.Get("/operation/export", m.export)
 	r.Get("/operation/detail/{id}", m.get)
 	return r
-{{ end }}
+
 }
 
 func kind(r *http.Request) string {
@@ -126,13 +110,7 @@ func replyError(w http.ResponseWriter, r *http.Request, err error) {
 	server.WriteError(w, r, status, public)
 }
 
-{{ if eq .Computed.http_router_final "gin" }}
-func (m *Module) list(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else }}
 func (m *Module) list(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		replyError(w, r, ErrFilter)
@@ -156,13 +134,7 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, result)
 }
 
-{{ if eq .Computed.http_router_final "gin" }}
-func (m *Module) summary(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else }}
 func (m *Module) summary(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		replyError(w, r, ErrFilter)
@@ -186,13 +158,7 @@ func (m *Module) summary(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, result)
 }
 
-{{ if eq .Computed.http_router_final "gin" }}
-func (m *Module) options(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else }}
 func (m *Module) options(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-
 	f, err := parse(r, m.settings)
 	if err != nil {
 		replyError(w, r, err)
@@ -206,14 +172,8 @@ func (m *Module) options(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, result)
 }
 
-{{ if eq .Computed.http_router_final "gin" }}
-func (m *Module) get(c *gin.Context) {
-	w, r := c.Writer, c.Request
-	raw := c.Param("id")
-{{ else }}
 func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 	raw := chi.URLParam(r, "id")
-{{ end }}
 
 	id, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
@@ -246,13 +206,7 @@ func csvSafe(value string) string {
 	return value
 }
 
-{{ if eq .Computed.http_router_final "gin" }}
-func (m *Module) export(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else }}
 func (m *Module) export(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-
 	f, err := parse(r, m.settings)
 	if err != nil {
 		replyError(w, r, err)
@@ -326,24 +280,24 @@ func (m *Module) AuditTarget(method, path string) auditctx.Target {
 				operation = "confirm_email_unlink"
 			}
 			return auditctx.Target{Kind: "operation", Module: "auth", Operation: operation, ResourceType: "user", OmitPayload: true}
-        case "/auth/pub/register":
+		case "/auth/pub/register":
 			target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "register", ResourceType: "user"}
 		case "/auth/change/pwd":
 			target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "change_password", ResourceType: "user"}
 		case "/auth/reset/pwd":
 			target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "reset_password", ResourceType: "user"}
 		case "/auth/totp/confirm":
-            target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "bind_totp", ResourceType: "user"}
-        case "/auth/logout", "/auth/pub/logout":
-            if method != http.MethodPost {
-                return target
-            }
+			target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "bind_totp", ResourceType: "user"}
+		case "/auth/logout", "/auth/pub/logout":
+			if method != http.MethodPost {
+				return target
+			}
 			target = auditctx.Target{Kind: "login", Module: "auth", Operation: "logout", ResourceType: "session", OmitPayload: true}
 		}
 	}
-    if authEndpoint && strings.HasPrefix(path, "/auth/totp/reset/") {
-        target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "reset_totp", ResourceType: "user"}
-    }
+	if authEndpoint && strings.HasPrefix(path, "/auth/totp/reset/") {
+		target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "reset_totp", ResourceType: "user"}
+	}
 	if target.Kind == "" {
 		return target
 	}

@@ -2,14 +2,13 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
@@ -20,7 +19,7 @@ func TestPublicStatusSelectionDoesNotIssueChallenges(t *testing.T) {
 	m.captcha.store = nil
 	m.captcha.dictionary = nil
 	for _, failures := range []int{0, 5} {
-		mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("owner").WillReturnRows(sqlmock.NewRows([]string{"wrong"}).AddRow(failures))
+		mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("owner").WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(failures))
 		result, err := m.PublicStatus(t.Context(), StatusQuery{Purpose: "login", Fields: report.Fields{"requirements"}, Identifier: "owner"})
 		if err != nil || result.Requirements == nil || *result.Requirements.CaptchaRequired != (failures == 5) || result.EmailCode != nil {
 			t.Fatal(result, err)
@@ -77,22 +76,22 @@ func TestStatusUnlinkSelectedDependencies(t *testing.T) {
 	attachTestEmail(t, m)
 	m.emailCodes.config.UnlinkURL = "https://example.test/unlink"
 	q := StatusQuery{Purpose: "email_unbind", Fields: report.Fields{"methods"}}
-	mock.ExpectQuery("SELECT COALESCE.*CASE WHEN EXISTS").WillReturnRows(sqlmock.NewRows([]string{"email", "fallback"}).AddRow("owner@example.test", "password"))
+	mock.ExpectQuery("SELECT COALESCE.*CASE WHEN EXISTS").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow("owner@example.test", "password"))
 	result, err := m.Status(ctx, q)
 	if err != nil || result.EmailCode != nil || !result.Methods.Email || result.Methods.Fallback != "password" {
 		t.Fatal(result, err)
 	}
 	q.Fields, q.BrowserUUID = report.Fields{"email_code"}, emailTestUUID
 	// Polling reads only the mailbox, never the factor/history fallback query.
-	mock.ExpectQuery("SELECT COALESCE\\(CASE WHEN email_verified_at").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(""))
+	mock.ExpectQuery("SELECT COALESCE\\(CASE WHEN email_verified_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(""))
 	result, err = m.Status(ctx, q)
 	if err != nil || result.Methods != nil || !result.EmailCode.Completed {
 		t.Fatal(result, err)
 	}
 	q.Fields = report.Fields{"methods", "email_code"}
-	mock.ExpectQuery("SELECT COALESCE.*CASE WHEN EXISTS").WillReturnRows(sqlmock.NewRows([]string{"email", "fallback"}).AddRow("owner@example.test", "verification"))
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(123))
-	mock.ExpectQuery("SELECT verification_id,expired_at").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT COALESCE.*CASE WHEN EXISTS").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow("owner@example.test", "verification"))
+	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(123))
+	mock.ExpectQuery("SELECT verification_id,expired_at").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	result, err = m.Status(ctx, q)
 	if err != nil || result.EmailCode.Completed || result.EmailCode.RetryAt != 123 || !result.Methods.TOTP {
 		t.Fatal(result, err)
@@ -111,7 +110,7 @@ func TestStatusMethodsAndGrantAreIndependent(t *testing.T) {
 		t.Fatal(result, err)
 	}
 	attachTestEmail(t, m)
-	mock.ExpectQuery("SELECT COALESCE\\(CASE WHEN email_verified_at").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
+	mock.ExpectQuery("SELECT COALESCE\\(CASE WHEN email_verified_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
 	result, err = m.Status(ctx, q)
 	if err != nil || !result.Methods.Email || result.Methods.Address != "ow***@example.test" {
 		t.Fatal(result, err)
@@ -125,7 +124,7 @@ func TestInfoTOTPBindingDoesNotDependOnEnforcementOrRedis(t *testing.T) {
 	m, mock, ctx, _, state := newVerificationTest(t)
 	m.verification.config.TOTPEnabled = false
 	state.fail = errors.New("redis offline")
-	mock.ExpectQuery("SELECT u.id, EXISTS").WillReturnRows(sqlmock.NewRows([]string{"id", "bound"}).AddRow(3, true))
+	mock.ExpectQuery("SELECT u.id, EXISTS").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "bound"}).AddRow(3, true))
 	value, err := m.InfoSelected(ctx, "admin", report.Fields{"totp"})
 	if err != nil {
 		t.Fatal(err)
@@ -225,7 +224,7 @@ func TestStatusChallengePurposeGate(t *testing.T) {
 
 func TestPublicStatusAndExplicitCaptchaIssuance(t *testing.T) {
 	m, _, mock := newAuthTestModule(t)
-	mock.ExpectQuery("SELECT wrong FROM t_user").WillReturnRows(sqlmock.NewRows([]string{"wrong"}).AddRow(5))
+	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(5))
 	response := emailHTTP(t, m, t.Context(), "POST", "/pub/captcha", map[string]string{"username": "owner"})
 	var result LoginVerificationResult
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || response.Code != 200 || !result.CaptchaRequired || result.Captcha == nil {
@@ -259,7 +258,7 @@ func TestOnboardingStatusOwnsSessionRequirements(t *testing.T) {
 	attachTestEmail(t, m)
 	m.emailCodes.config.RequireBinding = true
 	expectTOTPBound(mock, false)
-	mock.ExpectQuery("SELECT COALESCE\\(email, ''\\) FROM t_user").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(""))
+	mock.ExpectQuery("SELECT COALESCE\\(email, ''\\) FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(""))
 	expectPasswordResetOrigin(mock, true)
 	resultPtr, err := m.Status(ctx, StatusQuery{Purpose: "onboarding", Fields: report.Fields{"requirements"}})
 	if err != nil || !*resultPtr.Requirements.EmailBindingRequired {
@@ -290,7 +289,7 @@ func TestLoginRecoveryStatusReadOnlyAndEmailEligibility(t *testing.T) {
 			before, ttl := state.values[key], state.ttls[key]
 			q := StatusQuery{Purpose: "login_totp_recovery", Fields: report.Fields{"methods"}, MFATicket: pending.MFATicket}
 			for range 2 {
-				mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.CredentialVersion, userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(test.email))
+				mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.CredentialVersion, userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(test.email))
 				expectTOTPBound(mock, true)
 				result, err := m.PublicStatus(ctx, q)
 				wantEmail := test.delivery && test.email != ""
@@ -325,11 +324,11 @@ func TestLoginRecoveryStatusRejectsStaleTicketsAndAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	q.MFATicket = pending.MFATicket
-	mock.ExpectQuery("SELECT COALESCE").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	if _, err := m.PublicStatus(ctx, q); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(""))
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(""))
 	expectTOTPBound(mock, false)
 	if _, err := m.PublicStatus(ctx, q); !errors.Is(err, ErrVerificationUnavailable) {
 		t.Fatal(err)
@@ -354,9 +353,9 @@ func TestMailboxCooldownIsReadOnlyAndIncludesRecipient(t *testing.T) {
 	m, manager, mock := newAuthTestModule(t)
 	ctx := authenticatedContext(t, manager, m.sessions)
 	attachTestEmail(t, m)
-	mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
 	keys := m.emailCodes.cooldownKeys(emailTestUUID, "192.0.2.1", "owner@example.test")
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(pq.Array(keys)).WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(61000))
+	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(keys).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(61000))
 	result, err := m.Status(ctx, StatusQuery{Purpose: "sensitive", Fields: report.Fields{"email_code"}, BrowserUUID: emailTestUUID, IP: "192.0.2.1"})
 	if err != nil || result.EmailCode == nil || result.EmailCode.RetryAt != 61000 || result.EmailCode.VerificationID != "" || result.Methods != nil || result.Grant != nil {
 		t.Fatal(result, err)
@@ -375,9 +374,9 @@ func TestLoginRecoveryCooldownPreservesTicketAndAttempts(t *testing.T) {
 	}
 	key := loginTicketPrefix + pending.MFATicket
 	before, ttl := state.values[key], state.ttls[key]
-	mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.CredentialVersion, userStatusActive).WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.CredentialVersion, userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
 	expectTOTPBound(mock, true)
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(pq.Array(m.emailCodes.cooldownKeys(emailTestUUID, "192.0.2.1", "owner@example.test"))).WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(61000))
+	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(m.emailCodes.cooldownKeys(emailTestUUID, "192.0.2.1", "owner@example.test")).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(61000))
 	result, err := m.PublicStatus(ctx, StatusQuery{Purpose: "login_totp_recovery", Fields: report.Fields{"email_code"}, BrowserUUID: emailTestUUID, IP: "192.0.2.1", MFATicket: pending.MFATicket})
 	if err != nil || result.Methods != nil || result.EmailCode == nil || result.EmailCode.RetryAt != 61000 || result.EmailCode.VerificationID != "" {
 		t.Fatal(result, err)
@@ -395,7 +394,7 @@ func TestEmptyEmailFormsReadOnlyBrowserIPCooldown(t *testing.T) {
 	ctx := authenticatedContext(t, manager, m.sessions)
 	attachTestEmail(t, m)
 	for _, purpose := range []string{"login", "email_bind"} {
-		mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(pq.Array(m.emailCodes.cooldownKeys(emailTestUUID, "192.0.2.1", ""))).WillReturnRows(sqlmock.NewRows([]string{"retry_at"}).AddRow(61000))
+		mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(m.emailCodes.cooldownKeys(emailTestUUID, "192.0.2.1", "")).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(61000))
 		q := StatusQuery{Purpose: purpose, Fields: report.Fields{"email_code"}, BrowserUUID: emailTestUUID, IP: "192.0.2.1"}
 		var result *StatusResult
 		var err error

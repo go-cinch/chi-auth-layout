@@ -3,19 +3,20 @@ package db
 import (
 	"context"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestMutationTxRollbackAndCommit(t *testing.T) {
 	for _, outcome := range []string{"plain", "success", "change", "record", "commit"} {
 		t.Run(outcome, func(t *testing.T) {
-			database, mock, err := sqlmock.New()
+			mock, err := pgxmock.NewPool()
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer database.Close()
-			store := &Store{DB: database}
+			defer mock.Close()
+			store := &Store{DB: mock}
 			failure := errors.New("transaction failed")
 			ctx := t.Context()
 			recorded := false

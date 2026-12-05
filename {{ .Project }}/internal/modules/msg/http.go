@@ -2,17 +2,12 @@ package msg
 
 import (
 	"errors"
+	"github.com/go-chi/chi/v5"
 	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- else }}
-	"github.com/go-chi/chi/v5"
-{{- end }}
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
@@ -30,24 +25,9 @@ func (*Module) Idempotent() bool { return true }
 
 func (m *Module) TransactionalPOSTPaths() []string { return []string{m.Name()} }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) HTTP(r *gin.RouterGroup) {
-	r.GET("/inbox", m.listInbox)
-	r.GET("/inbox/:id", m.getInbox)
-	r.PATCH("/inbox/:id", m.read)
-	r.DELETE("/inbox/:id", m.deleteInbox)
-	r.POST("/inbox/read-all", m.readAll)
-	r.GET("/unread-count", m.unreadCount)
-	r.POST("", m.create)
-	r.GET("/sent", m.listSent)
-	r.GET("/sent/summary", m.sentSummary)
-	r.GET("/sent/:id", m.getSent)
-	r.DELETE("/sent/:id", m.deleteSent)
-	r.GET("/recipient-option", m.recipientOptions)
-}
-{{ else -}}
 func (m *Module) HTTP() http.Handler {
 	r := chi.NewRouter()
+	server.RecordHTTP(r, m)
 	r.Get("/inbox", m.listInbox)
 	r.Get("/inbox/{id}", m.getInbox)
 	r.Patch("/inbox/{id}", m.read)
@@ -62,14 +42,8 @@ func (m *Module) HTTP() http.Handler {
 	r.Get("/recipient-option", m.recipientOptions)
 	return r
 }
-{{ end }}
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) create(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) create(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	identity, ok := authn.FromContext(r.Context())
 	if !ok {
 		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
@@ -100,22 +74,14 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) getInbox(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) getInbox(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	identity, ok := authn.FromContext(r.Context())
 	if !ok {
 		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
 		return
 	}
-{{ if eq .Computed.http_router_final "gin" -}}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-{{ else -}}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-{{ end }}
+
 	if err != nil || id <= 0 {
 		server.WriteError(w, r, http.StatusBadRequest, ErrInvalid)
 		return
@@ -136,12 +102,7 @@ func (m *Module) getInbox(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) getSent(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) getSent(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -152,11 +113,8 @@ func (m *Module) getSent(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-{{ if eq .Computed.http_router_final "gin" -}}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-{{ else -}}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-{{ end }}
+
 	if err != nil || id <= 0 {
 		server.WriteError(w, r, http.StatusBadRequest, ErrInvalid)
 		return
@@ -177,22 +135,14 @@ func (m *Module) getSent(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) read(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) read(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	identity, ok := authn.FromContext(r.Context())
 	if !ok {
 		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
 		return
 	}
-{{ if eq .Computed.http_router_final "gin" -}}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-{{ else -}}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-{{ end }}
+
 	if err != nil || id <= 0 {
 		server.WriteError(w, r, http.StatusBadRequest, ErrInvalid)
 		return
@@ -224,22 +174,14 @@ func (m *Module) read(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) deleteInbox(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) deleteInbox(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	identity, ok := authn.FromContext(r.Context())
 	if !ok {
 		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
 		return
 	}
-{{ if eq .Computed.http_router_final "gin" -}}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-{{ else -}}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-{{ end }}
+
 	if err != nil || id <= 0 {
 		server.WriteError(w, r, http.StatusBadRequest, ErrInvalid)
 		return
@@ -260,17 +202,9 @@ func (m *Module) deleteInbox(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) deleteSent(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) deleteSent(w http.ResponseWriter, r *http.Request) {
-{{ end }}
-{{ if eq .Computed.http_router_final "gin" -}}
-	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
-{{ else -}}
 	id, err := strconv.ParseInt(chi.URLParam(r, "id"), 10, 64)
-{{ end }}
+
 	if err != nil || id <= 0 {
 		server.WriteError(w, r, http.StatusBadRequest, ErrInvalid)
 		return
@@ -291,12 +225,7 @@ func (m *Module) deleteSent(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) readAll(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) readAll(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	identity, ok := authn.FromContext(r.Context())
 	if !ok {
 		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
@@ -318,12 +247,7 @@ func (m *Module) readAll(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) unreadCount(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) unreadCount(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	identity, ok := authn.FromContext(r.Context())
 	if !ok {
 		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
@@ -345,12 +269,7 @@ func (m *Module) unreadCount(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) recipientOptions(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) recipientOptions(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil || len(query["q"]) > 1 {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -372,12 +291,7 @@ func (m *Module) recipientOptions(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) listInbox(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) listInbox(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	identity, ok := authn.FromContext(r.Context())
 	if !ok {
 		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
@@ -467,12 +381,7 @@ func (m *Module) listInbox(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) listSent(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) listSent(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
@@ -548,12 +457,7 @@ func (m *Module) listSent(w http.ResponseWriter, r *http.Request) {
 	server.WriteOK(w, value)
 }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (m *Module) sentSummary(c *gin.Context) {
-	w, r := c.Writer, c.Request
-{{ else -}}
 func (m *Module) sentSummary(w http.ResponseWriter, r *http.Request) {
-{{ end }}
 	query, err := url.ParseQuery(r.URL.RawQuery)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)

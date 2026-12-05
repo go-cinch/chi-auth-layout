@@ -1,7 +1,6 @@
 package action
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,10 +9,9 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
-{{- if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{- end }}
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -36,7 +34,7 @@ func TestDetailIdentitySelectionSkipsCatalog(t *testing.T) {
 	m, mock := newTestModule(t)
 	m.catalogSource = unneededCatalogSource{}
 	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, created_at, updated_at, code, action_group, word, scope FROM t_action WHERE id = $1")).WithArgs(int64(4)).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope"}).AddRow(4, 0, 0, "ABCDEFGH", "", "admin:read:demo:record", "admin"))
+		WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope"}).AddRow(4, 0, 0, "ABCDEFGH", "", "admin:read:demo:record", "admin"))
 	value, err := m.GetSelected(t.Context(), 4, report.Fields{"scope", "word", "group", "code", "updated_at", "created_at", "id"})
 	if err != nil {
 		t.Fatal(err)
@@ -67,14 +65,14 @@ func TestDetailSelectionMatchesFullResponseAndLoadsOnlyDependencies(t *testing.T
 	for _, field := range []string{"name", "names", "config", "resource", "menu", "button"} {
 		t.Run(field, func(t *testing.T) {
 			columns := "word, config - 'ui' - 'endpoints'"
-			rows := sqlmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[{"resource_key":"admin:demo:record","operation":"read","feature_keys":null}]}`)
+			rows := pgxmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[{"resource_key":"admin:demo:record","operation":"read","feature_keys":null}]}`)
 			wantedCatalog := []string{"resource_catalog"}
 			if field == "name" {
 				wantedCatalog = []string{"frontend_messages", "default_locale"}
 			}
 			if field == "names" {
 				columns = "word"
-				rows = sqlmock.NewRows([]string{"word"}).AddRow("admin:read:demo:record")
+				rows = pgxmock.NewRows([]string{"word"}).AddRow("admin:read:demo:record")
 				wantedCatalog = []string{"frontend_messages", "locales"}
 			}
 			mock.ExpectQuery(regexp.QuoteMeta("SELECT " + columns + " FROM t_action WHERE id = $1")).WithArgs(int64(4)).WillReturnRows(rows)
@@ -129,13 +127,7 @@ func TestDetailInvalidSelectionDoesNotAccessDependencies(t *testing.T) {
 
 func TestDetailFieldsHTTP(t *testing.T) {
 	m, mock := newTestModule(t)
-{{ if eq .Computed.http_router_final "gin" -}}
-	router := gin.New()
-	m.HTTP(router.Group(""))
-	handler := http.Handler(router)
-{{ else -}}
 	handler := m.HTTP()
-{{ end -}}
 	request := func(query string, want int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
@@ -150,12 +142,12 @@ func TestDetailFieldsHTTP(t *testing.T) {
 	}
 	m.catalogSource = unneededCatalogSource{}
 	query := regexp.QuoteMeta("SELECT id FROM t_action WHERE id = $1")
-	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow(4))
+	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(4))
 	if body := request("f=+id+", http.StatusOK); body != `{"id":4}` {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnError(pgx.ErrNoRows)
 	request("f=id", http.StatusNotFound)
-	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnError(pgconn.ErrConnClosed)
 	request("f=id", http.StatusInternalServerError)
 }

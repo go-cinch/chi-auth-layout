@@ -300,7 +300,7 @@ func TestOnboardingRequirementConfiguration(t *testing.T) {
 func TestPasswordResetPolicyAfterAdminReset(t *testing.T) {
 	for _, tc := range []struct {
 		name, setting string
-		want bool
+		want          bool
 	}{
 		{"inherit existing optional first login", "", false},
 		{"require only after administrator reset", "      requiredAfterAdminReset: true\n", true},

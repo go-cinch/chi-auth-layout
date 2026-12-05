@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -23,11 +23,11 @@ func TestMappingFilterUsesCurrentCatalogBeforePagination(t *testing.T) {
 	}
 	ordinary := `{"bindings":[{"resource_key":"admin:system:user","operation":"read","feature_keys":null}],"ui":[],"endpoints":[{"protocol":"http","method":"GET","path":"/old"}]}`
 	all := `{"builtin":"all","ui":[],"endpoints":[]}`
-	mock.ExpectQuery("SELECT word, config FROM t_action").WillReturnRows(sqlmock.NewRows([]string{"word", "config"}).
+	mock.ExpectQuery("SELECT word, config FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).
 		AddRow("admin:read:system:user", ordinary).AddRow("admin:all:system:all", all))
 	words := []string{"admin:all:system:all", "admin:read:system:user"}
-	mock.ExpectQuery("SELECT COUNT.*word = ANY").WithArgs(pq.Array(words)).WillReturnRows(sqlmock.NewRows([]string{"total"}).AddRow(2))
-	mock.ExpectQuery("SELECT .* FROM t_action.*word = ANY").WithArgs(pq.Array(words), int32(1), int64(1)).WillReturnRows(sqlmock.NewRows([]string{"id", "word", "config"}).AddRow(1, "admin:all:system:all", all))
+	mock.ExpectQuery("SELECT COUNT.*word = ANY").WithArgs(words).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(2))
+	mock.ExpectQuery("SELECT .* FROM t_action.*word = ANY").WithArgs(words, int32(1), int64(1)).WillReturnRows(pgxmock.NewRows([]string{"id", "word", "config"}).AddRow(1, "admin:all:system:all", all))
 	p, size := int32(2), int32(1)
 	value, err := m.List(t.Context(), ListActionsInput{Resource: "/NEW_", Fields: report.Fields{"id", "resource"}, Page: &p, PageSize: &size})
 	if err != nil {
@@ -45,22 +45,22 @@ func TestMappingFilterUsesCurrentCatalogBeforePagination(t *testing.T) {
 func TestMappingFiltersSkipCountWhenNoMatchAndPropagateFailures(t *testing.T) {
 	m, mock := newTestModule(t)
 	for _, filter := range []ListActionsInput{ {Resource: "/absent"}, {Menu: "/absent", Button: "/absent"}} {
-		mock.ExpectQuery("SELECT word, config").WillReturnRows(sqlmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[],"ui":[],"endpoints":[]}`))
+		mock.ExpectQuery("SELECT word, config").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[],"ui":[],"endpoints":[]}`))
 		value, err := m.List(t.Context(), filter)
 		if err != nil || value.Total != 0 {
 			t.Fatal(value, err)
 		}
 	}
 	for _, test := range []struct {
-		rows    *sqlmock.Rows
+		rows    *pgxmock.Rows
 		failure error
 	}{
-		{failure: sqlmock.ErrCancelled},
-		{rows: sqlmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `broken`)},
-		{rows: sqlmock.NewRows([]string{"word", "config"}).AddRow("invalid", `{}`)},
-		{rows: sqlmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[],"ui":[],"endpoints":[]}`).RowError(0, sqlmock.ErrCancelled)},
+		{failure: pgconn.ErrConnClosed},
+		{rows: pgxmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `broken`)},
+		{rows: pgxmock.NewRows([]string{"word", "config"}).AddRow("invalid", `{}`)},
+		{rows: pgxmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[],"ui":[],"endpoints":[]}`).RowError(0, pgconn.ErrConnClosed)},
 	} {
-		expect := mock.ExpectQuery("SELECT word, config")
+		expect := mock.ExpectQuery("SELECT word, config").WithArgs(anySQLArgs{})
 		if test.failure != nil {
 			expect.WillReturnError(test.failure)
 		} else {

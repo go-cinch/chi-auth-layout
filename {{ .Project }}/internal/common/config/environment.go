@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"strings"
 
-	"{{ .Computed.module_name_final }}/internal/common/redact"
 	"github.com/knadh/koanf/v2"
+	"{{ .Computed.module_name_final }}/internal/common/redact"
 )
 
 // applyEnvironment visits YAML leaves so list indices preserve their container

@@ -4,7 +4,6 @@ import (
 	"context"
 	"strings"
 
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
@@ -40,7 +39,7 @@ func (m *Module) guardDictionaryMutation(ctx context.Context, ids []int64, input
 		keys = append(keys, UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, ShadcnPreferenceDictionaryKey, TailPreferenceDictionaryKey)
 	}
 	var protected bool
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM t_dictionary WHERE id = ANY($1) AND dictionary_key = ANY($2) FOR UPDATE)`, pq.Array(ids), pq.Array(keys)).Scan(&protected); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM t_dictionary WHERE id = ANY($1) AND dictionary_key = ANY($2) FOR UPDATE)`, ids, keys).Scan(&protected); err != nil {
 		return err
 	}
 	if !protected {

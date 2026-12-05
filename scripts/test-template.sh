@@ -11,8 +11,7 @@ test "$(printf '%s\n' "$template_seed_codes" | wc -l | tr -d ' ')" = 78
 
 validate_project() (
   generated=$1
-  router=$2
-  grpc=${3:-true}
+  grpc=${2:-true}
   cd "$generated"
   test -f .dockerignore
   ! rg -q '^/?\.git/?$' .dockerignore
@@ -70,7 +69,14 @@ validate_project() (
     exit 1
   fi
   ! rg -q '^  /codes:' internal/docs/openapi.yaml
+  ! rg -q '/testing(/|:)' internal/docs/openapi.yaml
   ! rg -q '/pub/login/challenge|/auth/pub/register/challenge|/auth/change/pwd/challenge|/auth/pub/login/captcha|/auth/change/pwd/captcha' internal/docs/openapi.yaml
+  for audit_route in '/audit/operation' '/audit/operation/detail/\{id\}' '/audit/operation/export' '/audit/operation/option' '/audit/operation/summary'; do
+    op_docs=$(awk "/^  ${audit_route}:\$/ { printing = 1; next } printing && /^  \\// { exit } printing { print }" internal/docs/openapi.yaml)
+    test -n "$op_docs"
+    printf '%s\n' "$op_docs" | rg -q 'content:'
+    printf '%s\n' "$op_docs" | rg -q '"400":'
+  done
   test -f POINT_CAPTCHA_FONT_LICENSE.txt
   rg -q 'Noto Sans CJK SC Medium' POINT_CAPTCHA_FONT_LICENSE.txt
   rg -q '^COPY POINT_CAPTCHA_FONT_LICENSE.txt /app/POINT_CAPTCHA_FONT_LICENSE.txt$' Dockerfile
@@ -108,8 +114,8 @@ validate_project() (
         exit 1
       fi
       # Check compiled packages: PostgreSQL migration dependencies can retain
-      # unused protobuf module metadata. Gin can use protobuf for HTTP binding.
-      if [ "$router" = chi ] && rg -q '^google.golang.org/protobuf(/|$)' "$tmp_dir/server-dependencies.txt"; then
+      # unused protobuf module metadata.
+      if rg -q '^google.golang.org/protobuf(/|$)' "$tmp_dir/server-dependencies.txt"; then
         echo "protobuf dependency remains in the minimal chi project" >&2
         exit 1
       fi
@@ -119,53 +125,50 @@ validate_project() (
     test -f internal/common/rpc/server.go
     test -f internal/cmd/protogen/main.go
   fi
-  if [ "$router" = gin ]; then
-    rg -q '^github.com/gin-gonic/gin ' "$tmp_dir/dependencies.txt"
-    ! rg -q '^github.com/go-chi/chi' "$tmp_dir/dependencies.txt"
-    test ! -f internal/common/server/writer.go
-  else
-    rg -q '^github.com/go-chi/chi/v5 ' "$tmp_dir/dependencies.txt"
-    ! rg -q '^github.com/gin-gonic/gin ' "$tmp_dir/dependencies.txt"
+  rg -q '^github.com/go-chi/chi/v5 ' "$tmp_dir/dependencies.txt"
+  rg -q '^github.com/jackc/pgx/v5 ' "$tmp_dir/dependencies.txt"
+  go list -deps -test ./... > "$tmp_dir/all-package-dependencies.txt"
+  if rg -q 'github\.com/(lib/pq|DATA-DOG/go-sqlmock|XSAM/otelsql|riverqueue/river/riverdriver/riverdatabasesql)(/| |$)' go.mod "$tmp_dir/all-package-dependencies.txt"; then
+    echo "legacy database dependencies remain in generated project" >&2
+    exit 1
   fi
 )
 
-for router in chi gin; do
-  for variant in full minimal no-preset; do
-    project="$router-$variant"
-    output_dir="$tmp_dir/$project"
-    mkdir -p "$output_dir"
-    printf 'Generating %s (%s)...\n' "$router" "$variant"
-    set --
-    if [ "$variant" != no-preset ]; then set -- --preset=full; fi
-    grpc=true
-    if [ "$variant" = minimal ]; then
-      grpc=false
-      set -- "$@" only_super=false
-      set -- "$@" enable_grpc=false enable_trace=false enable_redis=false enable_health_check=false
-    fi
-    # Omitting chi exercises the router default.
-    if [ "$router" = gin ]; then set -- "$@" http_router=gin; fi
-    scaffold new "$template_dir" \
-      --output-dir="$output_dir" --run-hooks=never --no-prompt \
-      "Project=$project" "module_name=example.com/$project" "$@"
-    validate_project "$output_dir/$project" "$router" "$grpc"
-    if [ "$variant" = minimal ]; then
-      test ! -e "$output_dir/$project/conf/redis.yml"
-      test ! -e "$output_dir/$project/conf/tracer.yml"
-      test ! -e "$output_dir/$project/internal/common/server/health.go"
-    fi
-  done
-
-  # Exercise the public Make entry point and post-scaffold hook for each router.
-  project="$router-hook"
+for variant in full minimal no-preset; do
+  project="chi-$variant"
   output_dir="$tmp_dir/$project"
   mkdir -p "$output_dir"
-  printf 'Generating %s through Make with hooks...\n' "$router"
+  printf 'Generating chi (%s)...\n' "$variant"
+  set --
+  if [ "$variant" != no-preset ]; then set -- --preset=full; fi
+  grpc=true
+  if [ "$variant" = minimal ]; then
+    grpc=false
+    set -- "$@" only_super=false
+    set -- "$@" enable_grpc=false enable_trace=false enable_redis=false enable_health_check=false
+  fi
+  scaffold new "$template_dir" \
+    --output-dir="$output_dir" --run-hooks=never --no-prompt \
+    "Project=$project" "module_name=example.com/$project" "$@"
+  validate_project "$output_dir/$project" "$grpc"
+  if [ "$variant" = minimal ]; then
+    test ! -e "$output_dir/$project/conf/redis.yml"
+    test ! -e "$output_dir/$project/conf/tracer.yml"
+    test ! -e "$output_dir/$project/internal/common/server/health.go"
+  fi
+done
+
+# Exercise the public Make entry point and post-scaffold hook for both gRPC/seed modes.
+for mode in super demo; do
+  project="chi-hook-$mode"
+  output_dir="$tmp_dir/$project"
+  mkdir -p "$output_dir"
+  printf 'Generating chi (%s) through Make with hooks...\n' "$mode"
   grpc=true
   only_super=true
   expected_codes=71
-  if [ "$router" = gin ]; then grpc=false; only_super=false; expected_codes=78; fi
-  make -C "$template_dir" full "PROJECT=$project" "OUTPUT_DIR=$output_dir" "HTTP_ROUTER=$router" "ENABLE_GRPC=$grpc" "ONLY_SUPER=$only_super"
+  if [ "$mode" = demo ]; then grpc=false; only_super=false; expected_codes=78; fi
+  make -C "$template_dir" full "PROJECT=$project" "OUTPUT_DIR=$output_dir" "ENABLE_GRPC=$grpc" "ONLY_SUPER=$only_super"
   test -f "$output_dir/$project/internal/common/config/config.gen.go"
   test -f "$output_dir/$project/internal/app/modules.gen.go"
   test -x "$output_dir/$project/bin/$project"
@@ -177,34 +180,20 @@ for router in chi gin; do
     echo "default seed codes were not randomized" >&2
     exit 1
   fi
-  if [ "$router" = chi ]; then
-    chi_hook_seed_codes=$seed_codes
+  if [ "$mode" = super ]; then
+    super_hook_seed_codes=$seed_codes
   else
-    gin_hook_seed_codes=$seed_codes
+    demo_hook_seed_codes=$seed_codes
   fi
 done
 
 printf 'Checking JWT keys differ between generated projects...\n'
-chi_jwt_key=$(awk '$1 == "key:" { gsub(/"/, "", $2); print $2; exit }' "$tmp_dir/chi-full/chi-full/conf/auth.yml")
-gin_jwt_key=$(awk '$1 == "key:" { gsub(/"/, "", $2); print $2; exit }' "$tmp_dir/gin-full/gin-full/conf/auth.yml")
-test "$chi_jwt_key" != "$gin_jwt_key"
+full_jwt_key=$(awk '$1 == "key:" { gsub(/"/, "", $2); print $2; exit }' "$tmp_dir/chi-full/chi-full/conf/auth.yml")
+no_preset_jwt_key=$(awk '$1 == "key:" { gsub(/"/, "", $2); print $2; exit }' "$tmp_dir/chi-no-preset/chi-no-preset/conf/auth.yml")
+test "$full_jwt_key" != "$no_preset_jwt_key"
 
 printf 'Checking default seed codes differ between generated projects...\n'
-test "$chi_hook_seed_codes" != "$gin_hook_seed_codes"
-
-printf 'Checking invalid router values...\n'
-if make -C "$template_dir" full HTTP_ROUTER=invalid "OUTPUT_DIR=$tmp_dir/invalid-make" > "$tmp_dir/invalid-make.log" 2>&1; then
-  cat "$tmp_dir/invalid-make.log"
-  exit 1
-fi
-rg -q 'HTTP_ROUTER must be chi or gin' "$tmp_dir/invalid-make.log"
-if scaffold new "$template_dir" --output-dir="$tmp_dir/invalid-scaffold" \
-  --run-hooks=never --no-prompt --preset=full Project=invalid http_router=invalid > "$tmp_dir/invalid-scaffold.log" 2>&1; then
-  cat "$tmp_dir/invalid-scaffold.log"
-  exit 1
-fi
-rg -q 'http_router must be chi or gin' "$tmp_dir/invalid-scaffold.log"
-test ! -e "$tmp_dir/invalid-scaffold/invalid/go.mod"
+test "$super_hook_seed_codes" != "$demo_hook_seed_codes"
 
 printf 'Checking invalid gRPC selector values...\n'
 if make -C "$template_dir" full ENABLE_GRPC=invalid "OUTPUT_DIR=$tmp_dir/invalid-grpc-make" > "$tmp_dir/invalid-grpc-make.log" 2>&1; then
@@ -234,4 +223,4 @@ fi
 rg -q 'only_super must be true or false' "$tmp_dir/invalid-seed-scaffold.log"
 test ! -e "$tmp_dir/invalid-seed-scaffold/invalid/go.mod"
 
-printf 'All required-auth, PostgreSQL, router, optional-feature and hook checks passed.\n'
+printf 'All required-auth, PostgreSQL, optional-feature and hook checks passed.\n'

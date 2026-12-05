@@ -3,8 +3,10 @@ package auth
 import (
 	"context"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestChangePassword(t *testing.T) {
@@ -43,7 +45,7 @@ func TestChangePassword(t *testing.T) {
 	expectPasswordChangeLock(mock, false)
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-		sqlmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
+		pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
 	)
 	mock.ExpectRollback()
 	if err := m.ChangePassword(ctx, PasswordChangeInput{OldPassword: "wrong-password", NewPassword: "new-secret"}); !errors.Is(err, ErrIncorrectPassword) {
@@ -53,7 +55,7 @@ func TestChangePassword(t *testing.T) {
 	expectPasswordChangeLock(mock, false)
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-		sqlmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
+		pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
 	)
 	mock.ExpectRollback()
 	if err := m.ChangePassword(ctx, PasswordChangeInput{OldPassword: authTestPassword, NewPassword: authTestPassword}); !errors.Is(err, ErrSamePassword) {
@@ -63,9 +65,9 @@ func TestChangePassword(t *testing.T) {
 	expectPasswordChangeLock(mock, false)
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-		sqlmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
+		pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
 	)
-	mock.ExpectExec("UPDATE t_user SET password").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user SET password").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	if err := m.ChangePassword(ctx, PasswordChangeInput{OldPassword: authTestPassword, NewPassword: "x"}); err != nil {
 		t.Fatalf("change password: %v", err)
@@ -73,7 +75,7 @@ func TestChangePassword(t *testing.T) {
 
 	expectPasswordChangeLock(mock, false)
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnError(pgconn.ErrConnClosed)
 	mock.ExpectRollback()
 	if err := m.ChangePassword(ctx, PasswordChangeInput{OldPassword: authTestPassword, NewPassword: "another-secret"}); err == nil {
 		t.Fatal("database failure was ignored")
@@ -87,7 +89,7 @@ func TestChangePasswordRequiresCaptchaAfterThreeFailures(t *testing.T) {
 		expectPasswordChangeLock(mock, false)
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-			sqlmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
+			pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
 		)
 		mock.ExpectRollback()
 		err := m.ChangePassword(ctx, PasswordChangeInput{OldPassword: "wrong-password", NewPassword: "new-secret"})
@@ -107,9 +109,9 @@ func TestChangePasswordRequiresCaptchaAfterThreeFailures(t *testing.T) {
 	expectPasswordChangeLock(mock, false)
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-		sqlmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
+		pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
 	)
-	mock.ExpectExec("UPDATE t_user SET password").WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user SET password").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	if err := m.ChangePassword(ctx, PasswordChangeInput{
 		OldPassword: authTestPassword, NewPassword: "new-secret",
@@ -139,11 +141,11 @@ func TestChangePasswordLocksAfterSixFailures(t *testing.T) {
 		expectPasswordChangeLock(mock, false)
 		mock.ExpectBegin()
 		mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-			sqlmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
+			pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
 		)
 		mock.ExpectRollback()
 		if attempt == 6 {
-			mock.ExpectExec("UPDATE t_user SET metadata = jsonb_set").WithArgs(int64(6), sqlmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(sqlmock.NewResult(0, 1))
+			mock.ExpectExec("UPDATE t_user SET metadata = jsonb_set").WithArgs(int64(6), pgxmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(pgxmock.NewResult("EXEC", 1))
 		}
 		err := m.ChangePassword(ctx, input)
 		if attempt < 6 && !errors.Is(err, ErrIncorrectPassword) {
@@ -168,7 +170,7 @@ func TestPasswordChangeRejectsStaleAuthenticatedRequest(t *testing.T) {
 	expectPasswordChangeLock(mock, false)
 	mock.ExpectBegin()
 	mock.ExpectQuery("SELECT password, credential_version FROM t_user.*FOR UPDATE").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-		sqlmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(2)),
+		pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(2)),
 	)
 	mock.ExpectRollback()
 	if err := m.ChangePassword(ctx, PasswordChangeInput{OldPassword: authTestPassword, NewPassword: "new-secret"}); !errors.Is(err, ErrUnauthorized) {

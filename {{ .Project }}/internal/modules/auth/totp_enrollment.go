@@ -2,12 +2,13 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
@@ -65,8 +66,8 @@ func (m *Module) totpEnrollmentPolicy(ctx context.Context, identity authn.Identi
 		return true, false, nil
 	}
 	var skipped, everBound bool
-	err = m.store.SQL(ctx).QueryRowContext(ctx, `SELECT metadata @> '{"totp_enrollment_skipped":true}'::jsonb, totp_ever_bound FROM t_user WHERE id=$1 AND code=$2 AND credential_version=$3`, identity.UserID, identity.Code, identity.CredentialVersion).Scan(&skipped, &everBound)
-	if errors.Is(err, sql.ErrNoRows) {
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT metadata @> '{"totp_enrollment_skipped":true}'::jsonb, totp_ever_bound FROM t_user WHERE id=$1 AND code=$2 AND credential_version=$3`, identity.UserID, identity.Code, identity.CredentialVersion).Scan(&skipped, &everBound)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, ErrUnauthorized
 	}
 	if err != nil {
@@ -139,8 +140,8 @@ func (m *Module) BeginTOTPEnrollment(ctx context.Context, password string) (*TOT
 		return nil, err
 	}
 	var hash string
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, `SELECT password FROM t_user WHERE id = $1 AND credential_version = $2`, identity.UserID, identity.CredentialVersion).Scan(&hash); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT password FROM t_user WHERE id = $1 AND credential_version = $2`, identity.UserID, identity.CredentialVersion).Scan(&hash); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrUnauthorized
 		}
 		return nil, err
@@ -231,21 +232,21 @@ func (m *Module) ConfirmTOTPEnrollment(ctx context.Context, code string) (*TOTPE
 			return ErrTOTPAlreadyBound
 		}
 		now := time.Now().UnixMilli()
-		if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `INSERT INTO t_user_totp (user_id, secret_ciphertext, last_used_step, period_seconds) VALUES ($1, $2, $3, $4)`, identity.UserID, ciphertext, step, pending.PeriodSeconds); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_user_totp (user_id, secret_ciphertext, last_used_step, period_seconds) VALUES ($1, $2, $3, $4)`, identity.UserID, ciphertext, step, pending.PeriodSeconds); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `DELETE FROM t_user_recovery_code WHERE user_id = $1`, identity.UserID); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `DELETE FROM t_user_recovery_code WHERE user_id = $1`, identity.UserID); err != nil {
 			return err
 		}
 		for _, recovery := range codes {
-			if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `INSERT INTO t_user_recovery_code (user_id, code_hash) VALUES ($1, $2)`, identity.UserID, recoveryDigest(recovery)); err != nil {
+			if _, err := m.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_user_recovery_code (user_id, code_hash) VALUES ($1, $2)`, identity.UserID, recoveryDigest(recovery)); err != nil {
 				return err
 			}
 		}
 		if err := m.enrollmentNotice(txCtx, identity.UserID); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, totp_ever_bound = TRUE, updated_at = $1 WHERE id = $2`, now, identity.UserID); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, totp_ever_bound = TRUE, updated_at = $1 WHERE id = $2`, now, identity.UserID); err != nil {
 			return err
 		}
 		identity.CredentialVersion++
@@ -282,17 +283,17 @@ func (m *Module) ResetUserTOTP(ctx context.Context, userID int64) error {
 			return err
 		}
 		var id int64
-		err := m.store.SQL(txCtx).QueryRowContext(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, updated_at = $1 WHERE id = $2 RETURNING id`, time.Now().UnixMilli(), userID).Scan(&id)
-		if errors.Is(err, sql.ErrNoRows) {
+		err := m.store.SQL(txCtx).QueryRow(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, updated_at = $1 WHERE id = $2 RETURNING id`, time.Now().UnixMilli(), userID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrTOTPUserNotFound
 		}
 		if err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(txCtx).ExecContext(txCtx, `DELETE FROM t_user_recovery_code WHERE user_id = $1`, userID); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `DELETE FROM t_user_recovery_code WHERE user_id = $1`, userID); err != nil {
 			return err
 		}
-		_, err = m.store.SQL(txCtx).ExecContext(txCtx, `DELETE FROM t_user_totp WHERE user_id = $1`, userID)
+		_, err = m.store.SQL(txCtx).Exec(txCtx, `DELETE FROM t_user_totp WHERE user_id = $1`, userID)
 		return err
 	})
 }

@@ -1,38 +1,39 @@
 package msg
 
 import (
-	"database/sql"
 	"errors"
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
-func expectStatusTx(mock sqlmock.Sqlmock) {
+func expectStatusTx(mock pgxmock.PgxPoolIface) {
 	mock.ExpectBegin()
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectExec("INSERT INTO t_user_msg_status").WillReturnResult(sqlmock.NewResult(0, 1))
-	mock.ExpectQuery("SELECT user_id FROM t_user_msg_status.*FOR UPDATE").WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(2))
+	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectExec("INSERT INTO t_user_msg_status").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	mock.ExpectQuery("SELECT user_id FROM t_user_msg_status.*FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"user_id"}).AddRow(2))
 }
 
-func expectStatusRefresh(mock sqlmock.Sqlmock) {
-	mock.ExpectExec("UPDATE t_user_msg_status").WillReturnResult(sqlmock.NewResult(0, 1))
+func expectStatusRefresh(mock pgxmock.PgxPoolIface) {
+	mock.ExpectExec("UPDATE t_user_msg_status").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 }
 
-func statusRows(count int64, latest, expiry any) *sqlmock.Rows {
+func statusRows(count int64, latest, expiry any) *pgxmock.Rows {
 	if v, ok := latest.(time.Time); ok {
 		latest = v.UnixMilli()
 	}
 	if v, ok := expiry.(time.Time); ok {
 		expiry = v.UnixMilli()
 	}
-	return sqlmock.NewRows([]string{"unread_count", "latest_unread_at", "next_refresh_at", "observed_at"}).AddRow(count, latest, expiry, time.Now().UnixMilli())
+	return pgxmock.NewRows([]string{"unread_count", "latest_unread_at", "next_refresh_at", "observed_at"}).AddRow(count, latest, expiry, time.Now().UnixMilli())
 }
 
 func TestUnreadCount(t *testing.T) {
 	m, mock := testModule(t)
-	mock.ExpectQuery("SELECT unread_count").WillReturnRows(statusRows(3, time.Now(), nil))
+	mock.ExpectQuery("SELECT unread_count").WithArgs(anySQLArgs{}).WillReturnRows(statusRows(3, time.Now(), nil))
 	if n, err := m.UnreadCount(t.Context(), 2); err != nil || n != 3 {
 		t.Fatal(n, err)
 	}
@@ -52,12 +53,12 @@ func TestStatusReadsOnlyPersistedRow(t *testing.T) {
 		}
 	}
 	// No aggregate, lock, or write is expected on the repeated polling path.
-	mock.ExpectQuery("SELECT unread_count").WillReturnRows(statusRows(0, nil, nil))
+	mock.ExpectQuery("SELECT unread_count").WithArgs(anySQLArgs{}).WillReturnRows(statusRows(0, nil, nil))
 	value, err := m.Status(t.Context(), 2)
 	if err != nil || value.Count != 0 || value.LatestUnreadAt != nil {
 		t.Fatal(value, err)
 	}
-	mock.ExpectQuery("SELECT unread_count").WillReturnError(sqlmock.ErrCancelled)
+	mock.ExpectQuery("SELECT unread_count").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.Status(t.Context(), 2); err == nil {
 		t.Fatal("database failure hidden")
 	}
@@ -69,15 +70,15 @@ func TestStatusReadsOnlyPersistedRow(t *testing.T) {
 func TestStatusRepairsOnlyMissingOrExpiredRows(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		m, mock := testModule(t)
-		query := mock.ExpectQuery("SELECT unread_count")
+		query := mock.ExpectQuery("SELECT unread_count").WithArgs(anySQLArgs{})
 		if missing {
-			query.WillReturnError(sql.ErrNoRows)
+			query.WillReturnError(pgx.ErrNoRows)
 		} else {
 			query.WillReturnRows(statusRows(1, time.Now(), time.Now().Add(-time.Second)))
 		}
 		expectStatusTx(mock)
 		expectStatusRefresh(mock)
-		mock.ExpectQuery("SELECT unread_count").WillReturnRows(statusRows(0, nil, nil))
+		mock.ExpectQuery("SELECT unread_count").WithArgs(anySQLArgs{}).WillReturnRows(statusRows(0, nil, nil))
 		mock.ExpectCommit()
 		value, err := m.Status(t.Context(), 2)
 		if err != nil || value.Count != 0 {
@@ -90,35 +91,35 @@ func TestStatusMutationFailuresRollback(t *testing.T) {
 	for stage := 0; stage < 6; stage++ {
 		m, mock := testModule(t)
 		mock.ExpectBegin()
-		lock := mock.ExpectExec("SELECT pg_advisory_xact_lock")
+		lock := mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{})
 		if stage == 0 {
-			lock.WillReturnError(sqlmock.ErrCancelled)
+			lock.WillReturnError(pgconn.ErrConnClosed)
 		} else {
-			lock.WillReturnResult(sqlmock.NewResult(0, 1))
-			insert := mock.ExpectExec("INSERT INTO t_user_msg_status")
+			lock.WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			insert := mock.ExpectExec("INSERT INTO t_user_msg_status").WithArgs(anySQLArgs{})
 			if stage == 1 {
-				insert.WillReturnError(sqlmock.ErrCancelled)
+				insert.WillReturnError(pgconn.ErrConnClosed)
 			} else {
-				insert.WillReturnResult(sqlmock.NewResult(0, 1))
-				query := mock.ExpectQuery("SELECT user_id FROM t_user_msg_status.*FOR UPDATE")
+				insert.WillReturnResult(pgxmock.NewResult("EXEC", 1))
+				query := mock.ExpectQuery("SELECT user_id FROM t_user_msg_status.*FOR UPDATE").WithArgs(anySQLArgs{})
 				if stage == 2 {
-					query.WillReturnError(sqlmock.ErrCancelled)
+					query.WillReturnError(pgconn.ErrConnClosed)
 				} else if stage == 3 {
-					query.WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(2).RowError(0, sqlmock.ErrCancelled))
+					query.WillReturnRows(pgxmock.NewRows([]string{"user_id"}).AddRow(2).RowError(0, pgconn.ErrConnClosed))
 				} else {
-					query.WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(2))
-					mock.ExpectExec("INSERT INTO t_msg_recipient").WillReturnResult(sqlmock.NewResult(0, 1))
-					update := mock.ExpectExec("UPDATE t_user_msg_status")
+					query.WillReturnRows(pgxmock.NewRows([]string{"user_id"}).AddRow(2))
+					mock.ExpectExec("INSERT INTO t_msg_recipient").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+					update := mock.ExpectExec("UPDATE t_user_msg_status").WithArgs(anySQLArgs{})
 					if stage == 4 {
-						update.WillReturnError(sqlmock.ErrCancelled)
+						update.WillReturnError(pgconn.ErrConnClosed)
 					} else {
-						update.WillReturnResult(sqlmock.NewResult(0, 1))
+						update.WillReturnResult(pgxmock.NewResult("EXEC", 1))
 					}
 				}
 			}
 		}
 		if stage == 5 {
-			mock.ExpectCommit().WillReturnError(sqlmock.ErrCancelled)
+			mock.ExpectCommit().WillReturnError(pgconn.ErrConnClosed)
 		} else {
 			mock.ExpectRollback()
 		}
@@ -131,18 +132,18 @@ func TestStatusMutationFailuresRollback(t *testing.T) {
 func TestExpireStatus(t *testing.T) {
 	for stage := 0; stage < 5; stage++ {
 		m, mock := testModule(t)
-		query := mock.ExpectQuery("SELECT user_id FROM t_user_msg_status.*LIMIT 100")
+		query := mock.ExpectQuery("SELECT user_id FROM t_user_msg_status.*LIMIT 100").WithArgs(anySQLArgs{})
 		switch stage {
 		case 0:
-			query.WillReturnError(sqlmock.ErrCancelled)
+			query.WillReturnError(pgconn.ErrConnClosed)
 		case 1:
-			query.WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow("invalid"))
+			query.WillReturnRows(pgxmock.NewRows([]string{"user_id"}).AddRow("invalid"))
 		case 2:
-			query.WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(2).RowError(0, sqlmock.ErrCancelled))
+			query.WillReturnRows(pgxmock.NewRows([]string{"user_id"}).AddRow(2).RowError(0, pgconn.ErrConnClosed))
 		case 3:
-			query.WillReturnRows(sqlmock.NewRows([]string{"user_id"}))
+			query.WillReturnRows(pgxmock.NewRows([]string{"user_id"}))
 		case 4:
-			query.WillReturnRows(sqlmock.NewRows([]string{"user_id"}).AddRow(2))
+			query.WillReturnRows(pgxmock.NewRows([]string{"user_id"}).AddRow(2))
 			expectStatusTx(mock)
 			expectStatusRefresh(mock)
 			mock.ExpectCommit()
@@ -166,12 +167,12 @@ func TestStatusUsesDatabaseObservationTime(t *testing.T) {
 			if ahead {
 				deadline = observed.Add(-time.Minute)
 			}
-			rows := sqlmock.NewRows([]string{"unread_count", "latest_unread_at", "next_refresh_at", "observed_at"}).AddRow(0, nil, deadline.UnixMilli(), observed.UnixMilli())
-			mock.ExpectQuery("SELECT unread_count").WillReturnRows(rows)
+			rows := pgxmock.NewRows([]string{"unread_count", "latest_unread_at", "next_refresh_at", "observed_at"}).AddRow(0, nil, deadline.UnixMilli(), observed.UnixMilli())
+			mock.ExpectQuery("SELECT unread_count").WithArgs(anySQLArgs{}).WillReturnRows(rows)
 			if ahead {
 				expectStatusTx(mock)
 				expectStatusRefresh(mock)
-				mock.ExpectQuery("SELECT unread_count").WillReturnRows(statusRows(1, deadline, nil))
+				mock.ExpectQuery("SELECT unread_count").WithArgs(anySQLArgs{}).WillReturnRows(statusRows(1, deadline, nil))
 				mock.ExpectCommit()
 			}
 			value, err := m.Status(t.Context(), 2)

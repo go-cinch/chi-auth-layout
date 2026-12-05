@@ -30,7 +30,7 @@ func TestActionGroupControlsPostgres(t *testing.T) {
 	dictionaries.SetPermissionGroups(groups)
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(t.Context(), query, args...); err != nil {
+		if _, err := store.DB.Exec(t.Context(), query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -46,7 +46,7 @@ func TestActionGroupControlsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRowContext(t.Context(), "SELECT id,username,code,credential_version FROM t_user WHERE id=2").Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(t.Context(), "SELECT id,username,code,credential_version FROM t_user WHERE id=2").Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	token, _, err := manager.Issue(identity)
@@ -121,7 +121,7 @@ func TestActionGroupControlsPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	var stored string
-	if err := store.DB.QueryRowContext(ctx, "SELECT action_group FROM t_action WHERE code='GRPCTRL1'").Scan(&stored); err != nil || stored != next {
+	if err := store.DB.QueryRow(ctx, "SELECT action_group FROM t_action WHERE code='GRPCTRL1'").Scan(&stored); err != nil || stored != next {
 		t.Fatalf("rename: %s %v", stored, err)
 	}
 	change = action.GroupChange{Operation: "delete", Word: next, ExpectedNames: names}

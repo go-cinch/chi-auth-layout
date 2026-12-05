@@ -65,6 +65,10 @@ func (m *Module) CheckHTTPSecurity(r *http.Request) error {
 	return nil
 }
 
+func (m *Module) SensitiveHTTPTarget(method, target string) bool {
+	return m.sensitiveTarget(method, target)
+}
+
 func (m *Module) sensitiveTarget(method, target string) bool {
 	relative, owned := RelativeAuthHTTPPath(path.Clean(target), m.httpPath)
 	if owned && ownsAuthHTTPMethod(relative, method) {

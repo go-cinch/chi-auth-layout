@@ -2,7 +2,6 @@ package action
 
 import (
 	"context"
-	"github.com/lib/pq"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -62,7 +61,7 @@ func (m *Module) LookupSummaries(ctx context.Context, executor db.SQLExecutor, c
 	if len(codes) == 0 {
 		return result, nil
 	}
-	rows, err := executor.QueryContext(ctx, "SELECT code, word, action_group, config - 'ui' - 'endpoints' FROM t_action WHERE code = ANY($1)", pq.Array(codes))
+	rows, err := executor.Query(ctx, "SELECT code, word, action_group, config - 'ui' - 'endpoints' FROM t_action WHERE code = ANY($1)", codes)
 	if err != nil {
 		return nil, err
 	}

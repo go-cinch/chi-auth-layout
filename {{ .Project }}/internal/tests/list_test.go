@@ -31,12 +31,12 @@ func TestActionGRPCStorageAndListProjection(t *testing.T) {
 		`[{"protocol":"grpc","method":null,"path":"/auth.v1.Dictionary/GetDictionary"}]`,
 		`[{"protocol":"grpc","method":[],"path":"/auth.v1.Dictionary/GetDictionary"}]`,
 	} {
-		if _, err := store.DB.ExecContext(ctx, `UPDATE t_action SET config = JSONB_SET(config, '{endpoints}', $1::JSONB) WHERE word = 'admin:read:system:dictionary'`, endpoints); err == nil {
+		if _, err := store.DB.Exec(ctx, `UPDATE t_action SET config = JSONB_SET(config, '{endpoints}', $1::JSONB) WHERE word = 'admin:read:system:dictionary'`, endpoints); err == nil {
 			t.Fatalf("accepted invalid persisted gRPC method: %s", endpoints)
 		}
 	}
 	endpoints := `[{"protocol":"http","method":"GET","path":"/dictionary/{id}"},{"protocol":"grpc","method":"GRPC","path":"/auth.v1.Dictionary/GetDictionary"}]`
-	if _, err := store.DB.ExecContext(ctx, `UPDATE t_action SET config = JSONB_SET(config, '{endpoints}', $1::JSONB) WHERE word = 'admin:read:system:dictionary'`, endpoints); err != nil {
+	if _, err := store.DB.Exec(ctx, `UPDATE t_action SET config = JSONB_SET(config, '{endpoints}', $1::JSONB) WHERE word = 'admin:read:system:dictionary'`, endpoints); err != nil {
 		t.Fatal(err)
 	}
 	catalog := localizer.Current()
@@ -68,7 +68,7 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -94,7 +94,7 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 	groups := usergroup.New(store, limits, actions, users)
 	// PostgreSQL rejects any attempted UPDATE here, including an accidental global unlock.
 	err := store.Tx(ctx, func(ctx context.Context) error {
-		if _, err := store.SQL(ctx).ExecContext(ctx, `SET TRANSACTION READ ONLY`); err != nil {
+		if _, err := store.SQL(ctx).Exec(ctx, `SET TRANSACTION READ ONLY`); err != nil {
 			return err
 		}
 		size := int32(50)
@@ -184,7 +184,7 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 	}
 	var status int16
 	var hasLock bool
-	if err := store.DB.QueryRowContext(ctx, `SELECT status,metadata ? 'lock_expired_at' FROM t_user WHERE id=101`).Scan(&status, &hasLock); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT status,metadata ? 'lock_expired_at' FROM t_user WHERE id=101`).Scan(&status, &hasLock); err != nil {
 		t.Fatal(err)
 	}
 	if status != user.StatusLocked || !hasLock {
@@ -199,7 +199,7 @@ func TestRoleExactPermissionGroupPostgres(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -270,7 +270,7 @@ func TestRoleAllPermissionGroupsPostgres(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -352,7 +352,7 @@ func TestRoleKeywordPostgres(t *testing.T) {
 	localizer := testLocalization(t, store)
 	_ = localizer
 	ctx := t.Context()
-	_, err := store.DB.ExecContext(ctx, `INSERT INTO t_role (id,name,word,action) VALUES
+	_, err := store.DB.Exec(ctx, `INSERT INTO t_role (id,name,word,action) VALUES
 		(101,'Needle name','keyword.first',''),
 		(102,'Other','keyword.needle',''),
 		(103,'Needle both','keyword.needle.both',''),
@@ -407,7 +407,7 @@ func TestActionKeywordPostgres(t *testing.T) {
 	localizer := testLocalization(t, store)
 	_ = localizer
 	ctx := t.Context()
-	_, err := store.DB.ExecContext(ctx, `INSERT INTO t_action(id,word,code,action_group,config) VALUES
+	_, err := store.DB.Exec(ctx, `INSERT INTO t_action(id,word,code,action_group,config) VALUES
  (101,'admin:read:qtest:qmatch-first','QKEY0001','admin:keyword:record','{"bindings":[],"ui":[],"endpoints":[]}'),
  (102,'admin:read:qtest:qmatch-other','QKEY0002','admin:keyword:record','{"bindings":[],"ui":[],"endpoints":[]}'),
  (103,'admin:read:qtest:third','QMATCH03','admin:other:record','{"bindings":[],"ui":[],"endpoints":[]}'),
@@ -464,7 +464,7 @@ func TestUserKeywordPostgres(t *testing.T) {
 	localizer := testLocalization(t, store)
 	_ = localizer
 	ctx := t.Context()
-	_, err := store.DB.ExecContext(ctx, `INSERT INTO t_user (id,username,code,password,status) VALUES
+	_, err := store.DB.Exec(ctx, `INSERT INTO t_user (id,username,code,password,status) VALUES
 		(101,'qtest_qmatch','UKEY0001','hash',1),
 		(102,'qtest_other','QMATCH02','hash',0),
 		(103,'qtest_qmatch_both','QMATCH03','hash',1),
@@ -576,7 +576,7 @@ func TestActionLocalizedCatalogPostgres(t *testing.T) {
 	}
 	raw := json.RawMessage(encoded)
 	var before json.RawMessage
-	if err := store.DB.QueryRowContext(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&before); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&before); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := dictionaries.PublishCatalog(t.Context(), dictionary.PublishCatalogInput{ExpectedValue: before, Value: raw}); err != nil {

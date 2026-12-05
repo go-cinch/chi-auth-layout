@@ -12,7 +12,7 @@ import (
 // before an older persisted projection has been rebuilt or a replica has polled.
 // Resolve candidates before counting and pagination, never just the current page.
 func (m *Module) matchingMappings(ctx context.Context, input ListActionsInput, catalog localization.Catalog, where string, args []any) (map[string]Config, error) {
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, "SELECT word, config FROM t_action"+where, args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, "SELECT word, config FROM t_action"+where, args...)
 	if err != nil {
 		return nil, err
 	}

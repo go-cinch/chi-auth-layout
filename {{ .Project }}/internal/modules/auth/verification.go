@@ -3,17 +3,13 @@ package auth
 import (
 	"context"
 	"crypto/cipher"
-	"crypto/hmac"
-	"crypto/sha256"
-	"database/sql"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -43,10 +39,12 @@ type VerificationConfig struct {
 	RateLimitMaxAttempts   int64
 	TOTPAccountNamePrefix  string
 	Issuer                 string
-	EncryptionKeyFile      string
-	// A domain-separated key derived from the persisted JWT key is the local
-	// default. Deployments can supply an independent base64-encoded 32-byte key.
-	SigningKey string
+	// EncryptionKey is a base64-encoded 32-byte AES key that protects stored
+	// TOTP secrets and verification state. It is independent of the JWT key so
+	// rotating session signing never strands enrolled authenticators.
+	// EncryptionKeyFile, when set, takes precedence and holds the same encoding.
+	EncryptionKey     string
+	EncryptionKeyFile string
 }
 
 type Verification struct {
@@ -64,7 +62,7 @@ func NewVerification(store *db.Store, state VerificationStateStore, cfg Verifica
 }
 
 func newVerification(store *db.Store, state VerificationStateStore, cfg VerificationConfig) (*Verification, error) {
-	if store == nil || strings.TrimSpace(cfg.Issuer) == "" || len(cfg.SigningKey) < 32 {
+	if store == nil || strings.TrimSpace(cfg.Issuer) == "" {
 		return nil, errors.New("invalid verification configuration")
 	}
 	if cfg.LoginTicketTTL < time.Millisecond || cfg.LoginTicketTTL%time.Millisecond != 0 {
@@ -85,19 +83,9 @@ func newVerification(store *db.Store, state VerificationStateStore, cfg Verifica
 	if cfg.RateLimitMaxAttempts <= 0 {
 		return nil, errors.New("auth.verification.rateLimit.maxAttempts must be positive")
 	}
-	// Keep this cryptographic domain stable: changing it would strand stored TOTP secrets.
-	mac := hmac.New(sha256.New, []byte(cfg.SigningKey))
-	_, _ = mac.Write([]byte("auth/mfa/encryption/v1\x00" + cfg.Issuer))
-	key := mac.Sum(nil)
-	if cfg.EncryptionKeyFile != "" {
-		raw, err := os.ReadFile(cfg.EncryptionKeyFile)
-		if err != nil {
-			return nil, fmt.Errorf("read verification encryption key: %w", err)
-		}
-		key, err = base64.StdEncoding.DecodeString(strings.TrimSpace(string(raw)))
-		if err != nil {
-			return nil, errors.New("verification encryption key file must contain base64")
-		}
+	key, err := verificationKey(cfg)
+	if err != nil {
+		return nil, err
 	}
 	aead, err := verificationCipher(key)
 	if err != nil {
@@ -171,8 +159,8 @@ func (m *Verification) attempt(ctx context.Context, identity authn.Identity) err
 func (m *Verification) lockIdentity(ctx context.Context, identity authn.Identity) error {
 	var version int64
 	var status int16
-	err := m.db.SQL(ctx).QueryRowContext(ctx, `SELECT credential_version, status FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&version, &status)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.db.SQL(ctx).QueryRow(ctx, `SELECT credential_version, status FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&version, &status)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	}
 	if err != nil {

@@ -3,10 +3,12 @@ package auth
 import (
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
 	"{{ .Computed.module_name_final }}/internal/common/config"
@@ -14,14 +16,11 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/modules"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
-{{ if eq .Computed.http_router_final "gin" }}
-	"github.com/gin-gonic/gin"
-{{ else }}
+
 	"github.com/go-chi/chi/v5"
-{{ end }}
 )
 
-func permissionRows() *sqlmock.Rows { return sqlmock.NewRows([]string{"word", "config"}) }
+func permissionRows() *pgxmock.Rows { return pgxmock.NewRows([]string{"word", "config"}) }
 
 func installAuthCatalog(t *testing.T, localizer *localization.Module) {
 	t.Helper()
@@ -113,11 +112,11 @@ func TestPermissions(t *testing.T) {
 			expected := mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin")
 			switch kind {
 			case "query":
-				expected.WillReturnError(sqlmock.ErrCancelled)
+				expected.WillReturnError(pgconn.ErrConnClosed)
 			case "scan":
 				expected.WillReturnRows(permissionRows().AddRow(nil, "{}"))
 			case "row":
-				expected.WillReturnRows(permissionRows().AddRow("admin:read:system:user", userReadPermissionConfig).RowError(0, sqlmock.ErrCancelled))
+				expected.WillReturnRows(permissionRows().AddRow("admin:read:system:user", userReadPermissionConfig).RowError(0, pgconn.ErrConnClosed))
 			case "invalid-config":
 				expected.WillReturnRows(permissionRows().AddRow("admin:read:system:user", `{"bindings":[{"resource_key":"admin:system:user","operation":"read","feature_keys":["admin:system:user:missing"]}],"ui":[],"endpoints":[]}`))
 			}
@@ -224,19 +223,13 @@ type permissionRouteTestModule struct{}
 
 func (permissionRouteTestModule) Name() string { return "/user" }
 
-{{ if eq .Computed.http_router_final "gin" -}}
-func (permissionRouteTestModule) HTTP(r *gin.RouterGroup) {
-	r.GET("/:id", func(c *gin.Context) { server.WriteOK(c.Writer) })
-	r.GET("/summary", func(c *gin.Context) { server.WriteOK(c.Writer) })
-}
-{{ else -}}
 func (permissionRouteTestModule) HTTP() http.Handler {
 	r := chi.NewRouter()
 	r.Get("/{id}", func(w http.ResponseWriter, _ *http.Request) { server.WriteOK(w) })
 	r.Get("/summary", func(w http.ResponseWriter, _ *http.Request) { server.WriteOK(w) })
 	return r
 }
-{{ end }}
+
 func TestGatewayRoutePrecedenceWithoutLocalAuthorization(t *testing.T) {
 	for _, enabled := range []bool{true, false} {
 		name := "local_authorization_disabled"

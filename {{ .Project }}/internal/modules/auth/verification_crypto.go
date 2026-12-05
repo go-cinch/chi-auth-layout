@@ -5,8 +5,37 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"os"
+	"strings"
 )
+
+// verificationKey resolves the dedicated MFA encryption key. It deliberately
+// never falls back to the JWT signing key: session-key rotation must not make
+// stored TOTP secrets undecryptable.
+func verificationKey(cfg VerificationConfig) ([]byte, error) {
+	encoded, source := cfg.EncryptionKey, "auth.verification.encryptionKey"
+	if cfg.EncryptionKeyFile != "" {
+		raw, err := os.ReadFile(cfg.EncryptionKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("read verification encryption key: %w", err)
+		}
+		encoded, source = string(raw), "auth.verification.encryptionKeyFile"
+	}
+	encoded = strings.TrimSpace(encoded)
+	if encoded == "" {
+		return nil, errors.New("auth.verification.encryptionKey or auth.verification.encryptionKeyFile is required")
+	}
+	key, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("%s must contain base64", source)
+	}
+	if len(key) != 32 {
+		return nil, fmt.Errorf("%s must decode to 32 bytes", source)
+	}
+	return key, nil
+}
 
 func verificationCipher(key []byte) (cipher.AEAD, error) {
 	if len(key) != 32 {

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 type retrySMTP struct {
@@ -41,11 +41,11 @@ func TestEmailWorkerSMTPOutcomes(t *testing.T) {
 			n := min(failures+1, limit)
 			for attempt := 1; attempt <= n; attempt++ {
 				mock.ExpectBegin()
-				mock.ExpectQuery("SELECT recipient, expired_at").WillReturnRows(sqlmock.NewRows([]string{"recipient", "expired_at", "delivery_attempts", "delivery_after", "purpose", "created_at", "notice_detail", "account", "language", "user_id", "delivery_mac", "timezone"}).AddRow("to@example.test", expires, attempt-1, 0, "login", expires-60000, "", "t***", "en-US", 0, codes.deliveryMAC("ticket", emailAttempt{recipient: "to@example.test", expires: expires, purpose: "login", created: expires - 60000, account: "t***", language: "en-US"}), "Asia/Tokyo"))
-				mock.ExpectExec("UPDATE t_auth_email_code SET delivery_attempts").WithArgs("ticket", attempt, sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectQuery("SELECT recipient, expired_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"recipient", "expired_at", "delivery_attempts", "delivery_after", "purpose", "created_at", "notice_detail", "account", "language", "user_id", "delivery_mac", "timezone"}).AddRow("to@example.test", expires, attempt-1, 0, "login", expires-60000, "", "t***", "en-US", 0, codes.deliveryMAC("ticket", emailAttempt{recipient: "to@example.test", expires: expires, purpose: "login", created: expires - 60000, account: "t***", language: "en-US"}), "Asia/Tokyo"))
+				mock.ExpectExec("UPDATE t_auth_email_code SET delivery_attempts").WithArgs("ticket", attempt, pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 				mock.ExpectCommit()
 				accepted := attempt > failures
-				mock.ExpectExec("UPDATE t_auth_email_code SET").WithArgs("ticket", attempt, accepted, !accepted && attempt == limit, sqlmock.AnyArg(), sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+				mock.ExpectExec("UPDATE t_auth_email_code SET").WithArgs("ticket", attempt, accepted, !accepted && attempt == limit, pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 			}
 			if err := codes.handleEmail(t.Context(), "ticket", "auth_email_interactive"); err != nil {
 				t.Fatal(err)
@@ -73,7 +73,7 @@ func TestEmailWorkerSMTPOutcomes(t *testing.T) {
 func TestEmailWorkerSkipsStaleOrAlreadyDelivered(t *testing.T) {
 	codes, mock, smtp := newEmailCodeTest(t)
 	mock.ExpectBegin()
-	mock.ExpectQuery("AND NOT delivered AND NOT consumed AND expired_at >").WillReturnRows(sqlmock.NewRows([]string{"recipient", "expired_at", "delivery_attempts", "delivery_after", "purpose", "created_at", "notice_detail", "account", "language", "user_id", "delivery_mac", "timezone"}))
+	mock.ExpectQuery("AND NOT delivered AND NOT consumed AND expired_at >").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"recipient", "expired_at", "delivery_attempts", "delivery_after", "purpose", "created_at", "notice_detail", "account", "language", "user_id", "delivery_mac", "timezone"}))
 	mock.ExpectCommit()
 	if err := codes.handleEmail(t.Context(), "stale", "auth_email_interactive"); err != nil || smtp.body != "" {
 		t.Fatal("stale job was sent or retained")
@@ -102,8 +102,8 @@ func TestEmailWorkerHonorsReducedSendLimit(t *testing.T) {
 	codes.config.SendLimit = 2
 	expires := time.Now().Add(time.Minute).UnixMilli()
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT recipient, expired_at").WillReturnRows(sqlmock.NewRows([]string{"recipient", "expired_at", "delivery_attempts", "delivery_after", "purpose", "created_at", "notice_detail", "account", "language", "user_id", "delivery_mac", "timezone"}).AddRow("to@example.test", expires, 3, 0, "login", 0, "", "t***", "en-US", 0, codes.deliveryMAC("ticket", emailAttempt{recipient: "to@example.test", expires: expires, purpose: "login", account: "t***", language: "en-US"}), "Asia/Tokyo"))
-	mock.ExpectExec("UPDATE t_auth_email_code SET consumed = TRUE").WithArgs("ticket", sqlmock.AnyArg()).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectQuery("SELECT recipient, expired_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"recipient", "expired_at", "delivery_attempts", "delivery_after", "purpose", "created_at", "notice_detail", "account", "language", "user_id", "delivery_mac", "timezone"}).AddRow("to@example.test", expires, 3, 0, "login", 0, "", "t***", "en-US", 0, codes.deliveryMAC("ticket", emailAttempt{recipient: "to@example.test", expires: expires, purpose: "login", account: "t***", language: "en-US"}), "Asia/Tokyo"))
+	mock.ExpectExec("UPDATE t_auth_email_code SET consumed = TRUE").WithArgs("ticket", pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	mock.ExpectCommit()
 	if err := codes.handleEmail(t.Context(), "ticket", "auth_email_interactive"); err != nil || smtp.body != "" {
 		t.Fatal("sent beyond lowered limit", err)

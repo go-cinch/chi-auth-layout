@@ -83,14 +83,14 @@
 - Let the shared slog setup supply standard metadata (`time`, `level`, `v`, `caller`) and trace correlation fields.
 - Keep fixed prose lowercase, preserve the original case of values, and redact sensitive data before placing it in either `msg` or additional fields.
 
-HTTP access logs in both Chi and Gin must include these structured fields:
+HTTP access logs must include these structured fields:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
 | `method` | string | HTTP request method, such as `GET`. |
 | `status` | integer | Written HTTP response status, such as `500`; use `0` when a request is aborted before any response is written. |
 | `duration_ms` | integer | Non-negative elapsed request time in milliseconds. |
-| `route` | string | Matched route template in the router's syntax, such as `/user/{id}` or `/user/:id`; use `"-"` when no template is available. |
+| `route` | string | Matched chi route template, such as `/user/{id}`; use `"-"` when no template is available. |
 | `path` | string | Redacted request path, excluding the query string; use `"-"` when routing has not resolved the parameters needed for safe redaction, including unmatched requests and unresolved Chi mount/catch-all paths. |
 
 - Build `msg` and its structured fields from the same captured values so they agree, including duration and redaction.

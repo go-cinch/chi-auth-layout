@@ -4,7 +4,7 @@
 
 - Keep database connection setup, optional database creation, pool configuration, transactions, and embedded migrations in this package.
 - Keep business SQL and domain queries inside their owning capability packages.
-- Expose small database abstractions only when they are used by multiple capabilities; prefer `*sql.DB`, `*sql.Tx`, and the existing `SQLExecutor` interface.
+- Expose small database abstractions only when they are used by multiple capabilities; prefer `*pgxpool.Pool`, `pgx.Tx`, and the existing `SQLExecutor` interface.
 - Propagate `context.Context` through every database operation.
 
 ## Connection Lifecycle
@@ -25,7 +25,7 @@ Correct: both executor selection and the operation use the callback context.
 
 ```go
 return store.Tx(ctx, func(txCtx context.Context) error {
-    _, err := store.SQL(txCtx).ExecContext(txCtx, query, args...)
+    _, err := store.SQL(txCtx).Exec(txCtx, query, args...)
     return err
 })
 ```
@@ -34,8 +34,8 @@ Incorrect: the outer context selects a non-transactional executor when it has no
 
 ```go
 return store.Tx(ctx, func(txCtx context.Context) error {
-    _, err := store.SQL(ctx).ExecContext(ctx, query, args...)
-    // store.DB.ExecContext(txCtx, query, args...) also bypasses the transaction.
+    _, err := store.SQL(ctx).Exec(ctx, query, args...)
+    // store.DB.Exec(txCtx, query, args...) also bypasses the transaction.
     return err
 })
 ```

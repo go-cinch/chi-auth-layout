@@ -5,11 +5,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/lib/pq"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 func TestMissingDatabaseErrors(t *testing.T) {
-	if !isMissingDatabase(&pq.Error{Code: "3D000"}) || isMissingDatabase(errors.New("x")) {
+	if !isMissingDatabase(&pgconn.PgError{Code: "3D000"}) || isMissingDatabase(errors.New("x")) {
 		t.Fatal("postgres missing database detection failed")
 	}
 }

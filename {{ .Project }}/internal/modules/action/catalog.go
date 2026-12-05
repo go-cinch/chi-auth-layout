@@ -76,7 +76,7 @@ func (m *Module) Catalog(ctx context.Context, fields report.Fields) (*CatalogRes
 		value.ResourceCatalog = catalog.ResourceCatalog
 	}
 	if fields.Has("defined_actions") {
-		rows, err := m.store.SQL(ctx).QueryContext(ctx, "SELECT id, word FROM t_action ORDER BY id")
+		rows, err := m.store.SQL(ctx).Query(ctx, "SELECT id, word FROM t_action ORDER BY id")
 		if err != nil {
 			return nil, err
 		}

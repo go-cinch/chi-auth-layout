@@ -1,23 +1,23 @@
 package auth
 
 import (
-	"database/sql"
 	"errors"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
-func expectEnrollmentPreference(mock sqlmock.Sqlmock, skipped, everBound bool) {
-	mock.ExpectQuery("SELECT metadata @>").WithArgs(int64(3), "EXP78RGH", int64(1)).WillReturnRows(sqlmock.NewRows([]string{"skipped", "ever_bound"}).AddRow(skipped, everBound))
+func expectEnrollmentPreference(mock pgxmock.PgxPoolIface, skipped, everBound bool) {
+	mock.ExpectQuery("SELECT metadata @>").WithArgs(int64(3), "EXP78RGH", int64(1)).WillReturnRows(pgxmock.NewRows([]string{"skipped", "ever_bound"}).AddRow(skipped, everBound))
 }
 
-func expectPasswordResetOrigin(mock sqlmock.Sqlmock, afterAdminReset bool) {
-	mock.ExpectQuery("SELECT admin_password_reset_pending FROM t_user").
+func expectPasswordResetOrigin(mock pgxmock.PgxPoolIface, afterAdminReset bool) {
+	mock.ExpectQuery("SELECT admin_password_reset_pending FROM t_user").WithArgs(anySQLArgs{}).
 		WithArgs(int64(3), "EXP78RGH", int64(1), userStatusActive).
-		WillReturnRows(sqlmock.NewRows([]string{"admin_password_reset_pending"}).AddRow(afterAdminReset))
+		WillReturnRows(pgxmock.NewRows([]string{"admin_password_reset_pending"}).AddRow(afterAdminReset))
 }
 
 func TestOptionalEnrollmentPolicy(t *testing.T) {
@@ -116,14 +116,14 @@ func TestSkipTOTPBindingPersistsWithCredentialAndHistoryChecks(t *testing.T) {
 	m, mock, ctx, _, _ := newVerificationTest(t)
 	m.verification.config.TOTPEnrollmentOptional = true
 	for _, rows := range []int64{1, 0} {
-		mock.ExpectExec("UPDATE t_user SET metadata.*totp_enrollment_skipped.*credential_version=.*totp_ever_bound IS FALSE.*NOT EXISTS").WithArgs(sqlmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).WillReturnResult(sqlmock.NewResult(0, rows))
+		mock.ExpectExec("UPDATE t_user SET metadata.*totp_enrollment_skipped.*credential_version=.*totp_ever_bound IS FALSE.*NOT EXISTS").WithArgs(pgxmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).WillReturnResult(pgxmock.NewResult("EXEC", rows))
 		err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true})
 		if rows == 1 && err != nil || rows == 0 && !errors.Is(err, ErrTOTPEnrollmentRequired) {
 			t.Fatal(err)
 		}
 	}
-	mock.ExpectExec("UPDATE t_user SET metadata").WillReturnError(sql.ErrConnDone)
-	if err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true}); !errors.Is(err, sql.ErrConnDone) {
+	mock.ExpectExec("UPDATE t_user SET metadata").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
+	if err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true}); !errors.Is(err, pgconn.ErrConnClosed) {
 		t.Fatal(err)
 	}
 	if err := mock.ExpectationsWereMet(); err != nil {
@@ -143,7 +143,7 @@ func TestSkipPasswordRequiresTOTPAndPreservesCredentialVersion(t *testing.T) {
 	}
 	expectPasswordResetOrigin(mock, true)
 	expectTOTPBound(mock, true)
-	mock.ExpectExec("UPDATE t_user SET last_logged_in_at=CASE WHEN login_count=0.*login_count=CASE WHEN login_count=0 THEN 1 ELSE login_count END.*WHERE id=.*credential_version=.*status=").WithArgs(sqlmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec("UPDATE t_user SET last_logged_in_at=CASE WHEN login_count=0.*login_count=CASE WHEN login_count=0 THEN 1 ELSE login_count END.*WHERE id=.*credential_version=.*status=").WithArgs(pgxmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).WillReturnResult(pgxmock.NewResult("EXEC", 1))
 	if err := m.SkipOnboarding(ctx, OnboardingPreferences{PasswordResetSkipped: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -207,7 +207,7 @@ func TestOnboardingVisibilityPreservesRequiredPolicies(t *testing.T) {
 				expectEnrollmentPreference(mock, false, tc.recovery)
 			}
 			if !tc.optional {
-				mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(""))
+				mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(""))
 			}
 			expectPasswordResetOrigin(mock, false)
 			status, err := m.Status(ctx, StatusQuery{Purpose: "onboarding", Fields: report.Fields{"requirements"}})

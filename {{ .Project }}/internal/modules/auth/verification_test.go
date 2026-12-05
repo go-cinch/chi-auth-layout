@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -11,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
@@ -106,11 +107,11 @@ func (s *testVerificationStore) ResetAttempts(_ context.Context, key string) err
 	return nil
 }
 
-func newVerificationTest(t *testing.T) (*Module, sqlmock.Sqlmock, context.Context, authn.Identity, *testVerificationStore) {
+func newVerificationTest(t *testing.T) (*Module, pgxmock.PgxPoolIface, context.Context, authn.Identity, *testVerificationStore) {
 	t.Helper()
 	state := &testVerificationStore{values: map[string]string{}}
 	m, manager, mock := newAuthTestModuleWithVerification(t, func(store *db.Store) *Verification {
-		verification, err := NewVerification(store, state, VerificationConfig{TOTPEnabled: true, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: 30 * time.Second, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10, Issuer: "test", SigningKey: authTestKey})
+		verification, err := NewVerification(store, state, VerificationConfig{TOTPEnabled: true, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: 30 * time.Second, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10, Issuer: "test", EncryptionKey: authTestEncryptionKey})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -135,22 +136,22 @@ func newVerificationTest(t *testing.T) (*Module, sqlmock.Sqlmock, context.Contex
 	return m, mock, request.Context(), identity, state
 }
 
-func expectTOTPBound(mock sqlmock.Sqlmock, enabled bool) {
-	mock.ExpectQuery("SELECT EXISTS").WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"exists"}).AddRow(enabled))
+func expectTOTPBound(mock pgxmock.PgxPoolIface, enabled bool) {
+	mock.ExpectQuery("SELECT EXISTS").WithArgs(int64(3)).WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(enabled))
 }
 
-func expectVerificationLock(mock sqlmock.Sqlmock, version int64) {
+func expectVerificationLock(mock pgxmock.PgxPoolIface, version int64) {
 	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT credential_version, status").WithArgs(int64(3), "EXP78RGH").WillReturnRows(sqlmock.NewRows([]string{"version", "status"}).AddRow(version, 1))
+	mock.ExpectQuery("SELECT credential_version, status").WithArgs(int64(3), "EXP78RGH").WillReturnRows(pgxmock.NewRows([]string{"version", "status"}).AddRow(version, 1))
 }
 
-func expectTOTPFactor(t *testing.T, m *Module, mock sqlmock.Sqlmock, secret string, step int64) {
+func expectTOTPFactor(t *testing.T, m *Module, mock pgxmock.PgxPoolIface, secret string, step int64) {
 	t.Helper()
 	sealed, err := sealVerification(m.verification.cipher, secret, "totp:3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT secret_ciphertext, last_used_step").WithArgs(int64(3)).WillReturnRows(sqlmock.NewRows([]string{"secret", "step", "period_seconds"}).AddRow(sealed, step, 30))
+	mock.ExpectQuery("SELECT secret_ciphertext, last_used_step").WithArgs(int64(3)).WillReturnRows(pgxmock.NewRows([]string{"secret", "step", "period_seconds"}).AddRow(sealed, step, 30))
 }
 
 type delayedSensitiveStore struct {
@@ -177,7 +178,7 @@ func TestVerificationConfiguration(t *testing.T) {
 		t.Fatal("invalid config accepted")
 	}
 	file := filepath.Join(t.TempDir(), "key")
-	cfg := VerificationConfig{TOTPEnabled: true, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: 30 * time.Second, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10, Issuer: "test", SigningKey: authTestKey, EncryptionKeyFile: file}
+	cfg := VerificationConfig{TOTPEnabled: true, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: 30 * time.Second, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10, Issuer: "test", EncryptionKey: authTestEncryptionKey, EncryptionKeyFile: file}
 	if _, err := NewVerification(m.store, nil, cfg); err == nil {
 		t.Fatal("missing key accepted")
 	}
@@ -193,6 +194,22 @@ func TestVerificationConfiguration(t *testing.T) {
 	if _, err := NewVerification(m.store, nil, cfg); err != nil {
 		t.Fatal(err)
 	}
+	inline := cfg
+	inline.EncryptionKeyFile = ""
+	if _, err := NewVerification(m.store, nil, inline); err != nil {
+		t.Fatal("inline key rejected:", err)
+	}
+	for name, key := range map[string]string{
+		"empty":       "",
+		"not base64":  "bad!",
+		"short":       "c2hvcnQ=",
+		"jwt-like":    authTestKey,
+	} {
+		inline.EncryptionKey = key
+		if _, err := NewVerification(m.store, nil, inline); err == nil {
+			t.Fatalf("%s encryption key accepted", name)
+		}
+	}
 }
 
 func TestVerificationRejectsInvalidTimingConfiguration(t *testing.T) {
@@ -201,7 +218,7 @@ func TestVerificationRejectsInvalidTimingConfiguration(t *testing.T) {
 		{0, time.Minute}, {-time.Second, time.Minute}, {1500 * time.Millisecond, time.Minute},
 		{30 * time.Second, 0}, {30 * time.Second, -time.Minute}, {30 * time.Second, time.Microsecond},
 	} {
-		_, err := NewVerification(m.store, nil, VerificationConfig{TOTPEnabled: true, Issuer: "test", SigningKey: authTestKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: timing.period, TOTPEnrollmentTTL: timing.ttl, SensitiveLifetime: time.Hour, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10})
+		_, err := NewVerification(m.store, nil, VerificationConfig{TOTPEnabled: true, Issuer: "test", EncryptionKey: authTestEncryptionKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: timing.period, TOTPEnrollmentTTL: timing.ttl, SensitiveLifetime: time.Hour, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10})
 		if err == nil {
 			t.Fatal("invalid Verification timing configuration accepted", timing)
 		}
@@ -216,12 +233,12 @@ func TestVerificationRateLimitConfiguration(t *testing.T) {
 	}{
 		{0, 10}, {-time.Second, 10}, {time.Microsecond, 10}, {time.Minute, 0}, {time.Minute, -1},
 	} {
-		cfg := VerificationConfig{TOTPEnabled: true, Issuer: "test", SigningKey: authTestKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: time.Minute, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: limit.window, RateLimitMaxAttempts: limit.max}
+		cfg := VerificationConfig{TOTPEnabled: true, Issuer: "test", EncryptionKey: authTestEncryptionKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: time.Minute, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: limit.window, RateLimitMaxAttempts: limit.max}
 		if _, err := NewVerification(m.store, nil, cfg); err == nil {
 			t.Fatal("invalid Verification rate limit accepted", limit)
 		}
 	}
-	cfg := VerificationConfig{TOTPEnabled: true, Issuer: "test", SigningKey: authTestKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: time.Minute, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: 1500 * time.Millisecond, RateLimitMaxAttempts: 3}
+	cfg := VerificationConfig{TOTPEnabled: true, Issuer: "test", EncryptionKey: authTestEncryptionKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: time.Minute, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: time.Hour, RateLimitWindow: 1500 * time.Millisecond, RateLimitMaxAttempts: 3}
 	if _, err := NewVerification(m.store, nil, cfg); err != nil {
 		t.Fatal("valid custom Verification rate limit rejected", err)
 	}
@@ -263,7 +280,7 @@ func TestVerificationAttemptsShareOnlyCredentialVersion(t *testing.T) {
 func TestSensitiveLifetimeConfiguration(t *testing.T) {
 	m, _, _, _, _ := newVerificationTest(t)
 	for _, lifetime := range []time.Duration{0, -time.Second, time.Microsecond} {
-		cfg := VerificationConfig{TOTPEnabled: true, Issuer: "test", SigningKey: authTestKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: time.Minute, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: lifetime, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10}
+		cfg := VerificationConfig{TOTPEnabled: true, Issuer: "test", EncryptionKey: authTestEncryptionKey, LoginTicketTTL: 5 * time.Minute, TOTPPeriod: time.Minute, TOTPEnrollmentTTL: 5 * time.Minute, SensitiveLifetime: lifetime, RateLimitWindow: 5 * time.Minute, RateLimitMaxAttempts: 10}
 		if _, err := NewVerification(m.store, nil, cfg); err == nil {
 			t.Fatal("invalid sensitive-operation window accepted", lifetime)
 		}

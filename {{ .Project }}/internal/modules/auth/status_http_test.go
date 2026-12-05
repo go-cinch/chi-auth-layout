@@ -5,7 +5,7 @@ import (
 	"net/url"
 	"testing"
 
-	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestStatusQueryContract(t *testing.T) {
@@ -60,7 +60,7 @@ func TestStatusHTTPBoundaries(t *testing.T) {
 	if response := emailHTTP(t, m, t.Context(), "GET", "/status?purpose=sensitive&f=methods", nil); response.Code != 401 {
 		t.Fatal(response.Code)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WillReturnRows(sqlmock.NewRows([]string{"wrong"}).AddRow(0))
+	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(0))
 	response := emailHTTP(t, m, t.Context(), "GET", "/pub/status?purpose=login&f=requirements&username=owner", nil)
 	if response.Code != 200 || response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal(response.Code, response.Body.String())
@@ -95,7 +95,7 @@ func TestLoginRecoveryStatusRequiresTicketHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT COALESCE").WillReturnRows(sqlmock.NewRows([]string{"email"}).AddRow(""))
+	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(""))
 	expectTOTPBound(mock, true)
 	response := emailHTTPHeader(t, m, ctx, "GET", path, nil, "X-MFA-Ticket", pending.MFATicket)
 	var value StatusResult

@@ -2,9 +2,9 @@ package msg
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 
+	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
@@ -27,8 +27,8 @@ func (m *Module) GetSentSelected(ctx context.Context, id int64, fields report.Fi
 	if (fields.Has("recipient_ids") || fields.Has("recipients")) && !fields.Has("scope") {
 		projection.Require("m.scope", &value.Scope)
 	}
-	err := m.store.SQL(ctx).QueryRowContext(ctx, projection.SQL("t_msg m")+" WHERE m.id = $1", id).Scan(projection.Targets...)
-	if errors.Is(err, sql.ErrNoRows) {
+	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL("t_msg m")+" WHERE m.id = $1", id).Scan(projection.Targets...)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
@@ -56,7 +56,7 @@ func (m *Module) loadRecipients(ctx context.Context, value *Message, fields repo
 	if fields.Has("recipients") {
 		query = `SELECT r.user_id, COALESCE(u.username, ''), COALESCE(u.code, '') FROM t_msg_recipient r LEFT JOIN t_user u ON u.id = r.user_id WHERE r.msg_id = $1 ORDER BY r.user_id`
 	}
-	rows, err := m.store.SQL(ctx).QueryContext(ctx, query, value.ID)
+	rows, err := m.store.SQL(ctx).Query(ctx, query, value.ID)
 	if err != nil {
 		return err
 	}

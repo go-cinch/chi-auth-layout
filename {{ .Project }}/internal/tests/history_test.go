@@ -21,7 +21,7 @@ func TestHistoryMaintenanceBaselineSchema(t *testing.T) {
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	var count int
-	if err := store.DB.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+	if err := store.DB.QueryRow(ctx, `SELECT count(*) FROM information_schema.columns
         WHERE table_schema=current_schema() AND table_name='t_sensitive_operation' AND column_name='operation'`).Scan(&count); err != nil || count != 0 {
 		t.Fatal("operation column still present", count, err)
 	}
@@ -33,7 +33,7 @@ func TestHistoryMaintenanceBaselineSchema(t *testing.T) {
 		"idx_sensitive_operation_scan": true,
 	} {
 		var exists bool
-		if err := store.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pg_indexes
+		if err := store.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM pg_indexes
             WHERE schemaname=current_schema() AND indexname=$1)`, name).Scan(&exists); err != nil || exists != want {
 			t.Fatal("unexpected index state", name, exists, err)
 		}
@@ -45,7 +45,7 @@ func TestHistoryRetentionAndRiverWithoutSMTP(t *testing.T) {
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := store.DB.ExecContext(ctx, query, args...); err != nil {
+		if _, err := store.DB.Exec(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -80,7 +80,7 @@ func TestHistoryRetentionAndRiverWithoutSMTP(t *testing.T) {
 	done := false
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 		var completed int
-		if err := store.DB.QueryRowContext(ctx, `SELECT count(*) FROM river_job
+		if err := store.DB.QueryRow(ctx, `SELECT count(*) FROM river_job
             WHERE kind='auth_history_cleanup' AND state='completed'`).Scan(&completed); err != nil {
 			t.Fatal(err)
 		}
@@ -96,7 +96,7 @@ func TestHistoryRetentionAndRiverWithoutSMTP(t *testing.T) {
 	count := func(query string, want int) {
 		t.Helper()
 		var got int
-		if err := store.DB.QueryRowContext(ctx, query).Scan(&got); err != nil || got != want {
+		if err := store.DB.QueryRow(ctx, query).Scan(&got); err != nil || got != want {
 			t.Fatalf("%s: got %d want %d: %v", query, got, want, err)
 		}
 	}

@@ -1,11 +1,13 @@
 package dictionary
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
-	"github.com/DATA-DOG/go-sqlmock"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestCatalog(t *testing.T) {
@@ -68,26 +70,26 @@ func TestTimezoneOptions(t *testing.T) {
 	value := seedTimezones(t)
 	value.Items[1].Enabled = false
 	raw, _ := json.Marshal(value)
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(TimezoneDictionaryKey).WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(raw, true))
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(TimezoneDictionaryKey).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(raw, true))
 	result, err := m.TimezoneOptions(t.Context())
 	if err != nil || len(result.Items) != 35 || result.Items[0].Value != "Asia/Shanghai" {
 		t.Fatal(result, err)
 	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WillReturnError(sql.ErrNoRows)
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
 	result, err = m.TimezoneOptions(t.Context())
 	if !errors.Is(err, ErrRequiredMissing) {
 		t.Fatal(result, err)
 	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(TimezoneDictionaryKey).WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, false))
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(TimezoneDictionaryKey).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, false))
 	if _, err := m.TimezoneOptions(t.Context()); !errors.Is(err, ErrRequiredDisabled) {
 		t.Fatal(err)
 	}
 
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WillReturnError(sql.ErrConnDone)
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
 	if _, err := m.TimezoneOptions(t.Context()); err == nil {
 		t.Fatal("database error suppressed")
 	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WillReturnRows(sqlmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, true))
+	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, true))
 	if _, err := m.TimezoneOptions(t.Context()); err == nil {
 		t.Fatal("invalid catalog accepted")
 	}

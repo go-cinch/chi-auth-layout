@@ -45,6 +45,8 @@ auth:
   authorization:
     enabled: true
   testing:
+    # Every switch below is a bypass for local debugging and E2E only. Startup
+    # fails if any is enabled while server.env is not "dev".
     # Local debugging only: accept fixed email verification code 000000.
     emailCode: false
     # Local debugging only: accept reusable authenticator code 999999.
@@ -94,8 +96,12 @@ auth:
     rateLimit:
       window: 5m
       maxAttempts: 10
-    # Empty uses the historical domain-separated derivation from the JWT key/issuer.
-    # Production: persistent base64 32-byte key, independent of JWT rotation.
+    # Dedicated base64 32-byte AES key for stored TOTP secrets and verification
+    # state. Independent of auth.session.jwt.key: rotating the JWT key never
+    # invalidates enrolled authenticators. Changing this key does.
+    encryptionKey: "{{ randBytes 32 }}"
+    # Optional file holding the same base64 key; takes precedence when set.
+    # Production: mount a persistent secret instead of committing encryptionKey.
     encryptionKeyFile: ""
   session:
     jwt:

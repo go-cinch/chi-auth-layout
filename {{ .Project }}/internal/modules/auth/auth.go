@@ -2,11 +2,13 @@ package auth
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
@@ -42,13 +44,13 @@ type LoginInput struct {
 }
 
 type LoginResult struct {
-	MFARequired           bool   `json:"-"`
-	MFATicket             string `json:"-"`
+	MFARequired            bool   `json:"-"`
+	MFATicket              string `json:"-"`
 	TOTPEnrollmentRequired bool   `json:"-"`
-	PasswordResetRequired bool   `json:"-"`
-	AccessToken           string `json:"access_token"`
-	RefreshToken          string `json:"refresh_token"`
-	ExpiredAt             int64  `json:"expired_at"`
+	PasswordResetRequired  bool   `json:"-"`
+	AccessToken            string `json:"access_token"`
+	RefreshToken           string `json:"refresh_token"`
+	ExpiredAt              int64  `json:"expired_at"`
 }
 
 type LoginVerificationResult struct {
@@ -68,11 +70,11 @@ type UserRole struct {
 }
 
 type SelfMetadata struct {
-	Language             string `json:"language"`
-	Timezone             string `json:"timezone"`
-	EmailBindingSkipped  bool   `json:"email_binding_skipped"`
+	Language              string `json:"language"`
+	Timezone              string `json:"timezone"`
+	EmailBindingSkipped   bool   `json:"email_binding_skipped"`
 	TOTPEnrollmentSkipped bool   `json:"totp_enrollment_skipped"`
-	PasswordResetSkipped bool   `json:"password_reset_skipped"`
+	PasswordResetSkipped  bool   `json:"password_reset_skipped"`
 }
 
 type TOTPInfo struct {
@@ -81,7 +83,7 @@ type TOTPInfo struct {
 
 type UserInfo struct {
 	UIPreferences        map[string]dictionary.UIPreferences `json:"ui_preferences,omitempty"`
-	TOTP                  *TOTPInfo                            `json:"totp,omitempty"`
+	TOTP                 *TOTPInfo                           `json:"totp,omitempty"`
 	Metadata             *SelfMetadata                       `json:"metadata,omitempty"`
 	Email                string                              `json:"email"`
 	EmailVerifiedAt      *int64                              `json:"email_verified_at"`
@@ -130,25 +132,25 @@ type CatalogSource interface {
 }
 
 type Module struct {
-	registrationEnabled    bool
-	uiPreferenceSource     UIPreferenceSource
-	timezoneSource         TimezoneSource
-	passwordResetOptional  bool
+	registrationEnabled        bool
+	uiPreferenceSource         UIPreferenceSource
+	timezoneSource             TimezoneSource
+	passwordResetOptional      bool
 	adminPasswordResetOptional bool
-	onboardingVisibility   OnboardingVisibility
-	emailCodes             *EmailCodes
-	verification                    *Verification
-	httpPath               string
-	defaultUserPermissions DefaultUserPermissions
-	catalogSource          CatalogSource
-	permissionRoutes       []modules.HTTPPermissionRoute
-	store                  *db.Store
-	authenticator          *authn.Manager
-	credentials            *Credentials
-	sessions               *Sessions
-	captcha                *PointCaptcha
-	sliderCaptcha          *SliderCaptcha
-	passwordGuard          *PasswordChangeGuard
+	onboardingVisibility       OnboardingVisibility
+	emailCodes                 *EmailCodes
+	verification               *Verification
+	httpPath                   string
+	defaultUserPermissions     DefaultUserPermissions
+	catalogSource              CatalogSource
+	permissionRoutes           []modules.HTTPPermissionRoute
+	store                      *db.Store
+	authenticator              *authn.Manager
+	credentials                *Credentials
+	sessions                   *Sessions
+	captcha                    *PointCaptcha
+	sliderCaptcha              *SliderCaptcha
+	passwordGuard              *PasswordChangeGuard
 }
 
 func New(store *db.Store, authenticator *authn.Manager, credentials *Credentials, sessions *Sessions, captcha *PointCaptcha, sliderCaptcha *SliderCaptcha, passwordGuard *PasswordChangeGuard, catalog CatalogSource, defaults DefaultUserPermissions, verification *Verification, paths ...string) *Module {
@@ -178,8 +180,8 @@ func (m *Module) loginCaptchaRequired(ctx context.Context, username string) (boo
 		return false, err
 	}
 	var wrong int64
-	err = m.store.SQL(ctx).QueryRowContext(ctx, `SELECT wrong FROM t_user WHERE username = $1`, resolved).Scan(&wrong)
-	if errors.Is(err, sql.ErrNoRows) {
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT wrong FROM t_user WHERE username = $1`, resolved).Scan(&wrong)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
@@ -312,10 +314,10 @@ func (m *Module) finishLogin(ctx context.Context, identity authn.Identity, remem
 		query += " AND email IS NOT NULL AND email_verified_at IS NOT NULL"
 	}
 	query += " RETURNING login_count"
-	err = m.store.SQL(ctx).QueryRowContext(ctx, query, now, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&loginCount)
+	err = m.store.SQL(ctx).QueryRow(ctx, query, now, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&loginCount)
 	if err != nil {
 		_ = m.sessions.Revoke(context.WithoutCancel(ctx), sessionID)
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrUnauthorized
 		}
 		return nil, fmt.Errorf("update user login: %w", err)
@@ -397,7 +399,7 @@ func (m *Module) loginUser(ctx context.Context, username string) (*loginUser, er
 	}
 	const query = `SELECT id, username, code, password, status, wrong, credential_version FROM t_user WHERE username = $1`
 	var user loginUser
-	err := m.store.SQL(ctx).QueryRowContext(ctx, query, username).Scan(
+	err := m.store.SQL(ctx).QueryRow(ctx, query, username).Scan(
 		&user.identity.UserID,
 		&user.identity.Username,
 		&user.identity.Code,
@@ -406,7 +408,7 @@ func (m *Module) loginUser(ctx context.Context, username string) (*loginUser, er
 		&user.wrong,
 		&user.identity.CredentialVersion,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrLoginFailed
 	}
 	if err != nil {
@@ -417,22 +419,19 @@ func (m *Module) loginUser(ctx context.Context, username string) (*loginUser, er
 
 func (m *Module) unlockExpiredUser(ctx context.Context, userID int64) (bool, error) {
 	now := time.Now().UnixMilli()
-	result, err := m.store.SQL(ctx).ExecContext(ctx, `UPDATE t_user SET status = $1, metadata = metadata - 'lock_expired_at', updated_at = $2 WHERE id = $3 AND status = $4 AND metadata ? 'lock_expired_at' AND metadata ->> 'lock_expired_at' ~ '^[0-9]+$' AND (metadata ->> 'lock_expired_at')::numeric > 0 AND (metadata ->> 'lock_expired_at')::numeric <= $5`,
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET status = $1, metadata = metadata - 'lock_expired_at', updated_at = $2 WHERE id = $3 AND status = $4 AND metadata ? 'lock_expired_at' AND metadata ->> 'lock_expired_at' ~ '^[0-9]+$' AND (metadata ->> 'lock_expired_at')::numeric > 0 AND (metadata ->> 'lock_expired_at')::numeric <= $5`,
 		userStatusActive, now, userID, userStatusLocked, now)
 	if err != nil {
 		return false, fmt.Errorf("unlock expired user: %w", err)
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return false, fmt.Errorf("unlock expired user result: %w", err)
-	}
+	count := result.RowsAffected()
 	return count == 1, nil
 }
 
 func (m *Module) recordWrongPassword(ctx context.Context, userID int64) (int64, error) {
 	const query = `UPDATE t_user SET wrong = wrong + 1, updated_at = $1 WHERE id = $2 RETURNING wrong`
 	var wrong int64
-	if err := m.store.SQL(ctx).QueryRowContext(ctx, query, time.Now().UnixMilli(), userID).Scan(&wrong); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query, time.Now().UnixMilli(), userID).Scan(&wrong); err != nil {
 		return 0, fmt.Errorf("record wrong password: %w", err)
 	}
 	return wrong, nil
@@ -458,12 +457,12 @@ func (m *Module) Info(ctx context.Context, scopes ...string) (*UserInfo, error) 
 		LEFT JOIN t_role AS r ON r.id = u.role_id
 		WHERE u.id = $1 AND u.code = $2`
 	var value UserInfo
-	var roleID sql.NullInt64
-	var roleName, roleWord sql.NullString
-	err := m.store.SQL(ctx).QueryRowContext(ctx, query, identity.UserID, identity.Code).Scan(
+	var roleID pgtype.Int8
+	var roleName, roleWord pgtype.Text
+	err := m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.Code).Scan(
 		&value.ID, &value.Username, &value.Code, &roleID, &roleName, &roleWord,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrUnauthorized
 	}
 	if err != nil {

@@ -5,13 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+	"github.com/go-jose/go-jose/v4"
 	"golang.org/x/crypto/bcrypt"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
@@ -36,6 +40,7 @@ type emailSink struct {
 }
 
 func (*emailSink) Ready() bool { return true }
+
 func (s *emailSink) SendHTML(_ context.Context, recipient, subject string, body, _ string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -52,9 +57,11 @@ func (s *emailSink) SendHTML(_ context.Context, recipient, subject string, body,
 	s.sent++
 	return nil
 }
+
 func (s *emailSink) latest() string { s.mu.Lock(); defer s.mu.Unlock(); return s.code }
 
 func TestEmailIdentityAndSharedBudgets(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	localizer := testLocalization(t, store)
@@ -65,9 +72,10 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		}
 	}
 	hash, _ := bcrypt.GenerateFromPassword([]byte("secret"), bcrypt.MinCost)
-	mustExec(`INSERT INTO t_user (id, username, code, password, status, login_count, email, email_verified_at) VALUES (101, 'emailtester', 'EMAIL101', $1, 1, 1, 'tester@example.com', 1), (102, 'unboundtester', 'EMAIL102', $1, 1, 1, NULL, NULL), (103, 'anotheruser', 'EMAIL103', $1, 1, 1, NULL, NULL)`, string(hash))
+	mustExec(`INSERT INTO t_user (id, username, code, status, email, email_verified_at) VALUES (101, 'emailtester', 'EMAIL101', 1, 'tester@example.com', 1), (102, 'unboundtester', 'EMAIL102', 1, NULL, NULL), (103, 'anotheruser', 'EMAIL103', 1, NULL, NULL)`)
+	mustExec(`INSERT INTO t_user_security (user_id, password_hash, login_count) VALUES (101, $1, 1), (102, $1, 1), (103, $1, 1)`, string(hash))
 	limits, _ := pagination.New(100, 100)
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), testDictionaryCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +84,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		t.Fatal(err)
 	}
 	guard, _ := auth.NewPasswordChangeGuard(auth.NewMemoryPasswordFailureStore(), captcha, 3, 6, time.Minute)
-	slider, _ := auth.NewSliderCaptcha(auth.NewMemoryPointCaptchaStore(), auth.SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond})
+	slider, _ := auth.NewSliderCaptcha(auth.NewMemoryPointCaptchaStore(), auth.SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond, SkipDuration: true})
 	memory := auth.NewMemorySessionStore()
 	t.Cleanup(func() { _ = memory.Close() })
 	key := strings.Repeat("k", 64)
@@ -101,7 +109,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		deadline := time.Now().Add(5 * time.Second)
 		for time.Now().Before(deadline) {
 			var delivered bool
-			if err := store.DB.QueryRow(ctx, `SELECT delivered FROM t_auth_email_code WHERE verification_id=$1`, id).Scan(&delivered); err != nil {
+			if err := store.DB.QueryRow(ctx, `SELECT status = 2 FROM t_auth_email_outbox WHERE ticket_id=$1`, id).Scan(&delivered); err != nil {
 				t.Fatal(err)
 			}
 			if delivered {
@@ -187,7 +195,8 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	}
 	unbound := passwordLogin("unboundtester")
 	authCtx := authenticate(unbound.AccessToken)
-	mustExec(`UPDATE t_user SET action=(SELECT code FROM t_action WHERE scope='admin' AND config->>'permission_scope'='*') WHERE id=102`)
+	mustExec(`DELETE FROM t_user_action_relation WHERE user_id=102`)
+	mustExec(`INSERT INTO t_user_action_relation (user_id, action_id) SELECT 102, id FROM t_action WHERE scope='admin' AND config->>'permission_scope'='*'`)
 	manager.SetHTTPSecurityPolicy(module.CheckHTTPSecurity)
 	actions := action.New(store, limits, localizer)
 	users := user.New(store, limits, nil, guard, actions, role.New(store, limits, actions))
@@ -203,7 +212,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		request := httptest.NewRequest("GET", path, nil)
 		request.Header.Set("Authorization", "Bearer "+unbound.AccessToken)
 		request.Header.Set("X-Original-Method", "GET")
-		request.Header.Set("X-Original-URI", "/user")
+		request.Header.Set("X-Permission-URI", "/user")
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, request)
 		var failure struct {
@@ -235,7 +244,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	}
 
 	var noticeID, noticeRecipient string
-	if err := store.DB.QueryRow(ctx, `SELECT verification_id,recipient FROM t_auth_email_code WHERE purpose='email_linked' AND user_id=102`).Scan(&noticeID, &noticeRecipient); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT ticket_id,recipient FROM t_auth_email_outbox WHERE purpose=11 AND user_id=102`).Scan(&noticeID, &noticeRecipient); err != nil {
 		t.Fatal(err)
 	}
 	if noticeRecipient != "bound@example.com" {
@@ -252,7 +261,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		t.Fatal("replayed binding succeeded")
 	}
 	var noticeCount int
-	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_auth_email_code WHERE purpose='email_linked' AND user_id=102`).Scan(&noticeCount); err != nil || noticeCount != 1 {
+	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_auth_email_outbox WHERE purpose=11 AND user_id=102`).Scan(&noticeCount); err != nil || noticeCount != 1 {
 		t.Fatal("duplicate binding notice", err)
 	}
 
@@ -266,9 +275,9 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		}
 		waitDelivered(proof.VerificationID)
 		verification := sink.latest()
-		mustExec(`CREATE FUNCTION reject_email_linked_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.purpose='email_linked' THEN RAISE EXCEPTION 'notice storage unavailable'; END IF; RETURN NEW; END $$;
-		CREATE TRIGGER reject_email_linked_notice BEFORE INSERT ON t_auth_email_code FOR EACH ROW EXECUTE FUNCTION reject_email_linked_notice();`)
-		defer mustExec(`DROP TRIGGER reject_email_linked_notice ON t_auth_email_code; DROP FUNCTION reject_email_linked_notice();`)
+		mustExec(`CREATE FUNCTION reject_email_linked_notice() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.purpose=11 THEN RAISE EXCEPTION 'notice storage unavailable'; END IF; RETURN NEW; END $$;
+		CREATE TRIGGER reject_email_linked_notice BEFORE INSERT ON t_auth_email_outbox FOR EACH ROW EXECUTE FUNCTION reject_email_linked_notice();`)
+		defer mustExec(`DROP TRIGGER reject_email_linked_notice ON t_auth_email_outbox; DROP FUNCTION reject_email_linked_notice();`)
 		_, err = module.BindEmail(rollbackContext, auth.EmailBindInput{Email: "rollback@example.test", BrowserUUID: "e6eefc2b-1e8d-4446-9f69-3f2bd62d8a75", VerificationID: proof.VerificationID, VerificationCode: verification})
 		if err == nil {
 			t.Fatal("binding committed without its notification")
@@ -276,10 +285,10 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		var address string
 		var version int
 		var consumed bool
-		if err := store.DB.QueryRow(ctx, `SELECT COALESCE(email,''),credential_version FROM t_user WHERE id=103`).Scan(&address, &version); err != nil || address != "" || version != 1 {
+		if err := store.DB.QueryRow(ctx, `SELECT COALESCE(u.email,''),s.credential_version FROM t_user AS u JOIN t_user_security AS s ON s.user_id=u.id WHERE u.id=103`).Scan(&address, &version); err != nil || address != "" || version != 1 {
 			t.Fatal("binding was not rolled back", err)
 		}
-		if err := store.DB.QueryRow(ctx, `SELECT consumed FROM t_auth_email_code WHERE verification_id=$1`, proof.VerificationID).Scan(&consumed); err != nil || consumed {
+		if err := store.DB.QueryRow(ctx, `SELECT consumed FROM t_auth_email_challenge WHERE verification_id=$1`, proof.VerificationID).Scan(&consumed); err != nil || consumed {
 			t.Fatal("failed binding consumed verification proof", err)
 		}
 	})
@@ -292,7 +301,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 	if _, err := manager.AuthenticateRequest(req); err == nil {
 		t.Fatal("old session survived email credential version change")
 	}
-	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET email = 'bound@example.com' WHERE id = 103`); err == nil {
+	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET email = 'bound@example.com', email_verified_at = 1 WHERE id = 103`); err == nil {
 		t.Fatal("duplicate email accepted")
 	}
 	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET username = 'bound@example.com' WHERE id = 103`); err == nil {
@@ -358,7 +367,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 			{"confirm_email_unlink", 409, 0, "", "AUTH_UNLINK_INVALID"},
 		} {
 			var count int
-			err := store.DB.QueryRow(ctx, `SELECT count(*) FROM t_audit_event WHERE kind='operation' AND module='auth' AND resource_type='user' AND operation=$1 AND status=$2 AND COALESCE(user_id,0)=$3 AND resource_id=$4 AND error_code=$5 AND request_params='null'::jsonb AND response_params='null'::jsonb AND COALESCE(header->>'X-Mfa-Code','[redacted]')='[redacted]' AND COALESCE(header->>'Authorization','[redacted]')='[redacted]'`, tc.operation, tc.status, tc.actor, tc.resource, tc.errorCode).Scan(&count)
+			err := store.DB.QueryRow(ctx, `SELECT count(*) FROM t_audit_event WHERE kind=2 AND module='auth' AND resource_type='user' AND operation=$1 AND status=$2 AND COALESCE(user_id,0)=$3 AND resource_id=$4 AND error_code=$5 AND request_params IS NULL AND response_params IS NULL AND COALESCE(header->>'X-Mfa-Code','[redacted]')='[redacted]' AND COALESCE(header->>'Authorization','[redacted]')='[redacted]'`, tc.operation, tc.status, tc.actor, tc.resource, tc.errorCode).Scan(&count)
 			if err != nil || count != 1 {
 				t.Fatalf("audit %s/%d: rows=%d err=%v", tc.operation, tc.status, count, err)
 			}
@@ -408,19 +417,19 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		t.Fatalf("save preference: %d %s", response.Code, response.Body.String())
 	}
 	var preserved bool
-	if err := store.DB.QueryRow(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true}'::jsonb FROM t_user WHERE id = 103`).Scan(&preserved); err != nil || !preserved {
+	if err := store.DB.QueryRow(ctx, `SELECT u.metadata @> '{"existing":42}'::jsonb AND NOT (u.metadata ? 'email_binding_skipped') AND COALESCE(s.metadata, '{}'::jsonb) @> '{"email_binding_skipped":true}'::jsonb FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = 103`).Scan(&preserved); err != nil || !preserved {
 		t.Fatal("preference update replaced unrelated metadata", err)
 	}
 	if err := module.UpdateLanguage(authenticate(another.AccessToken), "zh-CN"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DB.QueryRow(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true,"language":"zh-CN"}'::jsonb FROM t_user WHERE id=103`).Scan(&preserved); err != nil || !preserved {
+	if err := store.DB.QueryRow(ctx, `SELECT u.metadata @> '{"existing":42,"language":"zh-CN"}'::jsonb AND COALESCE(s.metadata, '{}'::jsonb) @> '{"email_binding_skipped":true}'::jsonb FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id=103`).Scan(&preserved); err != nil || !preserved {
 		t.Fatal("language replaced metadata", err)
 	}
 	if err := module.UpdateTimezone(authenticate(another.AccessToken), "America/New_York"); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DB.QueryRow(ctx, `SELECT metadata @> '{"existing":42,"email_binding_skipped":true,"language":"zh-CN","timezone":"America/New_York"}'::jsonb FROM t_user WHERE id=103`).Scan(&preserved); err != nil || !preserved {
+	if err := store.DB.QueryRow(ctx, `SELECT u.metadata @> '{"existing":42,"language":"zh-CN","timezone":"America/New_York"}'::jsonb AND COALESCE(s.metadata, '{}'::jsonb) @> '{"email_binding_skipped":true}'::jsonb FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id=103`).Scan(&preserved); err != nil || !preserved {
 		t.Fatal("timezone replaced metadata", err)
 	}
 	verifyUIPreferencePersistence(t, authenticate(another.AccessToken), store, module, dictionaries)
@@ -457,7 +466,8 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		id := int64(104 + index)
 		username := "concurrent-" + operation
 		address := operation + "@concurrent.example.com"
-		mustExec(`INSERT INTO t_user (id, username, code, password, status, login_count) VALUES ($1,$2,$3,$4,1,1)`, id, username, fmt.Sprintf("RACE%04d", id), string(hash))
+		mustExec(`INSERT INTO t_user (id, username, code, status) VALUES ($1,$2,$3,1)`, id, username, fmt.Sprintf("RACE%04d", id))
+		mustExec(`INSERT INTO t_user_security (user_id, password_hash, login_count) VALUES ($1,$2,1)`, id, string(hash))
 		session := passwordLogin(username)
 		bindingContext := authenticate(session.AccessToken)
 		mustExec(`DELETE FROM t_auth_email_cooldown`)
@@ -474,7 +484,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 		}
 		defer func() { _ = blocking.Rollback(context.Background()) }()
 		var locked string
-		if err := blocking.QueryRow(ctx, `SELECT verification_id FROM t_auth_email_code WHERE verification_id=$1 FOR UPDATE`, state.VerificationID).Scan(&locked); err != nil {
+		if err := blocking.QueryRow(ctx, `SELECT verification_id FROM t_auth_email_challenge WHERE verification_id=$1 FOR UPDATE`, state.VerificationID).Scan(&locked); err != nil {
 			_ = blocking.Rollback(ctx)
 			t.Fatal(err)
 		}
@@ -483,10 +493,10 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 			_, err := module.BindEmail(bindingContext, auth.EmailBindInput{Email: address, BrowserUUID: uuid, VerificationID: state.VerificationID, VerificationCode: verification})
 			done <- err
 		}()
-		waitForLock("SELECT code_hash, attempts%")
+		waitForLock("SELECT c.code_hash, c.attempts%")
 		if operation == "resend" {
 			short, cancel := context.WithTimeout(ctx, time.Second)
-			_, err = blocking.Exec(short, `INSERT INTO t_auth_email_code (verification_id,browser_uuid,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at) VALUES ('concurrent-resend',$1,'192.0.2.9','bind',$2,$3,$2,1,'unused',1)`, uuid, address, id)
+			_, err = blocking.Exec(short, `INSERT INTO t_auth_email_challenge (verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at) VALUES ('concurrent-resend',$1,2,$2,$3,$2,1,decode(repeat('ab',32),'hex'),9999999999999)`, uuid, address, id)
 			cancel()
 			_ = blocking.Rollback(ctx)
 			bindErr := <-done
@@ -511,6 +521,7 @@ func TestEmailIdentityAndSharedBudgets(t *testing.T) {
 }
 
 func TestConcurrentUsernameAndEmailAliases(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	start := make(chan struct{})
 	results := make(chan error, 2)
@@ -519,9 +530,9 @@ func TestConcurrentUsernameAndEmailAliases(t *testing.T) {
 			<-start
 			var err error
 			if index == 0 {
-				_, err = store.DB.Exec(t.Context(), `INSERT INTO t_user (id, username, code, password, status) VALUES (301, 'collision@example.com', 'COLL0301', 'hash', 1)`)
+				_, err = store.DB.Exec(t.Context(), `INSERT INTO t_user (id, username, code, status) VALUES (301, 'collision@example.com', 'COLL0301', 1)`)
 			} else {
-				_, err = store.DB.Exec(t.Context(), `INSERT INTO t_user (id, username, code, password, status, email, email_verified_at) VALUES (302, 'collision-user', 'COLL0302', 'hash', 1, 'collision@example.com', 1)`)
+				_, err = store.DB.Exec(t.Context(), `INSERT INTO t_user (id, username, code, status, email, email_verified_at) VALUES (302, 'collision-user', 'COLL0302', 1, 'collision@example.com', 1)`)
 			}
 			results <- err
 		}(index)
@@ -539,5 +550,199 @@ func TestConcurrentUsernameAndEmailAliases(t *testing.T) {
 	var matches int
 	if err := store.DB.QueryRow(t.Context(), `SELECT COUNT(*) FROM t_user WHERE username = 'collision@example.com' OR email = 'collision@example.com'`).Scan(&matches); err != nil || matches != 1 {
 		t.Fatal("ambiguous alias committed", matches, err)
+	}
+}
+
+type noRedisSensitiveProbe struct{ mutations atomic.Int32 }
+
+func (*noRedisSensitiveProbe) Name() string { return "/no-redis-probe" }
+
+func (p *noRedisSensitiveProbe) HTTP() http.Handler {
+	r := chi.NewRouter()
+	r.Delete("/{id}", func(w http.ResponseWriter, _ *http.Request) {
+		p.mutations.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+	return r
+}
+
+func TestMemoryVerificationEmailStepUpRouterEndToEnd(t *testing.T) {
+	t.Parallel()
+	store := permissionDatabase(t)
+	memVerification := auth.NewMemoryVerificationStore()
+	t.Cleanup(func() { _ = memVerification.Close() })
+	key := strings.Repeat("m", 64)
+	memorySessions := auth.NewMemorySessionStore()
+	t.Cleanup(func() { _ = memorySessions.Close() })
+	sessions, err := auth.NewSessions(memorySessions, auth.SessionConfig{
+		Issuer:           "no-redis-step",
+		Key:              key,
+		SessionLifetime:  time.Hour,
+		RememberLifetime: time.Hour,
+		RetryWindow:      time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager, err := authn.New("no-redis-step", key, time.Hour, auth.NewIdentityValidator(store, sessions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	verification, err := auth.NewVerification(store, memVerification, auth.VerificationConfig{
+		TOTPEnabled:          false,
+		EmailEnabled:         true,
+		Issuer:               "no-redis-step",
+		EncryptionKey:        testEncryptionKey,
+		LoginTicketTTL:       time.Minute,
+		TOTPPeriod:           30 * time.Second,
+		TOTPEnrollmentTTL:    time.Minute,
+		SensitiveLifetime:    time.Hour,
+		RateLimitWindow:      time.Minute,
+		RateLimitMaxAttempts: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	credentials, err := auth.NewCredentials("no-redis-step", "", time.Minute, auth.NewMemoryChallengeStore())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := auth.New(store, manager, credentials, sessions, nil, nil, nil, testLocalization(t, store), nil, verification)
+	sink := &emailSink{}
+	codes, err := newTemplateEmailCodes(store, sink, auth.EmailConfig{
+		CodeTTL:        time.Minute,
+		ResendInterval: time.Minute,
+		SendLimit:      3,
+		MaxAttempts:    3,
+	}, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes.SetRecoveryCipher(verification.Cipher())
+	m.SetEmailCodes(codes)
+
+	stopWorkers, err := codes.StartWorkers(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(stopWorkers)
+
+	manager.SetHTTPSecurityPolicy(m.CheckHTTPSecurity)
+	probe := &noRedisSensitiveProbe{}
+	router, err := server.NewRouter(&config.Config{}, manager, nil, m, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := store.DB.Exec(t.Context(), `INSERT INTO t_user(id,username,code,status,email,email_verified_at) VALUES(101,'no-redis-user','NORED101',1,'noredis@example.test',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(t.Context(), `INSERT INTO t_user_security(user_id,password_hash,login_count) VALUES(101,'unused',1)`); err != nil {
+		t.Fatal(err)
+	}
+
+	issueSession := func() string {
+		identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID: 101, Code: "NORED101", Username: "no-redis-user", CredentialVersion: 1}
+		sess, err := sessions.Issue(t.Context(), identity, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity.SessionID = sess.SessionID
+		tok, _, err := manager.Issue(identity)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	token, otherToken := issueSession(), issueSession()
+
+	newReq := func(method, path, body, tok string) *http.Request {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("Content-Type", "application/json")
+		return r
+	}
+	do := func(r *http.Request, want int) *httptest.ResponseRecorder {
+		t.Helper()
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("%s %s = %d, want %d: %s", r.Method, r.URL.RequestURI(), w.Code, want, w.Body.String())
+		}
+		return w
+	}
+
+	// Status grant queries succeed without Redis.
+	do(newReq(http.MethodGet, "/status?purpose=sensitive&f=methods,grant", "", token), http.StatusOK)
+	do(newReq(http.MethodGet, "/status?purpose=email_change&f=methods,grant", "", token), http.StatusOK)
+	do(newReq(http.MethodPost, "/email/change/verify", `{}`, token), http.StatusForbidden)
+
+	// Sensitive mutation triggers 403 step-up required (never 503).
+	const target = "/no-redis-probe/1"
+	const uuid = "e6eefc2b-1e8d-4446-9f69-3f2bd62d8a75"
+	do(newReq(http.MethodDelete, target, "", token), http.StatusForbidden)
+
+	queued := do(newReq(http.MethodPost, "/email/sensitive-code", `{"browser_uuid":"`+uuid+`"}`, token), http.StatusOK)
+	var ticket auth.EmailCodeStatus
+	if err := json.Unmarshal(queued.Body.Bytes(), &ticket); err != nil || ticket.VerificationID == "" {
+		t.Fatalf("missing sensitive ticket: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var delivered bool
+		if err := store.DB.QueryRow(t.Context(), `SELECT status = 2 FROM t_auth_email_outbox WHERE ticket_id=$1`, ticket.VerificationID).Scan(&delivered); err != nil {
+			t.Fatal(err)
+		}
+		if delivered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("sensitive email was not delivered")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	chOut := do(newReq(http.MethodPost, "/challenge", `{"purpose":"sensitive"}`, token), http.StatusOK)
+	var challenge struct {
+		ChallengeID string          `json:"challenge_id"`
+		PublicKey   jose.JSONWebKey `json:"public_key"`
+	}
+	if err := json.Unmarshal(chOut.Body.Bytes(), &challenge); err != nil {
+		t.Fatal(err)
+	}
+	enc, err := jose.NewEncrypter(jose.A256GCM, jose.Recipient{Algorithm: jose.RSA_OAEP_256, Key: challenge.PublicKey}, (&jose.EncrypterOptions{}).WithType("sensitive+jwe"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(map[string]string{
+		"challenge_id":      challenge.ChallengeID,
+		"method":            "email",
+		"verification_code": sink.latest(),
+		"browser_uuid":      uuid,
+		"verification_id":   ticket.VerificationID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encrypted, err := enc.Encrypt(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compact, err := encrypted.CompactSerialize()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stepUpReq := newReq(http.MethodDelete, target, "", token)
+	stepUpReq.Header.Set(authn.StepUpChallengeHeader, challenge.ChallengeID)
+	stepUpReq.Header.Set(authn.StepUpCredentialHeader, compact)
+	do(stepUpReq, http.StatusNoContent)
+
+	// Same session reuses grant on sensitive target and /email/change/verify; sibling session remains isolated.
+	do(newReq(http.MethodDelete, target, "", token), http.StatusNoContent)
+	do(newReq(http.MethodPost, "/email/change/verify", `{}`, token), http.StatusOK)
+	do(newReq(http.MethodDelete, target, "", otherToken), http.StatusForbidden)
+	if probe.mutations.Load() != 2 {
+		t.Fatalf("probe mutations = %d, want 2", probe.mutations.Load())
 	}
 }

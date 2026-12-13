@@ -10,3 +10,5 @@ audit:
   stream: "audit:events"
   # Maximum captured bytes per header/request/response snapshot. Oversize content is omitted.
   payloadLimit: 65536
+  # Days to retain audit events before daily batched cleanup removes older rows.
+  retentionDays: 180

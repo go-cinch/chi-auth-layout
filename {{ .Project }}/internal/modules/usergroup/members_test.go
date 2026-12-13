@@ -5,52 +5,62 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
-func TestReplaceUsers(t *testing.T) {
-	m, mock := newTestModule(t)
-	mock.ExpectExec("DELETE FROM t_user_user_group_relation").WithArgs(int64(2)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("INSERT INTO t_user_user_group_relation").WithArgs(int64(3), int64(2)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	if err := replaceUsers(t.Context(), m.store.DB, 2, []int64{3}); err != nil {
+func TestApplyMemberDelta(t *testing.T) {
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	ctx := t.Context()
+
+	group, err := m.Create(ctx, CreateUserGroupInput{Name: "Delta", Word: "delta"})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if err := applyMemberDelta(ctx, m.store.DB, group.ID, []int64{5, 2, 3}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMemberDelta(ctx, m.store.DB, group.ID, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyMemberDelta(ctx, m.store.DB, group.ID, []int64{999999}, nil); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("FK 23503 error = %v, want %v", err, ErrUserNotFound)
+	}
+	if err := applyMemberDelta(ctx, m.store.DB, group.ID, nil, []int64{3}); err != nil {
+		t.Fatal(err)
+	}
+	size := int32(10)
+	members, err := m.ListMembers(ctx, group.ID, ListMembersInput{PageSize: &size})
+	if err != nil || members.Total != 2 || len(members.Items) != 2 || members.Items[0].ID != 2 || members.Items[1].ID != 5 {
+		t.Fatalf("members after delta: %+v %v", members, err)
 	}
 }
 
 func TestSelectedGroupFields(t *testing.T) {
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	ctx := t.Context()
+
+	group, err := m.Create(ctx, CreateUserGroupInput{Name: "Empty", Word: "empty"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	for _, fields := range []report.Fields{
-		{"member_count"}, {"member_preview"}, {"member_count", "member_preview"}, {"actions"}, {"users"}} {
+		{"member_count"},
+		{"member_preview"},
+		{"member_count", "member_preview"},
+		{"actions"},
+		{"users"},
+		{"users", "member_count", "member_preview"},
+	} {
 		t.Run(fields[0]+string(rune(len(fields)+'0')), func(t *testing.T) {
-			m, mock := newTestModule(t)
-			mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"t"}).AddRow(1))
-			mock.ExpectQuery("SELECT .* FROM t_user_group ORDER").WithArgs(anySQLArgs{}).WillReturnRows(groupRows(1, "Group", "group"))
-			if fields.Has("users") {
-				mock.ExpectQuery("SELECT relation.user_group_id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"group", "id", "username", "code"}))
-			}
-			cols := []string{"id"}
-			if fields.Has("member_count") {
-				cols = append(cols, "count")
-			}
-			if fields.Has("member_preview") {
-				cols = append(cols, "preview")
-			}
-			if len(cols) > 1 {
-				rows := pgxmock.NewRows(cols)
-				if len(cols) == 3 {
-					rows.AddRow(1, 1000, `[{"id":3,"username":"member","code":"USER0003"}]`)
-				} else if fields.Has("member_count") {
-					rows.AddRow(1, 0)
-				} else {
-					rows.AddRow(1, `[]`)
-				}
-				mock.ExpectQuery("SELECT g.id,.*FROM unnest").WithArgs([]int64{1}).WillReturnRows(rows)
-			}
-			result, err := m.List(t.Context(), ListUserGroupsInput{Fields: fields})
-			if err != nil {
-				t.Fatal(err)
+			result, err := m.List(ctx, ListUserGroupsInput{Fields: fields})
+			if err != nil || len(result.Items) != 1 {
+				t.Fatalf("list %v: %+v %v", fields, result, err)
 			}
 			data, err := json.Marshal(result.Items[0])
 			if err != nil {
@@ -71,153 +81,112 @@ func TestSelectedGroupFields(t *testing.T) {
 			}
 		})
 	}
-	m, _ := newTestModule(t)
+
+	// Verify previewFromUsers caps preview at 5 members when full users are selected.
+	_, err = m.Update(ctx, group.ID, UpdateUserGroupInput{AddUserIDs: &[]int64{1, 2, 3, 4, 5, 6}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := m.Get(ctx, group.ID, "users", "member_count", "member_preview")
+	if err != nil || len(got.Users) != 6 || got.MemberCount == nil || *got.MemberCount != 6 || got.MemberPreview == nil || len(*got.MemberPreview) != 5 {
+		t.Fatalf("preview from users: %+v %v", got, err)
+	}
+
 	for _, fields := range []report.Fields{
-		{}, {"unknown"}, {"users", "users"}} {
-		if _, err := m.List(t.Context(), ListUserGroupsInput{Fields: fields}); err == nil {
-			t.Fatal("accepted invalid fields")
+		{}, {"unknown"}, {"users", "users"},
+	} {
+		if _, err := m.List(ctx, ListUserGroupsInput{Fields: fields}); err == nil {
+			t.Fatal("accepted invalid fields on list")
 		}
-		if _, err := m.Get(t.Context(), 1, fields...); err == nil {
-			t.Fatal("accepted invalid fields")
+		if _, err := m.Get(ctx, group.ID, fields...); err == nil {
+			t.Fatal("accepted invalid fields on get")
 		}
 	}
 }
 
 func TestMemberPages(t *testing.T) {
-	m, mock := newTestModule(t)
-	p, s := int32(2), int32(20)
-	mock.ExpectQuery("SELECT id FROM t_user_group").WithArgs(int64(1)).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(1))
-	mock.ExpectQuery("SELECT COUNT.*u.username ILIKE.*u.code ILIKE").WithArgs(int64(1), "%name!_%").WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1000))
-	mock.ExpectQuery("SELECT u.id.*ORDER BY u.id LIMIT").WithArgs(int64(1), "%name!_%", s, int64(20)).WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code"}).AddRow(21, "name_21", "USER0021"))
-	result, err := m.ListMembers(t.Context(), 1, ListMembersInput{Page: &p, PageSize: &s, Q: " name_ "})
-	if err != nil || result.Total != 1000 || result.Items[0].ID != 21 {
-		t.Fatalf("%+v %v", result, err)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	ctx := t.Context()
+
+	// Insert a user with an underscore in username to verify ESCAPE '!' matching.
+	dbtest.Exec(t, store, `INSERT INTO t_user (username, code, status) VALUES ('name_21', 'NAME0021', 1)`)
+	var specialID int64
+	if err := store.DB.QueryRow(ctx, `SELECT id FROM t_user WHERE username = 'name_21'`).Scan(&specialID); err != nil {
+		t.Fatal(err)
 	}
+	dbtest.Exec(t, store, `INSERT INTO t_user_security (user_id, password_hash) VALUES ($1, 'unused')`, specialID)
+
+	group, err := m.Create(ctx, CreateUserGroupInput{Name: "Members", Word: "members", UserIDs: []int64{2, 3, 4, specialID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, s := int32(2), int32(2)
+	page2, err := m.ListMembers(ctx, group.ID, ListMembersInput{Page: &p, PageSize: &s})
+	if err != nil || page2.Total != 4 || len(page2.Items) != 2 || page2.Items[0].ID != 4 || page2.Items[1].ID != specialID {
+		t.Fatalf("page2: %+v %v", page2, err)
+	}
+
+	filtered, err := m.ListMembers(ctx, group.ID, ListMembersInput{Q: " name_ "})
+	if err != nil || filtered.Total != 1 || len(filtered.Items) != 1 || filtered.Items[0].ID != specialID {
+		t.Fatalf("filtered: %+v %v", filtered, err)
+	}
+
 	p = 0
-	if result, err := m.ListMembers(t.Context(), 1, ListMembersInput{Page: &p}); err != nil || result.Total != 0 || len(result.Items) != 0 {
-		t.Fatalf("%+v %v", result, err)
+	if result, err := m.ListMembers(ctx, group.ID, ListMembersInput{Page: &p}); err != nil || result.Total != 0 || len(result.Items) != 0 {
+		t.Fatalf("out of range: %+v %v", result, err)
 	}
-	if _, err := m.ListMembers(t.Context(), 0, ListMembersInput{}); !errors.Is(err, ErrInvalid) {
+	if _, err := m.ListMembers(ctx, 0, ListMembersInput{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
-	if _, err := m.ListMembers(t.Context(), 99, ListMembersInput{}); !errors.Is(err, ErrNotFound) {
+	if _, err := m.ListMembers(ctx, 999999, ListMembersInput{}); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(1))
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(0))
-	if result, err := m.ListMembers(t.Context(), 1, ListMembersInput{}); err != nil || result.Items == nil || result.Total != 0 {
-		t.Fatalf("%+v %v", result, err)
+
+	emptyGroup, err := m.Create(ctx, CreateUserGroupInput{Name: "Empty", Word: "empty-members"})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, step := range []string{"group", "count", "page", "scan", "rows"} {
-		if step == "group" {
-			mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-		} else {
-			mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(1))
-			if step == "count" {
-				mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-			} else {
-				mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-				if step == "page" {
-					mock.ExpectQuery("SELECT u.id").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-				} else {
-					rows := pgxmock.NewRows([]string{"id", "username", "code"})
-					if step == "scan" {
-						rows.AddRow("bad", "name", "code")
-					} else {
-						rows.AddRow(1, "name", "code").RowError(0, pgconn.ErrConnClosed)
-					}
-					mock.ExpectQuery("SELECT u.id").WithArgs(anySQLArgs{}).WillReturnRows(rows)
-				}
-			}
-		}
-		if _, err := m.ListMembers(t.Context(), 1, ListMembersInput{}); err == nil {
-			t.Fatal(step)
-		}
+	if result, err := m.ListMembers(ctx, emptyGroup.ID, ListMembersInput{}); err != nil || result.Items == nil || result.Total != 0 {
+		t.Fatalf("empty group: %+v %v", result, err)
+	}
+
+	if _, err := newRawTestModule(t).ListMembers(ctx, 1, ListMembersInput{}); err == nil {
+		t.Fatal("expected database error on empty schema")
 	}
 }
 
 func TestMemberDelta(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	ctx := t.Context()
+
+	group, err := m.Create(ctx, CreateUserGroupInput{Name: "DeltaGroup", Word: "delta-group", UserIDs: []int64{4}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	add, remove := []int64{3, 3, 2}, []int64{4}
 	for _, input := range []UpdateUserGroupInput{
-		{UserIDs: &add, AddUserIDs: &add}, {AddUserIDs: &add, RemoveUserIDs: &add}, {AddUserIDs: &[]int64{-1}}, {RemoveUserIDs: &[]int64{0}},
+		{AddUserIDs: &add, RemoveUserIDs: &add},
+		{AddUserIDs: &[]int64{-1}},
+		{RemoveUserIDs: &[]int64{0}},
 	} {
-		if _, err := m.Update(t.Context(), 1, input); !errors.Is(err, ErrInvalid) {
-			t.Fatal(err)
+		if _, err := m.Update(ctx, group.ID, input); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid delta %+v = %v", input, err)
 		}
 	}
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs([]int64{2, 3}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(2))
-	mock.ExpectExec("UPDATE t_user_group SET updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("DELETE FROM t_user_user_group_relation WHERE user_group_id = .* AND user_id = ANY").WithArgs(int64(1), remove).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("INSERT INTO t_user_user_group_relation.*ON CONFLICT").WithArgs(int64(1), []int64{2, 3}).WillReturnResult(pgxmock.NewResult("EXEC", 2))
-	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(groupRows(1, "Group", "group"))
-	mock.ExpectQuery("SELECT g.id,.*COUNT.*FROM unnest").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "count"}).AddRow(1, 1001))
-	mock.ExpectCommit()
-	result, err := m.Update(t.Context(), 1, UpdateUserGroupInput{AddUserIDs: &add, RemoveUserIDs: &remove}, "member_count")
-	if err != nil || *result.MemberCount != 1001 || result.Users != nil {
-		t.Fatalf("%+v %v", result, err)
-	}
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(0))
-	mock.ExpectRollback()
-	if _, err := m.Update(t.Context(), 1, UpdateUserGroupInput{AddUserIDs: &add}); !errors.Is(err, ErrUserNotFound) {
-		t.Fatal(err)
-	}
-	for _, failure := range []error{pgconn.ErrConnClosed, &pgconn.PgError{Code: "23503"}} {
-		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(2))
-		mock.ExpectExec("UPDATE t_user_group").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-		mock.ExpectExec("INSERT INTO t_user_user_group_relation").WithArgs(anySQLArgs{}).WillReturnError(failure)
-		mock.ExpectRollback()
-		if _, err := m.Update(t.Context(), 1, UpdateUserGroupInput{AddUserIDs: &add}); err == nil {
-			t.Fatal("missing rollback")
-		}
-	}
-	mock.ExpectExec("DELETE FROM t_user_user_group_relation").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if err := applyMemberDelta(t.Context(), m.store.DB, 1, nil, remove); err == nil {
-		t.Fatal("delete failure")
-	}
-}
 
-func TestMemberPreviewFailures(t *testing.T) {
-	for _, kind := range []string{"query", "scan", "json", "rows"} {
-		t.Run(kind, func(t *testing.T) {
-			m, mock := newTestModule(t)
-			fields := report.Fields{"member_preview"}
-			if kind == "query" {
-				mock.ExpectQuery("SELECT g.id").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-			} else {
-				rows := pgxmock.NewRows([]string{"id", "preview"})
-				switch kind {
-				case "scan":
-					rows.AddRow("bad", "[]")
-				case "json":
-					rows.AddRow(1, "bad")
-				case "rows":
-					rows.AddRow(1, "[]").RowError(0, pgconn.ErrConnClosed)
-				}
-				mock.ExpectQuery("SELECT g.id").WithArgs(anySQLArgs{}).WillReturnRows(rows)
-			}
-			if err := m.enrich(t.Context(), m.store.DB, []UserGroup{
-				{ID: 1}}, fields); err == nil {
-				t.Fatal("missing error")
-			}
-		})
+	result, err := m.Update(ctx, group.ID, UpdateUserGroupInput{AddUserIDs: &add, RemoveUserIDs: &remove}, "member_count")
+	if err != nil || result.MemberCount == nil || *result.MemberCount != 2 || result.Users != nil {
+		t.Fatalf("delta update: %+v %v", result, err)
 	}
-}
 
-func TestFullMembersWithPreviewUseOneQuery(t *testing.T) {
-	m, mock := newTestModule(t)
-	mock.ExpectQuery("SELECT relation.user_group_id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"group", "id", "username", "code"}).AddRow(1, 3, "reader", "CODE0003"))
-	items := []UserGroup{
-		{ID: 1},
-	}
-	if err := m.enrich(t.Context(), m.store.DB, items, report.Fields{"users", "member_count", "member_preview"}); err != nil {
-		t.Fatal(err)
-	}
-	if *items[0].MemberCount != 1 || len(*items[0].MemberPreview) != 1 {
-		t.Fatalf("%+v", items)
+	missing := []int64{999999}
+	if _, err := m.Update(ctx, group.ID, UpdateUserGroupInput{AddUserIDs: &missing}); !errors.Is(err, ErrUserNotFound) {
+		t.Fatalf("missing member = %v", err)
 	}
 }

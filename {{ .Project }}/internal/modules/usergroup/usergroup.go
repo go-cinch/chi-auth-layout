@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -34,7 +33,7 @@ var (
 type UserGroup struct {
 	ActionSummaries *[]actionmodule.Summary `json:"action_summaries,omitempty"`
 	selectedFields  report.Fields
-	selectedActions string
+	selectedActions []string
 	ID              int64          `json:"id"`
 	CreatedAt       int64          `json:"created_at"`
 	UpdatedAt       int64          `json:"updated_at"`
@@ -45,7 +44,7 @@ type UserGroup struct {
 	Users           []UserSummary  `json:"users,omitempty"`
 	MemberCount     *int64         `json:"member_count,omitempty"`
 	MemberPreview   *[]UserSummary `json:"member_preview,omitempty"`
-	fields          report.Fields
+	Manageable      *bool          `json:"manageable,omitempty"`
 }
 
 type ActionView struct {
@@ -56,9 +55,6 @@ type ActionView struct {
 	Name      string `json:"name"`
 	Group     string `json:"group"`
 	Word      string `json:"word"`
-	Resource  string `json:"resource"`
-	Menu      string `json:"menu"`
-	Button    string `json:"button"`
 }
 
 type UserSummary struct {
@@ -82,7 +78,6 @@ type UpdateUserGroupInput struct {
 	Name           *string                         `json:"name,omitempty"`
 	Word           *string                         `json:"word,omitempty"`
 	ActionCodes    *[]string                       `json:"action_codes,omitempty"`
-	UserIDs        *[]int64                        `json:"user_ids,omitempty"`
 }
 
 type ListUserGroupsInput struct {
@@ -113,7 +108,6 @@ type Module struct {
 
 type Actions interface {
 	LookupSummaries(context.Context, db.SQLExecutor, []string) (map[string]actionmodule.Summary, error)
-	SplitCodes(string) []string
 	Lookup(context.Context, db.SQLExecutor, []string) ([]actionmodule.Action, error)
 	ValidateCodes(context.Context, db.SQLExecutor, []string) ([]string, error)
 }
@@ -135,15 +129,24 @@ func (m *Module) Get(ctx context.Context, id int64, fields ...string) (*UserGrou
 	return m.lookup(ctx, m.store.SQL(ctx), id, fields...)
 }
 
+const groupActionsSelectSQL = `ARRAY(SELECT a.code FROM t_user_group_action_relation AS ga JOIN t_action AS a ON a.id = ga.action_id WHERE ga.user_group_id = t_user_group.id ORDER BY ga.action_id)`
+
 func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, fields ...string) (*UserGroup, error) {
-	selection, err := groupFields(fields)
+	selection, err := resolveGroupFields(report.Fields(fields))
 	if err != nil {
 		return nil, err
 	}
-	const query = `SELECT id, created_at, updated_at, name, word, action FROM t_user_group WHERE id = $1`
-	value, err := m.scan(executor.QueryRow(ctx, query, id))
+	value := &UserGroup{ID: id}
+	projection := listProjection(value, selection)
+	err = executor.QueryRow(ctx, projection.SQL("t_user_group")+" WHERE id = $1", id).Scan(projection.Targets...)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("query user group: %w", err)
+	}
+	if selection.Has("actions") || selection.Has("action_codes") || selection.Has("action_summaries") {
+		value.ActionCodes = actionmodule.NormalizeCodes(value.selectedActions)
 	}
 	withoutUsers := report.Fields{}
 	for _, field := range selection {
@@ -156,9 +159,17 @@ func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, 
 	if err := m.enrich(ctx, executor, items, withoutUsers); err != nil {
 		return nil, err
 	}
+	if selection.Has("action_summaries") {
+		if err := m.enrichSummaries(ctx, executor, items, selection.Has("actions")); err != nil {
+			return nil, err
+		}
+	}
+	if selection.Has("manageable") {
+		if err := m.enrichManageableSlice(ctx, items); err != nil {
+			return nil, err
+		}
+	}
 	*value = items[0]
-	value.fields = selection
-	// Preserve the legacy single-group query and derive any selected previews from it.
 	if selection.Has("users") {
 		members, err := m.users.SummariesByGroup(ctx, executor, id)
 		if err != nil {
@@ -167,32 +178,14 @@ func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, 
 		value.Users = userSummaries(members)
 		previewFromUsers(value, selection)
 	}
-
 	return value, nil
-}
-
-func (m *Module) scan(row interface{ Scan(...any) error }) (*UserGroup, error) {
-	var value UserGroup
-	var createdAt, updatedAt int64
-	var codes string
-	err := row.Scan(&value.ID, &createdAt, &updatedAt, &value.Name, &value.Word, &codes)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, fmt.Errorf("query user group: %w", err)
-	}
-	value.CreatedAt = createdAt
-	value.UpdatedAt = updatedAt
-	value.ActionCodes = m.actions.SplitCodes(codes)
-	return &value, nil
 }
 
 func (m *Module) Create(ctx context.Context, input CreateUserGroupInput, fields ...string) (*UserGroup, error) {
 	if input.ActionBindings != nil && len(input.ActionCodes) > 0 {
 		return nil, ErrInvalid
 	}
-	if _, err := groupFields(fields); err != nil {
+	if _, err := resolveGroupFields(report.Fields(fields)); err != nil {
 		return nil, err
 	}
 	input.Name = strings.TrimSpace(input.Name)
@@ -202,6 +195,14 @@ func (m *Module) Create(ctx context.Context, input CreateUserGroupInput, fields 
 	}
 	var value *UserGroup
 	err := m.store.MutationTx(ctx, func(ctx context.Context) error {
+		if len(input.ActionCodes) > 0 || input.ActionBindings != nil || len(input.UserIDs) > 0 {
+			if err := authn.RequirePermissionOperation(ctx, m.administration, "user-group", "create"); err != nil {
+				return err
+			}
+		}
+		if err := authn.RequireUsersAllowed(ctx, m.administration, input.UserIDs); err != nil {
+			return err
+		}
 		if input.ActionBindings != nil {
 			codes, err := actionmodule.ResolveAssignment(ctx, m.actions, "user-group", "create", *input.ActionBindings)
 			if errors.Is(err, actionmodule.ErrInvalid) {
@@ -212,17 +213,14 @@ func (m *Module) Create(ctx context.Context, input CreateUserGroupInput, fields 
 			}
 			input.ActionCodes = codes
 		}
-
-		if len(input.ActionCodes) > 0 || len(input.UserIDs) > 0 {
-			if err := authn.RequirePermissionOperation(ctx, m.administration, "user-group", "create"); err != nil {
-				return err
-			}
-		}
 		codes, err := m.actions.ValidateCodes(ctx, m.store.SQL(ctx), input.ActionCodes)
 		if errors.Is(err, actionmodule.ErrNotFound) {
 			return ErrActionNotFound
 		}
 		if err != nil {
+			return err
+		}
+		if err := authn.RequireActionCodesAllowed(ctx, m.administration, codes); err != nil {
 			return err
 		}
 		users, err := m.users.ValidateIDs(ctx, m.store.SQL(ctx), input.UserIDs)
@@ -235,13 +233,15 @@ func (m *Module) Create(ctx context.Context, input CreateUserGroupInput, fields 
 		if err != nil {
 			return err
 		}
-		now := time.Now().UnixMilli()
 		var id int64
-		err = m.store.SQL(ctx).QueryRow(ctx, `INSERT INTO t_user_group (created_at, updated_at, name, word, action) VALUES ($1, $2, $3, $4, $5) RETURNING id`, now, now, input.Name, input.Word, strings.Join(codes, ",")).Scan(&id)
+		err = m.store.SQL(ctx).QueryRow(ctx, `INSERT INTO t_user_group (name, word) VALUES ($1, $2) RETURNING id`, input.Name, input.Word).Scan(&id)
 		if err != nil {
 			return mapWriteError(err)
 		}
-		if err := replaceUsers(ctx, m.store.SQL(ctx), id, users); err != nil {
+		if err := insertGroupActions(ctx, m.store.SQL(ctx), id, codes); err != nil {
+			return err
+		}
+		if err := applyMemberDelta(ctx, m.store.SQL(ctx), id, users, nil); err != nil {
 			return err
 		}
 		value, err = m.lookup(ctx, m.store.SQL(ctx), id, fields...)
@@ -260,7 +260,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserGroupInpu
 	if input.ActionBindings != nil && input.ActionCodes != nil {
 		return nil, ErrInvalid
 	}
-	if _, err := groupFields(fields); err != nil {
+	if _, err := resolveGroupFields(report.Fields(fields)); err != nil {
 		return nil, err
 	}
 	if id <= 0 || allNil(input) {
@@ -286,6 +286,32 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserGroupInpu
 	}
 	var value *UserGroup
 	err = m.store.MutationTx(ctx, func(ctx context.Context) error {
+		if input.Name != nil || input.Word != nil || input.ActionCodes != nil || input.ActionBindings != nil {
+			if err := authn.RequireUserGroupEditControl(ctx, m.administration, "edit"); err != nil {
+				return err
+			}
+		}
+		if input.AddUserIDs != nil {
+			if err := authn.RequireUserGroupEditControl(ctx, m.administration, "add-members"); err != nil {
+				return err
+			}
+		}
+		if input.RemoveUserIDs != nil {
+			if err := authn.RequireUserGroupEditControl(ctx, m.administration, "remove-members"); err != nil {
+				return err
+			}
+		}
+		if err := authn.RequireUserGroupAllowed(ctx, m.administration, id); err != nil {
+			return err
+		}
+		if len(added) > 0 || len(removed) > 0 {
+			affectedUsers := make([]int64, 0, len(added)+len(removed))
+			affectedUsers = append(affectedUsers, added...)
+			affectedUsers = append(affectedUsers, removed...)
+			if err := authn.RequireUsersAllowed(ctx, m.administration, affectedUsers); err != nil {
+				return err
+			}
+		}
 		if input.ActionBindings != nil {
 			codes, err := actionmodule.ResolveAssignment(ctx, m.actions, "user-group", "update", *input.ActionBindings)
 			if errors.Is(err, actionmodule.ErrInvalid) {
@@ -296,14 +322,8 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserGroupInpu
 			}
 			input.ActionCodes = &codes
 		}
-
-		if input.ActionCodes != nil || input.UserIDs != nil || input.AddUserIDs != nil || input.RemoveUserIDs != nil {
-			if err := authn.RequirePermissionOperation(ctx, m.administration, "user-group", "update"); err != nil {
-				return err
-			}
-		}
-		sets := make([]string, 0, 4)
-		args := make([]any, 0, 5)
+		sets := make([]string, 0, 3)
+		args := make([]any, 0, 4)
 		add := func(column string, field any) {
 			args = append(args, field)
 			sets = append(sets, column+" = $"+strconv.Itoa(len(args)))
@@ -314,27 +334,17 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserGroupInpu
 		if input.Word != nil {
 			add("word", *input.Word)
 		}
+		var validatedCodes []string
 		if input.ActionCodes != nil {
-			codes, err := m.actions.ValidateCodes(ctx, m.store.SQL(ctx), *input.ActionCodes)
+			var err error
+			validatedCodes, err = m.actions.ValidateCodes(ctx, m.store.SQL(ctx), *input.ActionCodes)
 			if errors.Is(err, actionmodule.ErrNotFound) {
 				return ErrActionNotFound
 			}
 			if err != nil {
 				return err
 			}
-			add("action", strings.Join(codes, ","))
-		}
-		var users []int64
-		if input.UserIDs != nil {
-			var err error
-			users, err = m.users.ValidateIDs(ctx, m.store.SQL(ctx), *input.UserIDs)
-			if errors.Is(err, usermodule.ErrNotFound) {
-				return ErrUserNotFound
-			}
-			if errors.Is(err, usermodule.ErrInvalid) {
-				return ErrInvalid
-			}
-			if err != nil {
+			if err := authn.RequireActionCodesAllowed(ctx, m.administration, validatedCodes); err != nil {
 				return err
 			}
 		}
@@ -346,7 +356,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserGroupInpu
 				return err
 			}
 		}
-		add("updated_at", time.Now().UnixMilli())
+		sets = append(sets, "updated_at = "+db.NowMSExpr)
 		args = append(args, id)
 		query := "UPDATE t_user_group SET " + strings.Join(sets, ", ") + " WHERE id = $" + strconv.Itoa(len(args))
 		result, err := m.store.SQL(ctx).Exec(ctx, query, args...)
@@ -357,12 +367,12 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserGroupInpu
 		if count == 0 {
 			return ErrNotFound
 		}
-		if input.UserIDs != nil {
-			if err := replaceUsers(ctx, m.store.SQL(ctx), id, users); err != nil {
+		if input.ActionCodes != nil {
+			if err := replaceGroupActions(ctx, m.store.SQL(ctx), id, validatedCodes); err != nil {
 				return err
 			}
 		}
-		// UPDATE above holds the group row lock until commit, including legacy replacements.
+		// UPDATE above holds the group row lock until commit.
 		if err := applyMemberDelta(ctx, m.store.SQL(ctx), id, added, removed); err != nil {
 			return err
 		}
@@ -385,23 +395,15 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 	}
 
 	operation := func(ctx context.Context) error {
-		if m.administration != nil {
-			if err := authn.LockPermissionMutation(ctx, m.administration); err != nil {
-				return err
-			}
-			var assigned bool
-			if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM t_user_group g WHERE g.id=ANY($1) AND (BTRIM(g.action)<>'' OR EXISTS(SELECT 1 FROM t_user_user_group_relation r WHERE r.user_group_id=g.id)))`, ids).Scan(&assigned); err != nil {
-				return err
-			}
-			if assigned {
-				if err := authn.RequirePermissionOperation(ctx, m.administration, "user-group", "delete"); err != nil {
-					return err
-				}
-			}
-		} else if err := authn.LockPermissionMutation(ctx, nil); err != nil {
+		if err := authn.RequirePermissionOperation(ctx, m.administration, "user-group", "delete"); err != nil {
 			return err
 		}
-		result, err := m.store.SQL(ctx).Exec(ctx, `DELETE FROM t_user_group WHERE id = ANY($1)`, ids)
+		if err := authn.RequireUserGroupsAllowed(ctx, m.administration, ids); err != nil {
+			return err
+		}
+		result, err := m.store.SQL(ctx).Exec(ctx, `WITH locked AS (
+			SELECT id FROM t_user_group WHERE id = ANY($1) ORDER BY id FOR UPDATE
+		) DELETE FROM t_user_group WHERE id IN (SELECT id FROM locked)`, ids)
 		if err != nil {
 			return fmt.Errorf("delete user group: %w", err)
 		}
@@ -418,12 +420,12 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 }
 
 func (m *Module) List(ctx context.Context, input ListUserGroupsInput) (*ListUserGroupsResult, error) {
-	selection, err := groupFields(input.Fields)
-	if hasListColumns(input.Fields) {
-		selection, err = input.Fields, input.Fields.Validate(append(append([]string{}, listFields...), "actions", "users", "member_count", "member_preview")...)
-	}
+	selection, err := resolveGroupFields(input.Fields)
 	if err != nil {
 		return nil, err
+	}
+	if strings.ContainsRune(input.Name, 0) || strings.ContainsRune(input.Word, 0) || strings.ContainsRune(input.ActionCode, 0) {
+		return nil, ErrInvalid
 	}
 	page, size, inRange := m.limits.Normalize(input.Page, input.PageSize)
 	value := &ListUserGroupsResult{Items: make([]UserGroup, 0), Page: page, PageSize: size}
@@ -438,64 +440,44 @@ func (m *Module) List(ctx context.Context, input ListUserGroupsInput) (*ListUser
 	if offset >= value.Total {
 		return value, nil
 	}
-	if hasListColumns(input.Fields) {
-		selectedArgs := append(args, size, offset)
-		items, err := report.ReadRecords(ctx, m.store.SQL(ctx), input.Fields, listProjection, " FROM t_user_group"+where+" ORDER BY id DESC LIMIT $"+strconv.Itoa(len(selectedArgs)-1)+" OFFSET $"+strconv.Itoa(len(selectedArgs)), selectedArgs...)
-		if err != nil {
-			return nil, err
-		}
-		if input.Fields.Has("actions") || input.Fields.Has("action_codes") || input.Fields.Has("action_summaries") {
-			for i := range items {
-				items[i].ActionCodes = m.actions.SplitCodes(items[i].selectedActions)
-			}
-		}
-		if err := m.enrich(ctx, m.store.SQL(ctx), items, input.Fields); err != nil {
-			return nil, err
-		}
-		if input.Fields.Has("action_summaries") {
-			if err := m.enrichSummaries(ctx, items, input.Fields.Has("actions")); err != nil {
-				return nil, err
-			}
-		}
-		value.Items = items
-		return value, nil
-	}
 	args = append(args, size, offset)
-	query := "SELECT id, created_at, updated_at, name, word, action FROM t_user_group" + where + " ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
-	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
+	items, err := report.ReadRecords(ctx, m.store.SQL(ctx), selection, listProjection, " FROM t_user_group"+where+" ORDER BY id DESC LIMIT $"+strconv.Itoa(len(args)-1)+" OFFSET $"+strconv.Itoa(len(args)), args...)
 	if err != nil {
-		return nil, fmt.Errorf("list user groups: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		item, err := m.scan(rows)
-		if err != nil {
-			return nil, err
-		}
-		value.Items = append(value.Items, *item)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list usergroups: %w", err)
-	}
-	if err := m.enrich(ctx, m.store.SQL(ctx), value.Items, selection); err != nil {
 		return nil, err
 	}
+	if selection.Has("actions") || selection.Has("action_codes") || selection.Has("action_summaries") {
+		for i := range items {
+			items[i].ActionCodes = actionmodule.NormalizeCodes(items[i].selectedActions)
+		}
+	}
+	if err := m.enrich(ctx, m.store.SQL(ctx), items, selection); err != nil {
+		return nil, err
+	}
+	if selection.Has("action_summaries") {
+		if err := m.enrichSummaries(ctx, m.store.SQL(ctx), items, selection.Has("actions")); err != nil {
+			return nil, err
+		}
+	}
+	if selection.Has("manageable") {
+		if err := m.enrichManageableSlice(ctx, items); err != nil {
+			return nil, err
+		}
+	}
+	value.Items = items
 	return value, nil
 }
 
-// Compare the resolved action association, not orphaned or duplicate stored codes.
-const assignedPermissionsSQL = `EXISTS (SELECT 1 FROM t_action a WHERE a.code = ANY(regexp_split_to_array(BTRIM(t_user_group.action), '\s*,\s*')))`
+const assignedPermissionsSQL = `EXISTS (SELECT 1 FROM t_user_group_action_relation ga WHERE ga.user_group_id = t_user_group.id)`
 
 func filters(input ListUserGroupsInput) (string, []any) {
 	fields := []struct {
 		column, value string
 		multiple      bool
 	}{
-		{"name", input.Name, false}, {"word", input.Word, true}, {"action", input.ActionCode, true},
+		{"name", input.Name, false}, {"word", input.Word, true},
 	}
-	parts := make([]string, 0, len(fields))
-	args := make([]any, 0, len(fields))
+	parts := make([]string, 0, len(fields)+1)
+	args := make([]any, 0, len(fields)+1)
 	for _, field := range fields {
 		if strings.TrimSpace(field.value) == "" {
 			continue
@@ -506,6 +488,9 @@ func filters(input ListUserGroupsInput) (string, []any) {
 		}
 		args = append(args, like(field.value))
 		parts = append(parts, "LOWER("+field.column+") LIKE LOWER($"+strconv.Itoa(len(args))+") ESCAPE '!'")
+	}
+	if strings.TrimSpace(input.ActionCode) != "" {
+		addGroupActionLikeFilter(&parts, &args, input.ActionCode)
 	}
 	if input.HasPermissions != nil {
 		args = append(args, *input.HasPermissions)
@@ -543,6 +528,54 @@ func addMultiLikeFilter(parts *[]string, args *[]any, column, value string) {
 	*parts = append(*parts, "EXISTS (SELECT 1 FROM unnest($"+strconv.Itoa(len(*args))+"::text[]) AS candidate(value) WHERE LOWER("+column+") LIKE LOWER(candidate.value) ESCAPE '!')")
 }
 
+func addGroupActionLikeFilter(parts *[]string, args *[]any, value string) {
+	values := splitFilterValues(value)
+	if len(values) == 0 {
+		return
+	}
+	if len(values) == 1 {
+		*args = append(*args, like(values[0]))
+		*parts = append(*parts, "EXISTS (SELECT 1 FROM t_user_group_action_relation ga JOIN t_action a ON a.id = ga.action_id WHERE ga.user_group_id = t_user_group.id AND LOWER(a.code) LIKE LOWER($"+strconv.Itoa(len(*args))+") ESCAPE '!')")
+		return
+	}
+	patterns := make([]string, 0, len(values))
+	for _, item := range values {
+		patterns = append(patterns, like(item))
+	}
+	*args = append(*args, patterns)
+	*parts = append(*parts, "EXISTS (SELECT 1 FROM t_user_group_action_relation ga JOIN t_action a ON a.id = ga.action_id CROSS JOIN unnest($"+strconv.Itoa(len(*args))+"::text[]) AS candidate(value) WHERE ga.user_group_id = t_user_group.id AND LOWER(a.code) LIKE LOWER(candidate.value) ESCAPE '!')")
+}
+
+func insertGroupActions(ctx context.Context, executor db.SQLExecutor, groupID int64, codes []string) error {
+	codes = actionmodule.NormalizeCodes(codes)
+	if len(codes) == 0 {
+		return nil
+	}
+	result, err := executor.Exec(ctx, `INSERT INTO t_user_group_action_relation (user_group_id, action_id) SELECT $1, a.id FROM t_action AS a WHERE a.code = ANY($2) ORDER BY a.id ON CONFLICT (user_group_id, action_id) DO NOTHING`, groupID, codes)
+	if err != nil {
+		return mapWriteError(err)
+	}
+	if result.RowsAffected() != int64(len(codes)) {
+		return ErrActionNotFound
+	}
+	return nil
+}
+
+func replaceGroupActions(ctx context.Context, executor db.SQLExecutor, groupID int64, codes []string) error {
+	codes = actionmodule.NormalizeCodes(codes)
+	if len(codes) == 0 {
+		_, err := executor.Exec(ctx, `DELETE FROM t_user_group_action_relation WHERE user_group_id = $1`, groupID)
+		return err
+	}
+	if _, err := executor.Exec(ctx, `DELETE FROM t_user_group_action_relation WHERE user_group_id = $1 AND action_id NOT IN (SELECT id FROM t_action WHERE code = ANY($2))`, groupID, codes); err != nil {
+		return err
+	}
+	if _, err := executor.Exec(ctx, `INSERT INTO t_user_group_action_relation (user_group_id, action_id) SELECT $1, a.id FROM t_action AS a WHERE a.code = ANY($2) ORDER BY a.id ON CONFLICT (user_group_id, action_id) DO NOTHING`, groupID, codes); err != nil {
+		return mapWriteError(err)
+	}
+	return nil
+}
+
 func splitFilterValues(value string) []string {
 	result := make([]string, 0)
 	seen := make(map[string]struct{})
@@ -561,10 +594,12 @@ func splitFilterValues(value string) []string {
 	return result
 }
 
-func validName(value string) bool { return value != "" && utf8.RuneCountInString(value) <= 50 }
+func validName(value string) bool {
+	return value != "" && !strings.ContainsRune(value, 0) && utf8.RuneCountInString(value) <= 50
+}
 
 func allNil(input UpdateUserGroupInput) bool {
-	return input.AddUserIDs == nil && input.RemoveUserIDs == nil && input.Name == nil && input.Word == nil && input.ActionCodes == nil && input.ActionBindings == nil && input.UserIDs == nil
+	return input.AddUserIDs == nil && input.RemoveUserIDs == nil && input.Name == nil && input.Word == nil && input.ActionCodes == nil && input.ActionBindings == nil
 }
 
 func normalizeIDs(ids []int64) ([]int64, error) {
@@ -588,8 +623,15 @@ func normalizeIDs(ids []int64) ([]int64, error) {
 
 func mapWriteError(err error) error {
 	var target *pgconn.PgError
-	if errors.As(err, &target) && target.Code == "23505" {
-		return ErrConflict
+	if errors.As(err, &target) {
+		switch target.Code {
+		case "23505":
+			return ErrConflict
+		case "23503":
+			if target.ConstraintName == "fk_user_group_action_relation_action" {
+				return ErrActionNotFound
+			}
+		}
 	}
 	return err
 }
@@ -600,7 +642,6 @@ func actionViews(values []actionmodule.Action) []ActionView {
 		result = append(result, ActionView{
 			ID: value.ID, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 			Code: value.Code, Name: value.Name, Group: value.Group, Word: value.Word,
-			Resource: value.Resource, Menu: value.Menu, Button: value.Button,
 		})
 	}
 	return result
@@ -624,32 +665,14 @@ func orderedActions(codes []string, byCode map[string]ActionView) []ActionView {
 	return result
 }
 
-// MarshalJSON preserves selected empty arrays and the legacy response without f.
+// MarshalJSON preserves selected empty arrays and projects selected fields.
 func (g UserGroup) MarshalJSON() ([]byte, error) {
 	type plain UserGroup
-	if g.selectedFields != nil {
-		fields := g.selectedFields
-		g.selectedFields = nil
-		g.fields = report.Fields{}
-		for _, name := range []string{"actions", "users", "member_count", "member_preview"} {
-			if fields.Has(name) {
-				g.fields = append(g.fields, name)
-			}
-		}
-		// No association selected: avoid legacy defaults when serializing base values.
-		if len(g.fields) == 0 {
-			return report.MarshalFields(plain(g), fields)
-		}
-		encoded, err := g.MarshalJSON()
-		if err != nil {
-			return nil, err
-		}
-		return report.MarshalFields(json.RawMessage(encoded), fields)
+	fields := g.selectedFields
+	if fields == nil {
+		return json.Marshal(plain(g))
 	}
-	fields, err := groupFields(g.fields)
-	if err != nil {
-		return nil, err
-	}
+	g.selectedFields = nil
 	var actions *[]ActionView
 	var users *[]UserSummary
 	if fields.Has("actions") {
@@ -666,11 +689,15 @@ func (g UserGroup) MarshalJSON() ([]byte, error) {
 		}
 		users = &values
 	}
-	return json.Marshal(struct {
+	encoded, err := json.Marshal(struct {
 		plain
 		Actions *[]ActionView  `json:"actions,omitempty"`
 		Users   *[]UserSummary `json:"users,omitempty"`
 	}{plain(g), actions, users})
+	if err != nil {
+		return nil, err
+	}
+	return report.MarshalFields(json.RawMessage(encoded), fields)
 }
 
 type PermissionAdministration interface {

@@ -13,7 +13,7 @@ func New(maxP, maxS int) (Limits, error) {
 		maxP = 10000
 	}
 	if maxS == 0 {
-		maxS = 10000
+		maxS = 200
 	}
 	if maxP < 1 || int64(maxP) > 2147483647 {
 		return Limits{}, fmt.Errorf("pagination.maxP must be between 1 and 2147483647")

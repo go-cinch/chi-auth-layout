@@ -4,45 +4,33 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"testing"
-
-	"github.com/pashagolub/pgxmock/v5"
-	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/report"
-	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
+	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
 
 func TestListFieldProjection(t *testing.T) {
+	t.Parallel()
+	store := dbtest.Open(t)
+	clearActions(t, store)
+	insertActionRow(t, store, "PROJ0001", "admin:demo:record", "admin:read:demo:record", `{"bindings":[]}`)
+
 	localizer := localization.New()
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mock.Close()
-	// Nil association modules make accidental enrichment fail immediately.
-	m := &Module{store: &db.Store{DB: mock}, catalogSource: localizer, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
-	input := ListActionsInput{Fields: report.Fields{"resource"}}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT word, config FROM t_action")).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[],"ui":[],"endpoints":[]}`))
+	m := &Module{store: store, catalogSource: localizer, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
+	input := ListActionsInput{Fields: report.Fields{"word"}}
 	value, err := m.List(t.Context(), input)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(value.Items) != 1 {
-		t.Fatalf("items: %+v", value)
+	if err != nil || len(value.Items) != 1 {
+		t.Fatalf("items: %+v %v", value, err)
 	}
 	encoded, err := json.Marshal(value.Items[0])
-	if err != nil || string(encoded) != `{"resource":""}` {
+	if err != nil || string(encoded) != `{"word":"admin:read:demo:record"}` {
 		t.Fatalf("projection: %s %v", encoded, err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-	for _, fields := range []report.Fields{
-		{}, {"unknown"}, {"resource", "resource"}} {
+
+	for _, fields := range []report.Fields{ {}, {"unknown"}, {"word", "word"}} {
 		input.Fields = fields
 		if _, err := m.List(t.Context(), input); err == nil {
 			t.Fatal("accepted invalid selector")
@@ -50,18 +38,17 @@ func TestListFieldProjection(t *testing.T) {
 	}
 
 	handler := m.HTTP()
-
-	for _, query := range []string{"f=", "f=unknown", "f=resource,resource", "f=resource,", "f=resource&f=resource", "f=Key"} {
+	for _, query := range []string{"f=", "f=unknown", "f=word,word", "f=word,", "f=word&f=word", "f=Key"} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
-		if response.Code != 400 {
+		if response.Code != http.StatusBadRequest {
 			t.Fatalf("%s: %d %s", query, response.Code, response.Body.String())
 		}
 	}
-	// An empty selected page retains the normal pagination envelope.
-	input.Fields = report.Fields{"resource"}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 
+	// An empty selected page retains the normal pagination envelope.
+	clearActions(t, store)
+	input.Fields = report.Fields{"word"}
 	value, err = m.List(t.Context(), input)
 	if err != nil {
 		t.Fatal(err)
@@ -70,20 +57,25 @@ func TestListFieldProjection(t *testing.T) {
 	if err != nil || string(encoded) != `{"items":[],"t":0,"p":1,"s":1}` {
 		t.Fatalf("empty page: %s %v", encoded, err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestListFieldSelectionUsesCurrentCatalog(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
 	localizer := m.catalogSource.(*localization.Module)
 	word := "admin:read:system:user"
-	stored, err := ResolveConfig(localizer.Current(), word, Config{ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: []string{"admin:system:user:query"}})
+	stored := Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: []string{"admin:system:user:query"}}}}
+	if err := resolveStoredConfig(localizer.Current(), word, &stored); err != nil {
+		t.Fatal(err)
+	}
+	rawStored, err := marshalStoredConfig(stored)
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawStored, _ := json.Marshal(stored)
+	id := insertActionRow(t, store, "ABCDEFGH", "admin:system:user", word, string(rawStored))
+
+	// Update catalog after insertion and verify both Get and sparse List project the current catalog.
 	catalog := localizer.Current()
 	feature := catalog.ResourceCatalog.Buttons["admin:system:user:query"]
 	feature.HTTP = []localization.HTTPPath{ {Method: "GET", Path: "/new-user"}}
@@ -98,30 +90,26 @@ func TestListFieldSelectionUsesCurrentCatalog(t *testing.T) {
 	if err := localizer.Install(rawCatalog); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_action WHERE id").WithArgs(int64(4)).WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).AddRow(4, actionTestTime, actionTestTime, "ABCDEFGH", "admin:system:user", word, "admin", string(rawStored)))
-	detail, err := m.Get(t.Context(), 4)
+
+	detail, err := m.Get(t.Context(), id)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, field := range []string{"config", "resource", "menu", "button"} {
-		mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-		mock.ExpectQuery("SELECT word, config FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow(word, string(rawStored)))
-		result, err := m.List(t.Context(), ListActionsInput{Fields: report.Fields{field}})
-		if err != nil {
-			t.Fatal(err)
-		}
-		expected, _ := json.Marshal(detail)
-		actual, _ := json.Marshal(result.Items[0])
-		var full, selected map[string]json.RawMessage
-		if err := json.Unmarshal(expected, &full); err != nil {
-			t.Fatal(err)
-		}
-		if err := json.Unmarshal(actual, &selected); err != nil {
-			t.Fatal(err)
-		}
-		if len(selected) != 1 || string(full[field]) != string(selected[field]) {
-			t.Fatalf("%s differs: detail=%s selected=%s", field, full[field], actual)
-		}
+	result, err := m.List(t.Context(), ListActionsInput{Fields: report.Fields{"config"}})
+	if err != nil || len(result.Items) != 1 {
+		t.Fatalf("list config: %+v %v", result, err)
+	}
+	expected, _ := json.Marshal(detail)
+	actual, _ := json.Marshal(result.Items[0])
+	var full, selected map[string]json.RawMessage
+	if err := json.Unmarshal(expected, &full); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(actual, &selected); err != nil {
+		t.Fatal(err)
+	}
+	if len(selected) != 1 || string(full["config"]) != string(selected["config"]) {
+		t.Fatalf("config differs: detail=%s selected=%s", full["config"], actual)
 	}
 }
 
@@ -134,16 +122,24 @@ func (unneededCatalogSource) Select([]string) localization.Catalog {
 func (unneededCatalogSource) Current() localization.Catalog { panic("unselected catalog was loaded") }
 
 func TestIdentityProjectionSkipsCatalogAndMappingDependencies(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
+	id := insertActionRow(t, store, "IDONLY01", "admin:demo:record", "admin:read:demo:record", `{"bindings":[]}`)
+
 	m.catalogSource = unneededCatalogSource{}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT id FROM t_action").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(4))
 	result, err := m.List(t.Context(), ListActionsInput{Fields: report.Fields{"id"}})
+	if err != nil || len(result.Items) != 1 {
+		t.Fatalf("list id: %+v %v", result, err)
+	}
+	raw, err := json.Marshal(result.Items[0])
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := json.Marshal(result.Items[0])
-	if err != nil || string(raw) != `{"id":4}` {
-		t.Fatal(string(raw), err)
+	var got struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &got); err != nil || got.ID != id {
+		t.Fatalf("raw=%s want id=%d", raw, id)
 	}
 }

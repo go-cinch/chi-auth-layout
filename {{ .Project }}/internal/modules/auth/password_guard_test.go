@@ -20,6 +20,7 @@ func newPasswordGuardTestManager(t *testing.T, failures PasswordFailureStore) (*
 }
 
 func TestPasswordChangeGuard(t *testing.T) {
+	t.Parallel()
 	failures := NewMemoryPasswordFailureStore()
 	guard, captchaStore := newPasswordGuardTestManager(t, failures)
 	if required, err := guard.Required(t.Context(), 7); err != nil || required {
@@ -66,6 +67,7 @@ func TestPasswordChangeGuard(t *testing.T) {
 }
 
 func TestPasswordChangeGuardValidationAndExpiration(t *testing.T) {
+	t.Parallel()
 	captcha := newPointCaptchaTestManager(t, NewMemoryPointCaptchaStore())
 	for name, item := range map[string]struct {
 		store         PasswordFailureStore
@@ -109,6 +111,7 @@ func (s failingPasswordFailureStore) Increment(context.Context, int64, time.Dura
 func (s failingPasswordFailureStore) Clear(context.Context, int64) error { return s.err }
 
 func TestPasswordChangeGuardStoreFailures(t *testing.T) {
+	t.Parallel()
 	expected := errors.New("store unavailable")
 	guard, _ := newPasswordGuardTestManager(t, failingPasswordFailureStore{err: expected})
 	if _, err := guard.Required(t.Context(), 7); !errors.Is(err, expected) {
@@ -124,6 +127,7 @@ func TestPasswordChangeGuardStoreFailures(t *testing.T) {
 
 {{ if .Computed.enable_redis_final -}}
 func TestRedisPasswordFailureStore(t *testing.T) {
+	t.Parallel()
 	client := &fakeRedisChallengeClient{values: make(map[string]string)}
 	store := NewRedisPasswordFailureStore(client)
 	if count, err := store.Count(t.Context(), 7); err != nil || count != 0 {

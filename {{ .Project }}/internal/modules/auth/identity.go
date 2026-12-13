@@ -52,7 +52,7 @@ func currentCredentialIdentity(ctx context.Context, store *db.Store, identity au
 	if identity.CredentialVersion <= 0 {
 		return authn.Identity{}, 0, ErrUnauthorized
 	}
-	const query = `SELECT username, code, status, credential_version, login_count FROM t_user WHERE id = $1 AND code = $2`
+	const query = `SELECT u.username, u.code, u.status, s.credential_version, s.login_count FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1 AND u.code = $2`
 	current := identity
 	var status int16
 	var loginCount int64

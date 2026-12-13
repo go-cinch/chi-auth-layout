@@ -28,7 +28,7 @@
 
 ### Timestamps and Numeric Representation
 
-- Represent instants as Unix milliseconds: `int64` in Go{{ if .Computed.enable_grpc_final }} and Proto{{ end }}, numbers in HTTP JSON, and `BIGINT` in SQL. Use `time.Now().UnixMilli()` or `FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint`; do not explicitly convert stored or transmitted values to UTC. Apply timezones only for calendar grouping or display.
+- Represent instants as Unix milliseconds: `int64` in Go{{ if .Computed.enable_grpc_final }} and Proto{{ end }}, numbers in HTTP JSON, and `BIGINT` in SQL. Use PostgreSQL `statement_timestamp()` via `internal/infra/db` helpers (`db.NowMSExpr`, `Store.NowMS`, `db.NowMS`) for all database-persisted timestamps and SQL comparisons per the [database guidelines](internal/infra/db/AGENTS.md#timestamps-and-clock), and reserve `time.Now().UnixMilli()` for non-database ephemeral timestamps (JWT/Redis/in-memory TTLs) or explicitly documented request-start capture (such as audit event timestamps). Do not explicitly convert stored or transmitted values to UTC. Apply timezones only for calendar grouping or display.
 - Name event timestamps with a past participle plus `At`: `CreatedAt`, `UpdatedAt`, `StartedAt`, `EndedAt`; use their snake-case equivalents across JSON, SQL{{ if .Computed.enable_grpc_final }}, Proto{{ end }}, configuration, examples, and tests. Do not mix `started_at`/`ended_at` with `starts_at`/`ends_at` or `start_at`/`end_at`.
 - HTTP JSON uses numbers.{{ if .Computed.enable_grpc_final }} ProtoJSON uses decimal strings for `int64`.{{ end }} Convert to JavaScript `Number` only within its safe integer range (±(2^53−1)); otherwise use `BigInt` or lossless JSON parsing.
 
@@ -44,6 +44,7 @@
 {{ if .Computed.enable_grpc_final -}}
 ## Protocols and RPC Infrastructure
 
+- gRPC endpoints are strictly for internal service-to-service communication and must never be exposed to external or public networks. Bind and route gRPC only within private/internal networks or service meshes; never publish gRPC interfaces through public gateways or internet-facing ingress.
 - Store Proto contracts in `api/<service>-proto/`, with `<service>.proto` as the service entry file; generate Go bindings into `api/<service>/`. For published contracts, keep field numbers stable and reserve removed fields.
 - Format Proto files with two-space indentation and a blank line between top-level definitions; see the [Proto style guide](https://protobuf.dev/programming-guides/style/).
 - Use service-specific Proto packages, such as `catalog.v1`. Preserve imported contracts and paths; `make gen` maps their Go imports to the local module. Shared Google contracts belong in `third_party`.
@@ -133,11 +134,20 @@ This supports field-based queries such as `status = 500 AND duration_ms > 1000` 
 - Put package-level unit tests beside their implementation files.
 - Name each unit test file after the implementation file it covers, such as `game.go` and `game_test.go`; do not add generic package-wide test filenames without a corresponding source file.
 - Put cross-package and external-service integration tests in `internal/tests`.
+- Do not use `pgxmock` to simulate database connections in unit tests; verify SQL and database-dependent behavior against a real isolated PostgreSQL test database in `internal/tests`.
+- For local integration or end-to-end tests against external services, you may connect to local PostgreSQL at `postgresql://root:password@127.0.0.1:5432/auth?sslmode=disable` (for example via `CHI_AUTH_TEST_DSN`; if a separate or fresh database is needed, name it with an auto-incrementing `auth{n}` suffix such as `auth1`, `auth2`, ...){{ if .Computed.enable_redis_final }} and local Redis at `redis://127.0.0.1:6379` (for example via `CHI_AUTH_TEST_REDIS_DSN` or `AUTH_SESSION_TEST_REDIS_DSN`){{ end }}.
 - Use `net/http/httptest` for handlers and routers.
 - Prefer external test packages for public behavior; use the implementation package when testing internal helpers is justified.
+- Run unit and integration tests concurrently: always execute `go test` / `make test` with Go's default package-level parallelism and never serialize test runs with `-p 1` or `-parallel 1`.
+- Write tests to be concurrency-safe by default: every new test that does not mutate process-global state (`t.Setenv`, `slog.SetDefault`, `otel.SetTracerProvider`, `otel.SetTextMapPropagator`, `os.Stdout`, or mutable package globals) must call `t.Parallel()`, use isolated `dbtest` PostgreSQL schemas and unique Redis key prefixes, and never bind hardcoded network ports.
 - Require at least 80% statement coverage for every package under `internal/modules` and at least 60% for every other production package.{{ if .Computed.enable_grpc_final }} Exclude compiler-generated `.pb.go` files from coverage thresholds; test adapters and RPC behavior with generated clients.{{ end }}
 - Treat coverage as a guardrail: test meaningful behavior and failure paths, and do not add low-value tests or production indirection only to increase the percentage.
 - Run `make lint`, `make test`, and `make build` before committing.
+
+## Documentation
+
+- Do not over-edit the root `README.md`, and do not create extra standalone markdown files under `docs/*.md` unless explicitly requested.
+- Project documentation is adjusted on demand by developers; keep documentation changes minimal during feature or bug-fix work.
 
 ## Release Tags
 

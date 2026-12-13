@@ -1,60 +1,49 @@
-package report
+package report_test
 
 import (
 	"context"
-	"errors"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestReadRecords(t *testing.T) {
+	store := dbtest.OpenRaw(t)
+	dbtest.Exec(t, store, `CREATE TABLE records (id BIGINT NOT NULL, stored_value TEXT)`)
+	dbtest.Exec(t, store, `INSERT INTO records (id, stored_value) VALUES (7, NULL), (8, 'hello')`)
+
 	type record struct {
 		ID    int64   `json:"id"`
 		Value *string `json:"value,omitempty"`
 	}
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mock.Close()
-	build := func(value *record, fields Fields) Projection {
-		p := Projection{Fields: fields}
+	build := func(value *record, fields report.Fields) report.Projection {
+		p := report.Projection{Fields: fields}
 		p.Add("value", "stored_value", &value.Value)
 		p.Add("id", "id", &value.ID)
 		p.Replace("stored_value", "LEFT(stored_value, 160)")
 		p.Require("id", &value.ID)
 		return p
 	}
-	fields := Fields{"value"}
-	query := `SELECT LEFT\(stored_value, 160\), id FROM records`
-	mock.ExpectQuery(query).WillReturnRows(mock.NewRows([]string{"value", "id"}).AddRow(nil, 7))
-	items, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records")
-	if err != nil || len(items) != 1 || items[0].Value != nil || items[0].ID != 7 {
+	fields := report.Fields{"value"}
+	items, err := report.ReadRecords(t.Context(), store.DB, fields, build, " FROM records ORDER BY id")
+	if err != nil || len(items) != 2 || items[0].Value != nil || items[0].ID != 7 || items[1].Value == nil || *items[1].Value != "hello" {
 		t.Fatalf("%+v %v", items, err)
 	}
-	mock.ExpectQuery(query).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records"); !errors.Is(err, pgconn.ErrConnClosed) {
-		t.Fatal(err)
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := report.ReadRecords(canceled, store.DB, fields, build, " FROM records"); err == nil {
+		t.Fatal("expected query error on canceled context")
 	}
-	mock.ExpectQuery(query).WillReturnRows(mock.NewRows([]string{"value", "id"}).AddRow(new("value"), "invalid"))
-	if _, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records"); err == nil {
+
+	// Scan error: select text into int64 destination.
+	badBuild := func(value *record, fields report.Fields) report.Projection {
+		p := report.Projection{Fields: fields}
+		p.Add("id", "'not-an-int'", &value.ID)
+		return p
+	}
+	if _, err := report.ReadRecords(t.Context(), store.DB, report.Fields{"id"}, badBuild, " FROM records"); err == nil {
 		t.Fatal("scan error ignored")
 	}
-	mock.ExpectQuery(query).WillReturnRows(mock.NewRows([]string{"value", "id"}).AddRow(new("value"), 7).RowError(0, pgconn.ErrConnClosed))
-	if _, err := ReadRecords(t.Context(), queryOnly{mock}, fields, build, " FROM records"); !errors.Is(err, pgconn.ErrConnClosed) {
-		t.Fatal(err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// This adapter deliberately offers only queries, not the database's mutation API.
-type queryOnly struct{ database pgxmock.PgxPoolIface }
-
-func (q queryOnly) Query(ctx context.Context, query string, args ...any) (pgx.Rows, error) {
-	return q.database.Query(ctx, query, args...)
 }

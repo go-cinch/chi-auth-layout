@@ -6,12 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
-	"regexp"
+	"strconv"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -31,24 +28,36 @@ func (s *detailCatalogSpy) Select(fields []string) localization.Catalog {
 }
 
 func TestDetailIdentitySelectionSkipsCatalog(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
+	id := insertActionRow(t, store, "ABCDEFGH", "admin:demo:record", "admin:read:demo:record", `{"bindings":[{"resource_key":"admin:demo:record","operation":"read","feature_keys":null}]}`)
+
 	m.catalogSource = unneededCatalogSource{}
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT id, created_at, updated_at, code, action_group, word, scope FROM t_action WHERE id = $1")).WithArgs(int64(4)).
-		WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope"}).AddRow(4, 0, 0, "ABCDEFGH", "", "admin:read:demo:record", "admin"))
-	value, err := m.GetSelected(t.Context(), 4, report.Fields{"scope", "word", "group", "code", "updated_at", "created_at", "id"})
+	value, err := m.GetSelected(t.Context(), id, report.Fields{"scope", "word", "group", "code", "updated_at", "created_at", "id"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	raw, err := json.Marshal(value)
-	if err != nil || string(raw) != `{"code":"ABCDEFGH","created_at":0,"group":"","id":4,"scope":"admin","updated_at":0,"word":"admin:read:demo:record"}` {
-		t.Fatalf("identity response: %s %v", raw, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 7 || got["code"] != "ABCDEFGH" || got["group"] != "admin:demo:record" || got["word"] != "admin:read:demo:record" || got["scope"] != "admin" {
+		t.Fatalf("identity response: %s", raw)
 	}
 }
 
 func TestDetailSelectionMatchesFullResponseAndLoadsOnlyDependencies(t *testing.T) {
-	m, mock := newTestModule(t)
-	expectActionGet(mock, 4, "ABCDEFGH", "Demo")
-	full, err := m.GetSelected(t.Context(), 4, nil)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
+	id := insertActionRow(t, store, "ABCDEFGH", "admin:demo:record", "admin:read:demo:record", `{"bindings":[{"resource_key":"admin:demo:record","operation":"read","feature_keys":null}]}`)
+
+	full, err := m.GetSelected(t.Context(), id, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,22 +71,17 @@ func TestDetailSelectionMatchesFullResponseAndLoadsOnlyDependencies(t *testing.T
 	}
 	spy := &detailCatalogSpy{CatalogSource: m.catalogSource}
 	m.catalogSource = spy
-	for _, field := range []string{"name", "names", "config", "resource", "menu", "button"} {
+	for _, field := range []string{"name", "names", "config"} {
 		t.Run(field, func(t *testing.T) {
-			columns := "word, config - 'ui' - 'endpoints'"
-			rows := pgxmock.NewRows([]string{"word", "config"}).AddRow("admin:read:demo:record", `{"bindings":[{"resource_key":"admin:demo:record","operation":"read","feature_keys":null}]}`)
 			wantedCatalog := []string{"resource_catalog"}
 			if field == "name" {
 				wantedCatalog = []string{"frontend_messages", "default_locale"}
 			}
 			if field == "names" {
-				columns = "word"
-				rows = pgxmock.NewRows([]string{"word"}).AddRow("admin:read:demo:record")
 				wantedCatalog = []string{"frontend_messages", "locales"}
 			}
-			mock.ExpectQuery(regexp.QuoteMeta("SELECT " + columns + " FROM t_action WHERE id = $1")).WithArgs(int64(4)).WillReturnRows(rows)
 			spy.selections = nil
-			value, err := m.GetSelected(t.Context(), 4, report.Fields{field})
+			value, err := m.GetSelected(t.Context(), id, report.Fields{field})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -100,6 +104,7 @@ func TestDetailSelectionMatchesFullResponseAndLoadsOnlyDependencies(t *testing.T
 }
 
 func TestDetailEmptyNamesRemainObject(t *testing.T) {
+	t.Parallel()
 	// An empty selected map must not inherit the full response's omitempty.
 	value := Action{selectedFields: report.Fields{"names"}, Names: map[string]string{}}
 	encoded, err := json.Marshal(value)
@@ -114,6 +119,7 @@ func TestDetailEmptyNamesRemainObject(t *testing.T) {
 }
 
 func TestDetailInvalidSelectionDoesNotAccessDependencies(t *testing.T) {
+	t.Parallel()
 	m := &Module{}
 	for _, fields := range []report.Fields{ {}, {"unknown"}, {"id", "id"}} {
 		if _, err := m.GetSelected(t.Context(), 4, fields); err == nil {
@@ -126,28 +132,34 @@ func TestDetailInvalidSelectionDoesNotAccessDependencies(t *testing.T) {
 }
 
 func TestDetailFieldsHTTP(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
+	id := insertActionRow(t, store, "DETAIL01", "admin:demo:record", "admin:read:demo:record", `{"bindings":[]}`)
+	idStr := strconv.FormatInt(id, 10)
 	handler := m.HTTP()
-	request := func(query string, want int) string {
+	request := func(path, query string, want int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/4?"+query, nil))
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path+"?"+query, nil))
 		if w.Code != want {
-			t.Fatalf("%s: status %d, body %s", query, w.Code, w.Body.String())
+			t.Fatalf("%s?%s: status %d, body %s", path, query, w.Code, w.Body.String())
 		}
 		return w.Body.String()
 	}
+
 	for _, query := range []string{"f=", "f=unknown", "f=id,id", "f=id,", "f=id&f=name", "f=Name", "broken=%zz"} {
-		request(query, http.StatusBadRequest)
+		request("/"+idStr, query, http.StatusBadRequest)
 	}
 	m.catalogSource = unneededCatalogSource{}
-	query := regexp.QuoteMeta("SELECT id FROM t_action WHERE id = $1")
-	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(4))
-	if body := request("f=+id+", http.StatusOK); body != `{"id":4}` {
+	if body := request("/"+idStr, "f=+id+", http.StatusOK); body != `{"id":`+idStr+`}` {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnError(pgx.ErrNoRows)
-	request("f=id", http.StatusNotFound)
-	mock.ExpectQuery(query).WithArgs(int64(4)).WillReturnError(pgconn.ErrConnClosed)
-	request("f=id", http.StatusInternalServerError)
+	request("/999999", "f=id", http.StatusNotFound)
+
+	w := httptest.NewRecorder()
+	newRawTestModule(t).HTTP().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/1?f=id", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("detail 500: %d %s", w.Code, w.Body.String())
+	}
 }

@@ -33,8 +33,8 @@ func (m *Module) accountResetMailbox(ctx context.Context, identity authn.Identit
 		return "", ErrEmailUnavailable
 	}
 	var address string
-	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT u.email FROM t_user u JOIN t_user_totp f ON f.user_id=u.id
-		WHERE u.id=$1 AND u.credential_version=$2 AND u.status=$3 AND u.email_verified_at IS NOT NULL AND u.email IS NOT NULL`, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&address)
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT u.email FROM t_user u JOIN t_user_security s ON s.user_id=u.id JOIN t_user_totp f ON f.user_id=u.id
+		WHERE u.id=$1 AND s.credential_version=$2 AND u.status=$3 AND u.email_verified_at IS NOT NULL AND u.email IS NOT NULL`, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&address)
 	if errors.Is(err, pgx.ErrNoRows) || (err == nil && address == "") {
 		return "", ErrEmailUnavailable
 	}

@@ -20,9 +20,9 @@ import (
 )
 
 func TestCredentialVersionTransactions(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -34,9 +34,10 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO t_user (id,username,code,password,status,login_count) VALUES (101,'tester','TEST0001',$1,1,1)`, string(hash))
+	exec(`INSERT INTO t_user (id,username,code,status) VALUES (101,'tester','TEST0001',1)`)
+	exec(`INSERT INTO t_user_security (user_id,password_hash,login_count) VALUES (101,$1,1)`, string(hash))
 	limits, _ := pagination.New(100, 100)
-	dictionaryModule, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	dictionaryModule, err := dictionary.New(store, dictionary.NewMemoryValueCache(), testDictionaryCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,7 +65,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slider, err := auth.NewSliderCaptcha(auth.NewMemoryPointCaptchaStore(), auth.SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond})
+	slider, err := auth.NewSliderCaptcha(auth.NewMemoryPointCaptchaStore(), auth.SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond, SkipDuration: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +96,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	version := func(want int64) {
 		t.Helper()
 		var got int64
-		if err := store.DB.QueryRow(ctx, `SELECT credential_version FROM t_user WHERE id=101`).Scan(&got); err != nil {
+		if err := store.DB.QueryRow(ctx, `SELECT credential_version FROM t_user_security WHERE user_id=101`).Scan(&got); err != nil {
 			t.Fatal(err)
 		}
 		if got != want {
@@ -149,7 +150,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	}
 	version(3)
 	reject(a, b)
-	exec(`UPDATE t_user SET login_count=1 WHERE id=101`)
+	exec(`UPDATE t_user_security SET login_count=1,password_reset_by_admin=FALSE WHERE user_id=101`)
 	a, b = login(resetPassword), login(resetPassword)
 	aCtx, err = authenticate(a.AccessToken)
 	if err != nil {
@@ -157,7 +158,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	}
 	// A deferred constraint trigger fails COMMIT, after the password/version UPDATE succeeded.
 	exec(`CREATE FUNCTION reject_credential_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'forced credential rollback'; END $$`)
-	exec(`CREATE CONSTRAINT TRIGGER reject_credential_commit AFTER UPDATE ON t_user DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.credential_version <> NEW.credential_version) EXECUTE FUNCTION reject_credential_commit()`)
+	exec(`CREATE CONSTRAINT TRIGGER reject_credential_commit AFTER UPDATE ON t_user_security DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.credential_version <> NEW.credential_version) EXECUTE FUNCTION reject_credential_commit()`)
 	if err := m.ChangePassword(aCtx, auth.PasswordChangeInput{OldPassword: resetPassword, NewPassword: "failed-secret"}); err == nil {
 		t.Fatal("password change commit unexpectedly succeeded")
 	}
@@ -167,7 +168,7 @@ func TestCredentialVersionTransactions(t *testing.T) {
 	}
 	version(3)
 	var storedHash string
-	if err := store.DB.QueryRow(ctx, `SELECT password FROM t_user WHERE id=101`).Scan(&storedHash); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT password_hash FROM t_user_security WHERE user_id=101`).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(resetPassword)); err != nil {
@@ -185,5 +186,28 @@ func TestCredentialVersionTransactions(t *testing.T) {
 		if err != nil || identity.CredentialVersion != 3 {
 			t.Fatal(fmt.Sprintf("device %d after rollback: %#v %v", i, identity, err))
 		}
+	}
+
+	// Wrong-password increments must saturate at SMALLINT max (32767) instead of overflowing.
+	skipCaptcha, err := auth.NewPointCaptcha(auth.NewMemoryPointCaptchaStore(), dictionaryModule, 5, time.Minute, 300, 180, 22, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cappedAuth := auth.New(store, manager, nil, sessions, skipCaptcha, slider, guard, localizer, nil, &auth.Verification{})
+	exec(`UPDATE t_user_security SET password_fail_count = 32767 WHERE user_id = 101`)
+	challenge, err := skipCaptcha.NewChallenge(ctx, "tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cappedAuth.Login(ctx, auth.LoginInput{
+		Username:  "tester",
+		Password:  "wrong-secret",
+		CaptchaID: challenge.CaptchaID,
+	}); !errors.Is(err, auth.ErrLoginFailed) {
+		t.Fatalf("wrong password at SMALLINT max = %v, want ErrLoginFailed", err)
+	}
+	var failCount int64
+	if err := store.DB.QueryRow(ctx, `SELECT password_fail_count FROM t_user_security WHERE user_id = 101`).Scan(&failCount); err != nil || failCount != 32767 {
+		t.Fatalf("password_fail_count = %d, %v; want 32767", failCount, err)
 	}
 }

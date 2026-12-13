@@ -23,14 +23,15 @@ func (c *Config) ValidateTesting() error {
 		name string
 		on   bool
 	}{
-		{"emailCode", testing.EmailCode},
-		{"totpCode", testing.TOTPCode},
-		{"emailQueueEndpoint", testing.EmailQueueEndpoint},
-		{"skipPointCaptchaAnswer", testing.SkipPointCaptchaAnswer},
-		{"skipSliderCaptchaDuration", testing.SkipSliderCaptchaDuration},
+		{"auth.testing.emailCode", testing.EmailCode},
+		{"auth.testing.totpCode", testing.TOTPCode},
+		{"auth.testing.emailQueueEndpoint", testing.EmailQueueEndpoint},
+		{"auth.testing.skipPointCaptchaAnswer", testing.SkipPointCaptchaAnswer},
+		{"auth.testing.skipSliderCaptchaDuration", testing.SkipSliderCaptchaDuration},
+		{"email.skipDelivery", c.Email.Enabled && c.Email.SkipDelivery},
 	} {
 		if field.on {
-			enabled = append(enabled, "auth.testing."+field.name)
+			enabled = append(enabled, field.name)
 		}
 	}
 	if len(enabled) == 0 {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -44,6 +45,13 @@ func installActionCatalog(t *testing.T, localizer *localization.Module) {
 }
 
 func TestConfigSelectedFeaturesDetermineEndpoints(t *testing.T) {
+	t.Parallel()
+	if !ValidScope(strings.Repeat("a", 32)) || ValidScope(strings.Repeat("a", 33)) {
+		t.Fatal("ValidScope did not enforce 32-char PostgreSQL scope_key limit")
+	}
+	if ValidWord(strings.Repeat("a", 33) + ":read:system:user") {
+		t.Fatal("ValidWord accepted scope segment longer than 32 chars")
+	}
 	localizer := localization.New()
 	installActionCatalog(t, localizer)
 	for _, test := range []struct {
@@ -60,7 +68,7 @@ func TestConfigSelectedFeaturesDetermineEndpoints(t *testing.T) {
 		{"duplicate", []string{"admin:system:user:query", "admin:system:user:query"}, 0, 0, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			c, err := ResolveConfig(localizer.Current(), "admin:read:system:user", Config{ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: test.keys})
+			c, err := ResolveConfig(localizer.Current(), "admin:read:system:user", Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: test.keys}}})
 			if test.invalid {
 				if !errors.Is(err, ErrInvalid) {
 					t.Fatal(err)
@@ -78,6 +86,7 @@ func TestConfigSelectedFeaturesDetermineEndpoints(t *testing.T) {
 }
 
 func TestConfigDeduplicatesButtonsSharedByReadFeatures(t *testing.T) {
+	t.Parallel()
 	catalog := actionCatalogFixture()
 	const resourceKey = "admin:system:user"
 	const featureKey = resourceKey + ":view-list"
@@ -94,13 +103,14 @@ func TestConfigDeduplicatesButtonsSharedByReadFeatures(t *testing.T) {
 		GRPC: []string{},
 	}
 
+	catalog.ResourceCatalog.Resources["admin:high-risk:all"] = localization.Resource{Kind: "resource", PermissionScope: "*"}
 	for _, test := range []struct {
 		word    string
 		config  Config
 		buttons []string
 	}{
-		{"admin:read:system:user", Config{ResourceKey: resourceKey, Operation: "read"}, []string{queryButton, "admin:btn:system:user:view-detail"}},
-		{"admin:all:system:all", Config{Builtin: "all"}, []string{queryButton, "admin:btn:system:user:view-detail", "admin:btn:system:user:edit"}},
+		{"admin:read:system:user", Config{Bindings: &[]ResourceBinding{ {ResourceKey: resourceKey, Operation: "read"}}}, []string{queryButton, "admin:btn:system:user:view-detail"}},
+		{"admin:all:system:all", Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:high-risk:all", Operation: "*", FeatureKeys: []string{}}}}, []string{queryButton, "admin:btn:system:user:view-detail", "admin:btn:system:user:edit"}},
 	} {
 		t.Run(test.word, func(t *testing.T) {
 			resolved, err := ResolveConfig(catalog, test.word, test.config)
@@ -124,9 +134,10 @@ func TestConfigDeduplicatesButtonsSharedByReadFeatures(t *testing.T) {
 }
 
 func TestConfigIgnoresCallerTransportMappings(t *testing.T) {
+	t.Parallel()
 	localizer := localization.New()
 	installActionCatalog(t, localizer)
-	input := Config{ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: []string{"admin:system:user:query"}, UI: []UIBinding{ {MenuKey: "mini:menu:system:user", PageEntry: true}}, Endpoints: []Endpoint{ {Protocol: "http", Method: "DELETE", Path: "/user/{id}"}}}
+	input := Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: []string{"admin:system:user:query"}}}, UI: []UIBinding{ {MenuKey: "mini:menu:system:user", PageEntry: true}}, Endpoints: []Endpoint{ {Protocol: "http", Method: "DELETE", Path: "/user/{id}"}}}
 	result, err := ResolveConfig(localizer.Current(), "admin:read:system:user", input)
 	if err != nil || result.Endpoints[0].Method != "GET" || result.UI[0].MenuKey != "admin:menu:system:user" {
 		t.Fatalf("%+v %v", result, err)
@@ -140,6 +151,7 @@ func TestConfigIgnoresCallerTransportMappings(t *testing.T) {
 
 {{ if .Computed.enable_grpc_final }}
 func TestConfigGRPCMethod(t *testing.T) {
+	t.Parallel()
 	localizer := localization.New()
 	installActionCatalog(t, localizer)
 	catalog := localizer.Current()
@@ -154,7 +166,7 @@ func TestConfigGRPCMethod(t *testing.T) {
 		t.Fatal(err)
 	}
 	word := "admin:read:system:user"
-	c, err := ResolveConfig(localizer.Current(), word, Config{ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: []string{"admin:system:user:detail"}})
+	c, err := ResolveConfig(localizer.Current(), word, Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:system:user", Operation: "read", FeatureKeys: []string{"admin:system:user:detail"}}}})
 	if err != nil || c.Validate(word) != nil {
 		t.Fatalf("gRPC config: %+v %v", c, err)
 	}
@@ -172,6 +184,7 @@ func TestConfigGRPCMethod(t *testing.T) {
 {{ end }}
 
 func TestConfigEmptySelectionSurvivesJSON(t *testing.T) {
+	t.Parallel()
 	c := Config{FeatureKeys: []string{}, UI: []UIBinding{}, Endpoints: []Endpoint{}}
 	raw, err := json.Marshal(c)
 	if err != nil {
@@ -187,16 +200,16 @@ func TestConfigEmptySelectionSurvivesJSON(t *testing.T) {
 }
 
 func TestBuiltinOperationMustMatchInBothDirections(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		operation, builtin string
 		valid              bool
 	}{
-		{"read", "", true}, {"all", "all", true}, {"default", "default", true}, {"read", "all", false}, {"read", "default", false}, {"default", "all", false}, {"all", "default", false}, {"all", "", false}, {"default", "", false},
+		{"read", "", true}, {"all", "all", false}, {"default", "default", true}, {"read", "all", false}, {"read", "default", false}, {"default", "all", false}, {"all", "default", false}, {"all", "", false}, {"default", "", false},
 	} {
 		c := Config{Builtin: test.builtin, UI: []UIBinding{}, Endpoints: []Endpoint{}}
 		if test.builtin == "" && test.operation == "read" {
-			c.ResourceKey = "admin:system:access"
-			c.Operation = "read"
+			c.Bindings = &[]ResourceBinding{ {ResourceKey: "admin:system:access", Operation: "read"}}
 		}
 		if (c.Validate("admin:"+test.operation+":system:access") == nil) != test.valid {
 			t.Fatal(test)
@@ -204,22 +217,24 @@ func TestBuiltinOperationMustMatchInBothDirections(t *testing.T) {
 	}
 }
 
-func TestStoredAllRemainsMarkerWhileReadsExpand(t *testing.T) {
+func TestStoredConfigStripsReadProjections(t *testing.T) {
+	t.Parallel()
 	catalog := resourceMoveCatalog("admin:system:user")
-	config := Config{Builtin: "all", UI: []UIBinding{}, Endpoints: []Endpoint{}}
-	if err := resolveStoredConfig(catalog, "admin:all:system:all", &config); err != nil {
+	catalog.ResourceCatalog.Resources["admin:high-risk:all"] = localization.Resource{Kind: "resource", PermissionScope: "*"}
+	wildcard := Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:high-risk:all", Operation: "*", FeatureKeys: []string{}}}}
+	if err := resolveStoredConfig(catalog, "admin:all:system:all", &wildcard); err != nil {
 		t.Fatal(err)
 	}
-	if len(config.UI) != 0 || len(config.Endpoints) != 0 {
-		t.Fatal("stored all expanded")
+	if wildcard.PermissionScope != "*" || len(wildcard.UI) != 0 || len(wildcard.Endpoints) != 0 {
+		t.Fatalf("stored wildcard: %+v", wildcard)
 	}
-	expanded, err := ResolveConfig(catalog, "admin:all:system:all", config)
+	expanded, err := ResolveConfig(catalog, "admin:all:system:all", wildcard)
 	if err != nil || len(expanded.UI) == 0 || len(expanded.Endpoints) == 0 {
 		t.Fatal(expanded, err)
 	}
-	ordinary := Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:system:user", Operation: "read"}}, UI: []UIBinding{}, Endpoints: []Endpoint{}}
-	if err := resolveStoredConfig(catalog, "admin:read:system:user", &ordinary); err != nil || len(ordinary.Endpoints) == 0 {
-		t.Fatal(ordinary, err)
+	ordinary := Config{Bindings: &[]ResourceBinding{ {ResourceKey: "admin:system:user", Operation: "read"}}}
+	if err := resolveStoredConfig(catalog, "admin:read:system:user", &ordinary); err != nil || len(ordinary.UI) != 0 || len(ordinary.Endpoints) != 0 {
+		t.Fatalf("stored ordinary: %+v %v", ordinary, err)
 	}
 	if err := resolveStoredConfig(catalog, "invalid", &ordinary); err == nil {
 		t.Fatal("invalid definition accepted")

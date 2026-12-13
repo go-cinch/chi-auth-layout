@@ -8,6 +8,7 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"time"
@@ -32,7 +33,7 @@ func totpCode(secret string, step int64) (string, error) {
 
 // totpPeriod validates persisted seconds before converting to avoid duration overflow.
 func totpPeriod(seconds int64) (time.Duration, error) {
-	if seconds <= 0 || seconds > int64((1<<63-1)/time.Second) {
+	if seconds <= 0 || seconds > math.MaxInt16 {
 		return 0, ErrVerificationInvalid
 	}
 	return time.Duration(seconds) * time.Second, nil

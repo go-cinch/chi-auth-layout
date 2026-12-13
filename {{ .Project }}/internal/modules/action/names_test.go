@@ -2,12 +2,9 @@ package action
 
 import (
 	"encoding/json"
-	"errors"
-	"regexp"
 	"strings"
 	"testing"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
@@ -31,6 +28,7 @@ func nameCatalogFixture() localization.Catalog {
 }
 
 func TestActionNamesFollowActualBindings(t *testing.T) {
+	t.Parallel()
 	catalog := nameCatalogFixture()
 	read := ResourceBinding{ResourceKey: "admin:system:user", Operation: "read"}
 	update := ResourceBinding{ResourceKey: "admin:system:user", Operation: "update"}
@@ -58,11 +56,6 @@ func TestActionNamesFollowActualBindings(t *testing.T) {
 			}
 		})
 	}
-	legacy := Action{Word: "admin:read:custom:users", Config: Config{ResourceKey: read.ResourceKey, Operation: read.Operation}}
-	legacy.localizeName(catalog, "en-US")
-	if legacy.Name != "Read User" {
-		t.Fatal(legacy.Name)
-	}
 }
 
 func installNameCatalog(t *testing.T, m *Module) localization.Catalog {
@@ -79,38 +72,28 @@ func installNameCatalog(t *testing.T, m *Module) localization.Catalog {
 }
 
 func TestBindingNamesAgreeAcrossReads(t *testing.T) {
-	m, mock := newTestModule(t)
-	catalog := installNameCatalog(t, m)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
+	installNameCatalog(t, m)
+
 	word := "admin:read:custom:users"
-	config, err := ResolveConfig(catalog, word, Config{ResourceKey: "admin:system:user", Operation: "update"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	raw, err := json.Marshal(config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows := func() *pgxmock.Rows {
-		return pgxmock.NewRows([]string{"id", "created_at", "updated_at", "code", "action_group", "word", "scope", "config"}).AddRow(42, actionTestTime, actionTestTime, "NAME0001", "admin:system:user", word, "admin", string(raw))
-	}
+	storedConfig := `{"bindings":[{"resource_key":"admin:system:user","operation":"update"}]}`
+	id := insertActionRow(t, store, "NAME0001", "admin:system:user", word, storedConfig)
+
 	ctx := i18n.WithLocale(t.Context(), "en-US")
-	mock.ExpectQuery("SELECT .* FROM t_action WHERE id").WithArgs(int64(42)).WillReturnRows(rows())
-	detail, err := m.Get(ctx, 42)
+	detail, err := m.Get(ctx, id)
 	if err != nil || detail.Name != "Update User" {
 		t.Fatalf("detail=%+v err=%v", detail, err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_action WHERE code").WithArgs([]string{"NAME0001"}).WillReturnRows(rows())
-	associations, err := m.Lookup(ctx, m.store.DB, []string{"NAME0001"})
+	associations, err := m.Lookup(ctx, store.DB, []string{"NAME0001"})
 	if err != nil || len(associations) != 1 || associations[0].Name != detail.Name {
 		t.Fatalf("associations=%+v err=%v", associations, err)
 	}
 
-	// A sparse name read needs labels and binding identities, not the resource graph
-	// or the stored endpoint/UI projections. An unexpected full catalog read panics.
+	// A sparse name read needs labels and binding identities, not the resource graph.
 	source := &narrowCatalogSource{source: m.catalogSource.(*localization.Module)}
 	m.catalogSource = source
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT word, config - 'ui' - 'endpoints' FROM t_action")).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow(word, `{"bindings":[{"resource_key":"admin:system:user","operation":"update"}]}`))
 	list, err := m.List(ctx, ListActionsInput{Fields: report.Fields{"name"}})
 	if err != nil || len(list.Items) != 1 || list.Items[0].Name != detail.Name {
 		t.Fatalf("list=%+v err=%v", list, err)
@@ -122,34 +105,29 @@ func TestBindingNamesAgreeAcrossReads(t *testing.T) {
 	if err != nil || string(encoded) != `{"name":"Update User"}` {
 		t.Fatalf("projection=%s err=%v", encoded, err)
 	}
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT code, word, action_group, config - 'ui' - 'endpoints' FROM t_action")).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"code", "word", "action_group", "config"}).AddRow("NAME0001", word, "admin:system:user", string(raw)))
-	summaries, err := m.LookupSummaries(ctx, m.store.DB, []string{"NAME0001"})
+	summaries, err := m.LookupSummaries(ctx, store.DB, []string{"NAME0001"})
 	if err != nil || summaries["NAME0001"].Name != detail.Name {
 		t.Fatalf("summaries=%+v err=%v", summaries, err)
 	}
 }
 
 func TestBindingNamesDriveKeywordAndNameFilters(t *testing.T) {
+	t.Parallel()
 	for _, field := range []string{"q", "name"} {
 		t.Run(field, func(t *testing.T) {
-			m, mock := newTestModule(t)
+			m, store := newTestModule(t)
+			clearActions(t, store)
 			installNameCatalog(t, m)
 			word := "admin:custom:alias:access"
-			config := `{"bindings":[{"resource_key":"admin:system:user","operation":"update"}]}`
+			cfg := `{"bindings":[{"resource_key":"admin:system:user","operation":"update"}]}`
+			insertActionRow(t, store, "FILT0001", "admin:system:user", word, cfg)
+
 			input := ListActionsInput{Scope: "admin", Fields: report.Fields{"name"}}
 			if field == "q" {
 				input.Q = "Update User"
 			} else {
 				input.Name = "Update User"
 			}
-			mock.ExpectQuery(regexp.QuoteMeta("SELECT word, config - 'ui' - 'endpoints' FROM t_action WHERE scope = $1")).WithArgs("admin").WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow(word, config))
-			args := []any{"%Update User%", []string{word}}
-			if field == "name" {
-				args = append(args, []string{word})
-			}
-			args = append(args, "admin")
-			mock.ExpectQuery("SELECT COUNT.*word = ANY").WithArgs(args...).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-			mock.ExpectQuery("SELECT word, config - 'ui' - 'endpoints' FROM t_action WHERE.*word = ANY").WithArgs(append(args, int32(1), int64(0))...).WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow(word, config))
 			value, err := m.List(i18n.WithLocale(t.Context(), "en-US"), input)
 			if err != nil || value.Total != 1 || len(value.Items) != 1 || value.Items[0].Name != "Update User" {
 				t.Fatalf("result=%+v err=%v", value, err)
@@ -158,24 +136,10 @@ func TestBindingNamesDriveKeywordAndNameFilters(t *testing.T) {
 	}
 }
 
-func TestNameFilterDatabaseFailures(t *testing.T) {
-	for _, failure := range []string{"query", "scan", "rows"} {
-		t.Run(failure, func(t *testing.T) {
-			m, mock := newTestModule(t)
-			expected := errors.New("name lookup failed")
-			query := mock.ExpectQuery("SELECT word, config - 'ui' - 'endpoints' FROM t_action").WithArgs(anySQLArgs{})
-			switch failure {
-			case "query":
-				query.WillReturnError(expected)
-			case "scan":
-				query.WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow("word", "invalid JSON"))
-			case "rows":
-				query.WillReturnRows(pgxmock.NewRows([]string{"word", "config"}).AddRow("word", `{}`).RowError(0, expected))
-			}
-			_, err := m.List(t.Context(), ListActionsInput{Q: "name"})
-			if err == nil || (failure != "scan" && !errors.Is(err, expected)) || !strings.Contains(err.Error(), "load action filter names") {
-				t.Fatalf("error=%v", err)
-			}
-		})
+func TestNameFilterDatabaseFailure(t *testing.T) {
+	t.Parallel()
+	_, err := newRawTestModule(t).List(t.Context(), ListActionsInput{Q: "name"})
+	if err == nil || !strings.Contains(err.Error(), "load action filter names") {
+		t.Fatalf("error=%v", err)
 	}
 }

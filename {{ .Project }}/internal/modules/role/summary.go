@@ -22,7 +22,7 @@ func (m *Module) Summary(ctx context.Context, fields ...string) (*report.Managem
 	projection.Add("counts", `COUNT(*) FILTER (WHERE `+assignedPermissionsSQL+`)`, &withPermissions)
 	projection.Add("counts", `COUNT(*) FILTER (WHERE NOT `+assignedPermissionsSQL+`)`, &withoutPermissions)
 	projection.Add("groups", `COALESCE((SELECT json_agg(g ORDER BY g.count DESC, g.name) FROM (
- SELECT a.action_group AS name, COUNT(*) AS count FROM t_role r JOIN t_action a ON a.code = ANY(regexp_split_to_array(BTRIM(r.action), '\s*,\s*')) GROUP BY a.action_group
+ SELECT a.action_group AS name, COUNT(*) AS count FROM t_role_action_relation ra JOIN t_action a ON a.id = ra.action_id GROUP BY a.action_group
  ) g), '[]'::json)`, &groups)
 	from := "t_role"
 	if !selection.Has("total") && !selection.Has("counts") {

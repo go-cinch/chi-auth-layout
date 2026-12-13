@@ -18,15 +18,14 @@ func listProjection(value *Event, fields report.Fields) report.Projection {
 	}
 	p := report.Projection{Fields: fields}
 	p.Add("id", "id", &value.ID)
-	p.Add("occurred_at", "occurred_at", &value.OccurredAt)
-	// All rows in this projection belong to the requested audit log, including historical logouts.
-	p.Add("kind", "$1::text", &value.Kind)
+	p.Add("occurred_at", "created_at", &value.OccurredAt)
+	p.Add("kind", "kind", scanAuditKind(&value.Kind))
 	p.Add("user_id", "COALESCE(user_id,0)", &value.UserID)
 	p.Add("username", "username", &value.Username)
 	p.Add("module", "module", &value.Module)
-	p.Add("method", "method", &value.Method)
+	p.Add("method", "method", scanAuditMethod(&value.Method))
 	p.Add("path", "path", &value.Path)
-	p.Add("ip", "ip", &value.IP)
+	p.Add("ip", "COALESCE(HOST(ip), '')", &value.IP)
 	p.Add("user_agent", "user_agent", &value.UserAgent)
 	p.Add("trace_id", "trace_id", &value.TraceID)
 	p.Add("error_code", "error_code", &value.ErrorCode)

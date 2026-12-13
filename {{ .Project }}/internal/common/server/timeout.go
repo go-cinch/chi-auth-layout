@@ -14,7 +14,9 @@ func RequestTimeout(timeout time.Duration) func(http.Handler) http.Handler {
 		}
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			writer := wrapResponseWriter(w, r.ProtoMajor)
-			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			deadline := time.Now().Add(timeout)
+			_ = http.NewResponseController(w).SetReadDeadline(deadline)
+			ctx, cancel := context.WithDeadline(r.Context(), deadline)
 			defer cancel()
 			next.ServeHTTP(writer, r.WithContext(ctx))
 			if ctx.Err() == context.DeadlineExceeded && !responseWritten(writer) {

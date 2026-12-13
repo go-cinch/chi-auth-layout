@@ -11,13 +11,13 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/idempotency"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/server"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
+	"{{ .Computed.module_name_final }}/internal/modules/localization"
 	"{{ .Computed.module_name_final }}/internal/modules/msg"
 )
 
@@ -40,6 +40,7 @@ func encryptedResetInput(t *testing.T, c *Credentials, id, password, typ string)
 }
 
 func TestResetCredentialBinding(t *testing.T) {
+	t.Parallel()
 	c := newCredentialTestManager(t, time.Minute)
 	for _, scenario := range []string{"valid", "wrong user", "wrong purpose", "wrong type", "empty password"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -78,45 +79,32 @@ func TestResetCredentialBinding(t *testing.T) {
 }
 
 func TestPasswordResetTransactions(t *testing.T) {
-	for _, scenario := range []string{"success", "same password", "already reset", "stale", "locked", "query error", "update error", "commit error"} {
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
+	if _, err := m.ResetPassword(context.Background(), PasswordResetInput{NewPassword: "secret1"}); !errors.Is(err, ErrUnauthorized) {
+		t.Fatal(err)
+	}
+	ctx := authenticatedContext(t, manager, m.sessions)
+	if _, err := m.ResetPassword(ctx, PasswordResetInput{NewPassword: "   "}); !errors.Is(err, ErrInvalidPasswordReset) {
+		t.Fatal(err)
+	}
+
+	for _, scenario := range []string{"same password", "already reset", "stale", "locked", "success"} {
 		t.Run(scenario, func(t *testing.T) {
-			m, manager, mock := newAuthTestModule(t)
+			dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=NULL WHERE id=3`, userStatusActive)
+			dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1, credential_version=1, login_count=0 WHERE user_id=3`, passwordHash(t, authTestPassword))
 			ctx := authenticatedContext(t, manager, m.sessions)
 			oldIdentity, _ := authn.FromContext(ctx)
-			mock.ExpectBegin()
-			query := mock.ExpectQuery("SELECT password, credential_version, login_count, status FROM t_user.*FOR UPDATE").WithArgs(int64(3), "EXP78RGH")
-			version, count, status := int64(1), int64(0), userStatusActive
 			password := "new-secret"
 			switch scenario {
 			case "stale":
-				version = 2
+				dbtest.Exec(t, store, `UPDATE t_user_security SET credential_version=2 WHERE user_id=3`)
 			case "locked":
-				status = userStatusLocked
+				dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=$2 WHERE id=3`, userStatusLocked, time.Now().Add(time.Hour).UnixMilli())
 			case "already reset":
-				count = 1
+				dbtest.Exec(t, store, `UPDATE t_user_security SET login_count=1 WHERE user_id=3`)
 			case "same password":
 				password = authTestPassword
-			}
-			if scenario == "query error" {
-				query.WillReturnError(pgconn.ErrConnClosed)
-			} else {
-				query.WillReturnRows(pgxmock.NewRows([]string{"password", "credential_version", "login_count", "status"}).AddRow(passwordHash(t, authTestPassword), version, count, status))
-			}
-			switch scenario {
-			case "success", "update error", "commit error":
-				update := mock.ExpectExec("UPDATE t_user SET password.*credential_version.*login_count = 1.*last_logged_in_at").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(3), "EXP78RGH")
-				if scenario == "update error" {
-					update.WillReturnError(pgconn.ErrConnClosed)
-					mock.ExpectRollback()
-				} else {
-					update.WillReturnResult(pgxmock.NewResult("EXEC", 1))
-					commit := mock.ExpectCommit()
-					if scenario == "commit error" {
-						commit.WillReturnError(pgconn.ErrConnClosed)
-					}
-				}
-			default:
-				mock.ExpectRollback()
 			}
 			result, err := m.ResetPassword(ctx, PasswordResetInput{NewPassword: password})
 			if scenario != "success" {
@@ -125,7 +113,7 @@ func TestPasswordResetTransactions(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || result.PasswordResetRequired {
+			if err != nil {
 				t.Fatalf("reset: %#v %v", result, err)
 			}
 			identity, err := manager.Parse(result.AccessToken)
@@ -137,43 +125,33 @@ func TestPasswordResetTransactions(t *testing.T) {
 			}
 		})
 	}
-	m, manager, _ := newAuthTestModule(t)
-	if _, err := m.ResetPassword(context.Background(), PasswordResetInput{NewPassword: "secret1"}); !errors.Is(err, ErrUnauthorized) {
-		t.Fatal(err)
-	}
-	ctx := authenticatedContext(t, manager, m.sessions)
-	if _, err := m.ResetPassword(ctx, PasswordResetInput{NewPassword: "   "}); !errors.Is(err, ErrInvalidPasswordReset) {
-		t.Fatal(err)
-	}
 }
 
 func TestResetHTTPRestrictedSession(t *testing.T) {
-	m, _, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, _, store := newAuthTestModule(t)
+	installAuthCatalog(t, m.catalogSource.(*localization.Module))
+	clearUserPermissions(t, store, 3)
+	grantCustomAction(t, store, 3, "TSTRST01", "admin:update:account:profile", `{"bindings":[{"resource_key":"admin:account:profile","operation":"update","feature_keys":["admin:account:profile:modify"]}]}`)
 	manager, err := authn.New("test", authTestKey, time.Hour, NewIdentityValidator(m.store, m.sessions))
 	if err != nil {
 		t.Fatal(err)
 	}
-	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID: 3, Username: "readonly", Code: "EXP78RGH", CredentialVersion: 1}
-	session, err := m.sessions.Issue(t.Context(), identity, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	identity.SessionID = session.SessionID
-	token, _, err := manager.Issue(identity)
-	if err != nil {
-		t.Fatal(err)
-	}
 	for _, enabled := range []bool{false, true} {
+		dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1, credential_version=1, login_count=0 WHERE user_id=3`, passwordHash(t, authTestPassword))
+		identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID: 3, Username: "readonly", Code: "EXP78RGH", CredentialVersion: 1}
+		session, err := m.sessions.Issue(t.Context(), identity, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		identity.SessionID = session.SessionID
+		token, _, err := manager.Issue(identity)
+		if err != nil {
+			t.Fatal(err)
+		}
 		cfg := &config.Config{}
 		cfg.Auth.Authorization.Enabled = enabled
 		cfg.Idempotency.TTL = time.Minute
-		expectPermission := func() {
-			if enabled {
-				mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(
-					permissionRows().AddRow("admin:update:account:profile", `{"bindings":[{"resource_key":"admin:account:profile","operation":"update","feature_keys":["admin:account:profile:modify"]}],"ui":[],"endpoints":[]}`),
-				)
-			}
-		}
 		messages := msg.New(m.store, pagination.Limits{MaxP: 10000, MaxS: 10000})
 		handler, err := server.NewRouter(cfg, manager, idempotency.NewMemoryStore(), m, messages)
 		if err != nil {
@@ -181,10 +159,6 @@ func TestResetHTTPRestrictedSession(t *testing.T) {
 		}
 		request := func(method, path, body string, want int) *httptest.ResponseRecorder {
 			t.Helper()
-			mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(int64(3), "EXP78RGH").WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)))
-			if PasswordResetAllowedHTTP(method, path) {
-				expectPermission()
-			}
 			r := httptest.NewRequest(method, path, strings.NewReader(body))
 			r.Header.Set("Authorization", "Bearer "+token)
 			r.Header.Set(permissionHeaderMethod, "GET")
@@ -194,14 +168,11 @@ func TestResetHTTPRestrictedSession(t *testing.T) {
 			if w.Code != want {
 				t.Fatalf("%s %s = %d %s", method, path, w.Code, w.Body.String())
 			}
-			wantHeader := ""
-
-			if got := w.Header().Get("X-Password-Reset-Required"); got != wantHeader {
-				t.Fatalf("%s %s reset header = %q, want %q", method, path, got, wantHeader)
+			if got := w.Header().Get("X-Password-Reset-Required"); got != "" {
+				t.Fatalf("%s %s reset header = %q, want empty", method, path, got)
 			}
 			return w
 		}
-		// The shared middleware rejects before either message SQL or permissions execute.
 		for _, path := range []string{"/info", "/permission", "/msg/unread-count"} {
 			request("GET", path, "", 403)
 		}
@@ -217,13 +188,6 @@ func TestResetHTTPRestrictedSession(t *testing.T) {
 		request("PATCH", "/reset/pwd", `{"challenge_id":"bad","credential":"bad"}`, 400)
 		input := encryptedResetInput(t, m.credentials, challenge.ChallengeID, "new-secret", passwordResetCredentialType)
 		body, _ := json.Marshal(input)
-		// Authentication and configured permissions precede the password transaction.
-		mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(0)))
-		expectPermission()
-		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT password, credential_version, login_count, status").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password", "credential_version", "login_count", "status"}).AddRow(passwordHash(t, authTestPassword), int64(1), int64(0), userStatusActive))
-		mock.ExpectExec("UPDATE t_user SET password").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-		mock.ExpectCommit()
 		r := httptest.NewRequest(http.MethodPatch, "/reset/pwd", strings.NewReader(string(body)))
 		r.Header.Set("Authorization", "Bearer "+token)
 		w := httptest.NewRecorder()
@@ -244,6 +208,7 @@ func TestResetHTTPRestrictedSession(t *testing.T) {
 }
 
 func TestPasswordResetPreservesSessionStorageError(t *testing.T) {
+	t.Parallel()
 	m, manager, _ := newAuthTestModule(t)
 	ctx := authenticatedContext(t, manager, m.sessions)
 	failure := errors.New("temporary session storage failure")

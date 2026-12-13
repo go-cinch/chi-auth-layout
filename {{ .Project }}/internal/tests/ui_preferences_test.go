@@ -65,8 +65,12 @@ func verifyUIPreferencePersistence(t *testing.T, ctx context.Context, store *db.
 	}
 	change(`{"vben_pc":{"theme":{"radius":"0.5","font_size":16},"custom":{"enable_form_fullscreen":false,"report_title":""},"tabbar":{"max_count":0}}}`)
 	metadata := stored()
-	if (metadata["language"] != "zh-CN" || metadata["timezone"] != "America/New_York") || metadata["existing"] != float64(42) || metadata["email_binding_skipped"] != true {
+	if (metadata["language"] != "zh-CN" || metadata["timezone"] != "America/New_York") || metadata["existing"] != float64(42) {
 		t.Fatal("unrelated metadata lost")
+	}
+	var skipped bool
+	if err := store.DB.QueryRow(ctx, `SELECT COALESCE(metadata @> '{"email_binding_skipped":true}'::jsonb, FALSE) FROM t_user_security WHERE user_id=103`).Scan(&skipped); err != nil || !skipped {
+		t.Fatal("unrelated security metadata lost", err)
 	}
 	raw, _ := json.Marshal(metadata["ui_preferences"].(map[string]any)["vben_pc"])
 	if string(raw) != `{"custom":{"enable_form_fullscreen":false},"theme":{"radius":"0.5"}}` {

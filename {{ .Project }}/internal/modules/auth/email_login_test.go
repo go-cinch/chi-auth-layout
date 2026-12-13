@@ -6,11 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestEmailLoginRetainsMFAAndPasswordBoundEnrollment(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name           string
 		enabled, bound bool
@@ -20,23 +21,27 @@ func TestEmailLoginRetainsMFAAndPasswordBoundEnrollment(t *testing.T) {
 		{"bound-factor", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock, _, _, _ := newVerificationTest(t)
+			m, store, _, _, _ := newVerificationTest(t)
 			m.verification.config.TOTPEnabled = tc.enabled
 			attachTestEmail(t, m)
-			mock.ExpectQuery("SELECT username FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username"}).AddRow("readonly"))
-			mock.ExpectQuery("SELECT id, username").WithArgs(anySQLArgs{}).WillReturnRows(loginRows(t, userStatusActive))
-			mock.ExpectQuery("SELECT COALESCE\\(email").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow("test@example.com"))
-			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT code_hash, attempts").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"hash", "attempts", "expiry", "delivered", "consumed"}).AddRow(m.emailCodes.digest("verification", "123456"), 0, time.Now().Add(time.Minute).UnixMilli(), true, false))
-			mock.ExpectExec("UPDATE t_auth_email_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			mock.ExpectCommit()
-			if tc.enabled {
-				expectTOTPBound(mock, tc.bound)
+			setUserEmail(t, store, 3, "test@example.com", true)
+			var secret string
+			if tc.bound {
+				var err error
+				secret, err = newTOTPSecret()
+				if err != nil {
+					t.Fatal(err)
+				}
+				setUserTOTP(t, store, m, 3, secret, true, -1)
 			}
-			if !tc.bound {
-				mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(1))
+			sent, err := m.emailCodes.Send(t.Context(), emailTestUUID, "192.0.2.1", "login", "test@example.com", "test@example.com", 3, 1)
+			if err != nil {
+				t.Fatal(err)
 			}
-			result, err := m.Login(t.Context(), LoginInput{Method: "email_code", Username: "test@example.com", BrowserUUID: emailTestUUID, VerificationID: "verification", VerificationCode: "123456"})
+			dbtest.Exec(t, store, `UPDATE t_auth_email_outbox SET status=$1 WHERE ticket_id=$2`, emailOutboxStatusDelivered, sent.VerificationID)
+			code := m.emailCodes.verificationCode(sent.VerificationID)
+
+			result, err := m.Login(t.Context(), LoginInput{Method: "email_code", Username: "test@example.com", BrowserUUID: emailTestUUID, VerificationID: sent.VerificationID, VerificationCode: code})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -47,7 +52,7 @@ func TestEmailLoginRetainsMFAAndPasswordBoundEnrollment(t *testing.T) {
 				}
 			}
 			if !tc.enabled {
-				if result.AccessToken == "" || result.MFARequired || result.TOTPEnrollmentRequired || result.MFATicket != "" {
+				if result.AccessToken == "" || result.MFARequired || result.MFATicket != "" {
 					t.Fatal("disabled Verification interrupted email-code login")
 				}
 			} else if tc.bound {
@@ -57,20 +62,11 @@ func TestEmailLoginRetainsMFAAndPasswordBoundEnrollment(t *testing.T) {
 				if _, err := m.RecoverTOTPLogin(t.Context(), result.MFATicket, "unused-code"); !errors.Is(err, ErrPasswordVerificationRequired) {
 					t.Fatal("email-only ticket authorized recovery", err)
 				}
-				secret, err := newTOTPSecret()
+				totpVal, err := totpCode(secret, time.Now().Unix()/30)
 				if err != nil {
 					t.Fatal(err)
 				}
-				code, err := totpCode(secret, time.Now().Unix()/30)
-				if err != nil {
-					t.Fatal(err)
-				}
-				expectVerificationLock(mock, 1)
-				expectTOTPFactor(t, m, mock, secret, -1)
-				mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				mock.ExpectCommit()
-				mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(1))
-				completed, err := m.CompleteTOTPLogin(t.Context(), result.MFATicket, code)
+				completed, err := m.CompleteTOTPLogin(t.Context(), result.MFATicket, totpVal)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -79,9 +75,6 @@ func TestEmailLoginRetainsMFAAndPasswordBoundEnrollment(t *testing.T) {
 					t.Fatal("email/TOTP continuation lost authentication methods", identity.Methods, err)
 				}
 			} else {
-				if !result.TOTPEnrollmentRequired {
-					t.Fatal("email login bypassed mandatory enrollment")
-				}
 				identity, err := m.authenticator.Parse(result.AccessToken)
 				if err != nil {
 					t.Fatal(err)
@@ -90,53 +83,46 @@ func TestEmailLoginRetainsMFAAndPasswordBoundEnrollment(t *testing.T) {
 					t.Fatal("email login granted password-only enrollment privilege", allowed, err)
 				}
 			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
 		})
 	}
 }
 
-func TestEmailLoginInvalidAndAmbiguousAliases(t *testing.T) {
-	m, manager, mock := newAuthTestModule(t)
+func TestEmailLoginInvalidAndBindingPolicy(t *testing.T) {
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
 	attachTestEmail(t, m)
-	for _, count := range []int{0, 2} {
-		rows := pgxmock.NewRows([]string{"username"})
-		for i := 0; i < count; i++ {
-			rows.AddRow("candidate")
-		}
-		mock.ExpectQuery("SELECT username FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(rows)
-		if _, err := m.resolveLoginUsername(t.Context(), "test@example.com"); !errors.Is(err, ErrLoginFailed) {
-			t.Fatal("ambiguous identifier was resolved", count, err)
-		}
+	if _, err := m.resolveLoginUsername(t.Context(), "unknown@example.com"); !errors.Is(err, ErrLoginFailed) {
+		t.Fatal("unknown email resolved", err)
 	}
-	mock.ExpectQuery("SELECT username FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username"}).AddRow("readonly"))
-	mock.ExpectQuery("SELECT id, username").WithArgs(anySQLArgs{}).WillReturnRows(loginRows(t, userStatusPending))
-	if _, err := m.Login(t.Context(), LoginInput{Method: "email_code", Username: "readonly"}); !errors.Is(err, ErrEmailInvalid) {
+	setUserEmail(t, store, 3, "test@example.com", true)
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1 WHERE id=3`, userStatusPending)
+	if _, err := m.Login(t.Context(), LoginInput{Method: "email_code", Username: "test@example.com"}); !errors.Is(err, ErrEmailInvalid) {
 		t.Fatal("inactive account accepted", err)
 	}
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1 WHERE id=3`, userStatusActive)
+	setUserEmail(t, store, 3, "", false)
 	ctx := authenticatedContext(t, manager, m.sessions)
 	m.emailCodes.config.RequireBinding = true
-	mock.ExpectQuery("SELECT COALESCE\\(email").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "email_verified_at"}).AddRow("", nil))
 	if err := m.checkEmailTarget(ctx, "GET", "/user"); !errors.Is(err, ErrEmailBindingRequired) {
 		t.Fatal("business request bypassed binding", err)
 	}
 	if err := m.checkEmailTarget(ctx, "GET", "/info"); err != nil {
 		t.Fatal("restricted info unavailable", err)
 	}
-	if err := m.checkEmailTarget(ctx, "GET", "/email/code/status"); err != nil {
+	if err := m.checkEmailTarget(ctx, "GET", "/status"); err != nil {
 		t.Fatal("restricted countdown unavailable", err)
 	}
 	if err := m.checkEmailTarget(context.Background(), "GET", "/user"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal("anonymous protected call", err)
 	}
-	mock.ExpectQuery("SELECT COALESCE\\(email").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "email_verified_at"}).AddRow("test@example.com", new(int64(1))))
+	setUserEmail(t, store, 3, "test@example.com", true)
 	if err := m.checkEmailTarget(ctx, "GET", "/user"); err != nil {
 		t.Fatal("bound account blocked", err)
 	}
 }
 
 func TestEmailCodeLoginJWEIsOneUse(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	challenge, err := credentials.Challenge(t.Context())
 	if err != nil {

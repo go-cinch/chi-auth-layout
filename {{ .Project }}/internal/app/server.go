@@ -6,6 +6,7 @@ import (
 {{- end }}
 	"fmt"
 	"net/http"
+	"time"
 
 	"{{ .Computed.module_name_final }}/internal/common/config"
 {{- if .Computed.enable_grpc_final }}
@@ -15,11 +16,6 @@ import (
 	"{{ .Computed.module_name_final }}/internal/docs"
 	"{{ .Computed.module_name_final }}/internal/modules"
 )
-
-func (a *Application) NewRouter(cfg *config.Config) (http.Handler, error) {
-	mounted {{ if .Computed.enable_grpc_final }}, _ {{ end }} := a.generatedModules()
-	return a.newRouter(cfg, mounted)
-}
 
 func (a *Application) newRouter(cfg *config.Config, mounted []modules.HTTPModule) (http.Handler, error) {
 
@@ -38,7 +34,7 @@ func (a *Application) newRouter(cfg *config.Config, mounted []modules.HTTPModule
 {{- end }}
 
 {{- if .Computed.enable_health_check_final }}
-	mounted = append([]modules.Module{server.NewHealth(healthChecks...)}, mounted...)
+	mounted = append([]modules.HTTPModule{server.NewHealth(healthChecks...)}, mounted...)
 
 {{- end }}
 	if cfg.HTTP.Docs.Enabled {
@@ -62,13 +58,25 @@ func (a *Application) configureTransports(cfg *config.Config, httpModules []modu
 		if err != nil {
 			return fmt.Errorf("initialize http router: %w", err)
 		}
-		a.server = &http.Server{Addr: cfg.HTTP.Addr, Handler: handler, ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout, IdleTimeout: cfg.HTTP.IdleTimeout}
+		var readTimeout, writeTimeout time.Duration
+		if cfg.HTTP.Timeout > 0 {
+			readTimeout = cfg.HTTP.ReadHeaderTimeout + cfg.HTTP.Timeout
+			writeTimeout = cfg.HTTP.Timeout + 5*time.Second
+		}
+		a.server = &http.Server{
+			Addr:              cfg.HTTP.Addr,
+			Handler:           handler,
+			ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
+			ReadTimeout:       readTimeout,
+			WriteTimeout:      writeTimeout,
+			IdleTimeout:       cfg.HTTP.IdleTimeout,
+		}
 
 {{- if .Computed.enable_grpc_final }}
 	}
 	if len(grpcModules) > 0 {
 		var err error
-		a.grpcServer, err = rpc.NewServer(cfg, grpcModules...)
+		a.grpcServer, err = rpc.NewServer(cfg, a.authenticator, a.authModule, grpcModules...)
 		if err != nil {
 			return fmt.Errorf("initialize grpc server: %w", err)
 		}

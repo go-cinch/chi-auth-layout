@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/mail"
+	"slices"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -30,7 +31,7 @@ type TestSendInput struct {
 
 // TestSend queues an editor snapshot without changing draft or publication state.
 func (m *Module) TestSend(ctx context.Context, id int64, input TestSendInput) error {
-	if input.Locale != "zh-CN" && input.Locale != "en-US" {
+	if !slices.Contains(m.enabledLocales(), input.Locale) {
 		return ErrInvalid
 	}
 	subject, plain, html, err := renderTest(input)
@@ -47,7 +48,7 @@ func (m *Module) TestSend(ctx context.Context, id int64, input TestSendInput) er
 		return authn.ErrUnauthorized
 	}
 	var recipient string
-	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(CASE WHEN email_verified_at IS NOT NULL THEN email END, '') FROM t_user WHERE id=$1 AND credential_version=$2`, identity.UserID, identity.CredentialVersion).Scan(&recipient)
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(CASE WHEN u.email_verified_at IS NOT NULL THEN u.email END, '') FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id=$1 AND s.credential_version=$2`, identity.UserID, identity.CredentialVersion).Scan(&recipient)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return authn.ErrUnauthorized
 	}

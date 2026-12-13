@@ -20,9 +20,12 @@ import (
 )
 
 func TestRiverJobKindsAndSlotSchedule(t *testing.T) {
+	t.Parallel()
 	if (emailDelivery{}).Kind() != "auth_email_deliver" ||
 		(sensitiveActivityScan{}).Kind() != "auth_sensitive_activity_scan" ||
-		(historyCleanup{}).Kind() != "auth_history_cleanup" {
+		(historyCleanup{}).Kind() != "auth_history_cleanup" ||
+		(auditHistoryCleanup{}).Kind() != "audit_history_cleanup" ||
+		(msgHistoryCleanup{}).Kind() != "msg_history_cleanup" {
 		t.Fatal("unexpected River job kind")
 	}
 	base := time.Date(2026, time.December, 5, 10, 3, 45, 0, time.UTC)
@@ -47,7 +50,7 @@ func TestRiverTraceMiddlewareRecordsSQLSpans(t *testing.T) {
 	middleware := riverTraceMiddleware()
 	job := &rivertype.JobRow{ID: 99, Kind: "auth_history_cleanup", Queue: "auth_history_cleanup", Attempt: 2}
 	err := middleware.Work(t.Context(), job, func(ctx context.Context) error {
-		qCtx := dbTracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "DELETE FROM t_auth_email_code WHERE expired_at < $1"})
+		qCtx := dbTracer.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: "DELETE FROM t_auth_email_outbox WHERE expired_at < $1"})
 		dbTracer.TraceQueryEnd(qCtx, nil, pgx.TraceQueryEndData{})
 		return nil
 	})

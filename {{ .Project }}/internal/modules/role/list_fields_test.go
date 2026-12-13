@@ -4,27 +4,27 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"testing"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/report"
-	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestListFieldProjection(t *testing.T) {
-	mock, err := pgxmock.NewPool()
-	if err != nil {
+	t.Parallel()
+	m, store := newTestModule(t)
+	ctx := t.Context()
+	clearRoles(t, store)
+
+	if _, err := m.Create(ctx, CreateRoleInput{Name: "Projected", Word: "projected"}); err != nil {
 		t.Fatal(err)
 	}
-	defer mock.Close()
-	// Nil association modules make accidental enrichment fail immediately.
-	m := &Module{store: &db.Store{DB: mock}, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
+
+	// Nil association module makes accidental enrichment fail immediately.
+	noActions := &Module{store: store, limits: pagination.Limits{MaxP: 10000, MaxS: 10000}}
 	input := ListRolesInput{Fields: report.Fields{"name"}}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_role").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT name FROM t_role")).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"name"}).AddRow(""))
-	value, err := m.List(t.Context(), input)
+	value, err := noActions.List(ctx, input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,34 +32,34 @@ func TestListFieldProjection(t *testing.T) {
 		t.Fatalf("items: %+v", value)
 	}
 	encoded, err := json.Marshal(value.Items[0])
-	if err != nil || string(encoded) != `{"name":""}` {
+	if err != nil || string(encoded) != `{"name":"Projected"}` {
 		t.Fatalf("projection: %s %v", encoded, err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
+
 	for _, fields := range []report.Fields{
-		{}, {"unknown"}, {"name", "name"}} {
+		{},
+		{"unknown"},
+		{"name", "name"},
+	} {
 		input.Fields = fields
-		if _, err := m.List(t.Context(), input); err == nil {
+		if _, err := noActions.List(ctx, input); err == nil {
 			t.Fatal("accepted invalid selector")
 		}
 	}
 
-	handler := m.HTTP()
-
+	handler := noActions.HTTP()
 	for _, query := range []string{"f=", "f=unknown", "f=name,name", "f=name,", "f=name&f=name", "f=Key"} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/?"+query, nil))
-		if response.Code != 400 {
+		if response.Code != http.StatusBadRequest {
 			t.Fatalf("%s: %d %s", query, response.Code, response.Body.String())
 		}
 	}
-	// An empty selected page retains the normal pagination envelope.
-	input.Fields = report.Fields{"name"}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_role").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 
-	value, err = m.List(t.Context(), input)
+	// An empty selected page retains the normal pagination envelope.
+	clearRoles(t, store)
+	input.Fields = report.Fields{"name"}
+	value, err = noActions.List(ctx, input)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -67,18 +67,22 @@ func TestListFieldProjection(t *testing.T) {
 	if err != nil || string(encoded) != `{"items":[],"t":0,"p":1,"s":1}` {
 		t.Fatalf("empty page: %s %v", encoded, err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestRoleListSelectedCodesAndEmptyAssociations(t *testing.T) {
+	t.Parallel()
+	m, store := newTestModule(t)
+	ctx := t.Context()
+	clearRoles(t, store)
+
+	if _, err := m.Create(ctx, CreateRoleInput{Name: "No Actions", Word: "no_actions"}); err != nil {
+		t.Fatal(err)
+	}
+
 	for _, fields := range []report.Fields{
-		{"action_codes"}, {"actions"}, {"action_codes", "actions"}} {
-		m, mock := newTestModule(t)
-		mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
-		mock.ExpectQuery(regexp.QuoteMeta("SELECT action FROM t_role")).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"action"}).AddRow(""))
-		value, err := m.List(t.Context(), ListRolesInput{Fields: fields})
+		{"action_codes"}, {"actions"}, {"action_codes", "actions"},
+	} {
+		value, err := m.List(ctx, ListRolesInput{Fields: fields})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -86,7 +90,7 @@ func TestRoleListSelectedCodesAndEmptyAssociations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		var result map[string][]string
+		var result map[string][]any
 		if err := json.Unmarshal(encoded, &result); err != nil {
 			t.Fatal(err)
 		}
@@ -98,27 +102,50 @@ func TestRoleListSelectedCodesAndEmptyAssociations(t *testing.T) {
 				t.Fatal(string(encoded))
 			}
 		}
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Fatal(err)
-		}
 	}
 }
 
-func TestSelectedActionSummariesSkipRules(t *testing.T) {
-	m, mock := newTestModule(t)
+func TestSelectedActionSummaries(t *testing.T) {
+	t.Parallel()
+	m, store := newTestModule(t)
+	ctx := t.Context()
+	clearRoles(t, store)
+
+	actionDashboard := dbtest.ActionCode(t, store, testWordDashboard)
+	actionUserRead := dbtest.ActionCode(t, store, testWordUserRead)
+	if _, err := m.Create(ctx, CreateRoleInput{Name: "empty", Word: "summary_empty"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateRoleInput{
+		Name:        "assigned",
+		Word:        "summary_assigned",
+		ActionCodes: []string{actionDashboard, actionUserRead},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	size := int32(2)
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(2))
-	mock.ExpectQuery("SELECT name, action FROM t_role").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"name", "action"}).AddRow("assigned", "WRITE,READ,MISSING").AddRow("empty", ""))
-	mock.ExpectQuery("SELECT code, word, action_group, config - 'ui' - 'endpoints' FROM t_action WHERE code = ANY").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"code", "word", "action_group", "config"}).AddRow("READ", "Read", "Demo", `{}`).AddRow("WRITE", "Write", "Demo", `{}`))
-	value, err := m.List(t.Context(), ListRolesInput{PageSize: &size, Fields: report.Fields{"name", "action_summaries"}})
+	// Summaries-only lookup path (actionsLoaded == false).
+	value, err := m.List(ctx, ListRolesInput{PageSize: &size, Fields: report.Fields{"name", "action_summaries"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	encoded, err := json.Marshal(value.Items)
-	if err != nil || string(encoded) != `[{"action_summaries":[{"code":"WRITE","name":"Write","group":"Demo"},{"code":"READ","name":"Read","group":"Demo"}],"name":"assigned"},{"action_summaries":[],"name":"empty"}]` {
-		t.Fatalf("%s %v", encoded, err)
+	if len(value.Items) != 2 || value.Items[0].Name != "assigned" || value.Items[0].ActionSummaries == nil || len(*value.Items[0].ActionSummaries) != 2 {
+		t.Fatalf("summaries only: %#v", value.Items)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
+	if value.Items[1].Name != "empty" || value.Items[1].ActionSummaries == nil || len(*value.Items[1].ActionSummaries) != 0 {
+		t.Fatalf("empty summaries: %#v", value.Items[1])
+	}
+	if (*value.Items[0].ActionSummaries)[0].Code != actionDashboard || (*value.Items[0].ActionSummaries)[1].Code != actionUserRead {
+		t.Fatalf("summary order: %#v", *value.Items[0].ActionSummaries)
+	}
+
+	// Reusing already-loaded actions path (actionsLoaded == true).
+	withActions, err := m.List(ctx, ListRolesInput{PageSize: &size, Fields: report.Fields{"actions", "action_summaries"}})
+	if err != nil {
 		t.Fatal(err)
+	}
+	if len(withActions.Items) != 2 || withActions.Items[0].ActionSummaries == nil || len(*withActions.Items[0].ActionSummaries) != 2 {
+		t.Fatalf("actions+summaries: %#v", withActions.Items)
 	}
 }

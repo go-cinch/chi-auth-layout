@@ -24,9 +24,9 @@ import (
 )
 
 func TestManagementSummaryPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -41,7 +41,7 @@ func TestManagementSummaryPostgres(t *testing.T) {
 	roles := role.New(store, limits, actions)
 	users := user.New(store, limits, nil, nil, actions, roles)
 	groups := usergroup.New(store, limits, actions, users)
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), testDictionaryCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,19 +89,23 @@ func TestManagementSummaryPostgres(t *testing.T) {
 	now := time.Now().UnixMilli()
 	dates := []int64{first.From - 1, first.From, first.To - 1, first.To, initial.Trend[13].From}
 	states := []int{0, 1, 2, 2, 2}
-	metadata := []string{`{}`, `{}`, fmt.Sprintf(`{"lock_expired_at":%d}`, now-3600000), fmt.Sprintf(`{"lock_expired_at":%d}`, now+3600000), `{"lock_expired_at":0}`}
+	pastLock, futureLock, permanentLock := now-3600000, now+3600000, int64(0)
+	lockExpiries := []*int64{nil, nil, &pastLock, &futureLock, &permanentLock}
 	for i, at := range dates {
-		exec(`INSERT INTO t_user (id,username,code,password,status,metadata,created_at,updated_at) VALUES ($1,$2,$3,'hash',$4,$5,$6,42)`, i+1, fmt.Sprintf("summary%d", i), fmt.Sprintf("SUMUSR%02d", i), states[i], metadata[i], at)
+		exec(`INSERT INTO t_user (id,username,code,status,lock_expired_at,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,42)`, i+1, fmt.Sprintf("summary%d", i), fmt.Sprintf("SUMUSR%02d", i), states[i], lockExpiries[i], at)
+		exec(`INSERT INTO t_user_security (user_id,password_hash) VALUES ($1,'hash')`, i+1)
 	}
 	exec(`INSERT INTO t_action(id,action_group,code,word,config) VALUES
- (1,'admin:summary:group-a','SUMACT01','admin:read:summary:record','{"bindings":[],"ui":[{"menu_key":"admin:menu:summary:record","menu_path":"/test","page_entry":true,"button_keys":["admin:btn:summary:record:query"]}],"endpoints":[{"protocol":"http","method":"GET","path":"/test"}]}'),
- (2,'admin:summary:group-a','SUMACT02','admin:update:summary:record','{"bindings":[],"ui":[],"endpoints":[{"protocol":"http","method":"POST","path":"/test"}]}'),
- (3,'admin:summary:group-b','SUMACT03','admin:read:summary:empty','{"bindings":[],"ui":[],"endpoints":[]}')`)
-	exec(`INSERT INTO t_role (id,name,word,action) VALUES (1,'Reader','summary.reader','SUMACT01,SUMACT02'),(2,'Empty','summary.empty','MISSING1'),(3,'Duplicate','summary.duplicate','SUMACT01,SUMACT01')`)
-	exec(`INSERT INTO t_user_group (id,name,word,action) VALUES (1,'First','summary.first','SUMACT01'),(2,'Second','summary.second','MISSING1'),(3,'Empty','summary.empty','')`)
+ (1,'admin:summary:group-a','SUMACT01','admin:read:summary:record','{"bindings":[{"resource_key":"admin:system:user","operation":"read","feature_keys":["admin:system:user:query"]}]}'),
+ (2,'admin:summary:group-a','SUMACT02','admin:update:summary:record','{"bindings":[{"resource_key":"admin:default:session","operation":"read","feature_keys":["admin:default:session:access"]}]}'),
+ (3,'admin:summary:group-b','SUMACT03','admin:read:summary:empty','{"bindings":[]}')`)
+	exec(`INSERT INTO t_role (id,name,word) VALUES (1,'Reader','summary.reader'),(2,'Empty','summary.empty'),(3,'Duplicate','summary.duplicate')`)
+	exec(`INSERT INTO t_role_action_relation (role_id,action_id) VALUES (1,1),(1,2),(3,1)`)
+	exec(`INSERT INTO t_user_group (id,name,word) VALUES (1,'First','summary.first'),(2,'Second','summary.second'),(3,'Empty','summary.empty')`)
+	exec(`INSERT INTO t_user_group_action_relation (user_group_id,action_id) VALUES (1,1)`)
 	exec(`INSERT INTO t_user_user_group_relation (user_id,user_group_id) VALUES (1,1),(2,1),(1,2)`)
 	exec(`INSERT INTO t_dictionary (dictionary_key,name,value,enabled) VALUES ('SUMMARY_ENABLED','Enabled','[]',true),('SUMMARY_DISABLED','Disabled','{}',false)`)
-	exec(`INSERT INTO t_msg (id,title,content,type,scope,published_at,expired_at) VALUES (1,'Literal 100%_','old','notice','all',$1,$2),(2,'Content search','Needle 100%_ here','system','targeted',$1,NULL),(3,'100xxxx','No match','notice','all',$3,NULL)`, now-7200000, now-3600000, now-1000)
+	exec(`INSERT INTO t_msg (id,title,content,type,scope,published_at,expired_at) VALUES (1,'Literal 100%_','old',2,1,$1,$2),(2,'Content search','Needle 100%_ here',1,2,$1,NULL),(3,'100xxxx','No match',2,1,$3,$4)`, now-7200000, now-3600000, now-1000, now+3600000)
 	exec(`INSERT INTO t_msg_recipient (msg_id,user_id,read_at,deleted_at) VALUES (1,1,$1,$1),(2,1,NULL,NULL)`, now)
 	check := func(value *report.ManagementSummary, err error, total int64, counts map[string]int64) {
 		t.Helper()
@@ -165,7 +169,7 @@ func TestManagementSummaryPostgres(t *testing.T) {
 			t.Fatalf("ungrouped: %#v", value.Groups)
 		}
 		exact := "admin:summary:group-b"
-		actionRows, err := actions.List(tx, action.ListActionsInput{GroupExact: &exact})
+		actionRows, err := actions.List(tx, action.ListActionsInput{GroupsExact: []string{exact}})
 		if err != nil || actionRows.Total != 1 || actionRows.Items[0].ID != 3 {
 			t.Fatalf("exact group: %#v %v", actionRows, err)
 		}
@@ -200,9 +204,9 @@ func TestManagementSummaryPostgres(t *testing.T) {
 }
 
 func TestManagementSummaryPermissionBoundary(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -210,9 +214,11 @@ func TestManagementSummaryPermissionBoundary(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`UPDATE t_user SET role_id=NULL,action='',login_count=1 WHERE id=2`)
+	exec(`UPDATE t_user SET role_id=NULL WHERE id=2`)
+	exec(`DELETE FROM t_user_action_relation WHERE user_id=2`)
+	exec(`UPDATE t_user_security SET login_count=1 WHERE user_id=2`)
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRow(ctx, `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT u.id,u.username,u.code,s.credential_version FROM t_user AS u JOIN t_user_security AS s ON s.user_id=u.id WHERE u.id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	memorySessions := auth.NewMemorySessionStore()
@@ -245,7 +251,7 @@ func TestManagementSummaryPermissionBoundary(t *testing.T) {
 	actions := action.New(store, limits, localizer)
 	roles := role.New(store, limits, actions)
 	users := user.New(store, limits, nil, nil, actions, roles)
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), testDictionaryCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,11 +279,12 @@ func TestManagementSummaryPermissionBoundary(t *testing.T) {
 	}
 	for _, tc := range cases {
 		request(tc.path, false, 401)
-		exec(`UPDATE t_user SET action='' WHERE id=2`)
+		exec(`DELETE FROM t_user_action_relation WHERE user_id=2`)
 		request(tc.path, true, 403)
-		exec(`UPDATE t_user SET action=(SELECT code FROM t_action WHERE word=$1) WHERE id=2`, tc.write)
+		exec(`INSERT INTO t_user_action_relation (user_id, action_id) SELECT 2, id FROM t_action WHERE word=$1`, tc.write)
 		request(tc.path, true, 403)
-		exec(`UPDATE t_user SET action=(SELECT code FROM t_action WHERE word=$1) WHERE id=2`, tc.read)
+		exec(`DELETE FROM t_user_action_relation WHERE user_id=2`)
+		exec(`INSERT INTO t_user_action_relation (user_id, action_id) SELECT 2, id FROM t_action WHERE word=$1`, tc.read)
 		request(tc.path, true, 200)
 		for _, other := range cases {
 			if other.path != tc.path {
@@ -285,16 +292,16 @@ func TestManagementSummaryPermissionBoundary(t *testing.T) {
 			}
 		}
 	}
-	exec(`UPDATE t_user SET action=(SELECT code FROM t_action WHERE word='admin:delete:system:msg') WHERE id=2`)
+	exec(`DELETE FROM t_user_action_relation WHERE user_id=2`)
+	exec(`INSERT INTO t_user_action_relation (user_id, action_id) SELECT 2, id FROM t_action WHERE word='admin:delete:system:msg'`)
 	request("/msg/sent/summary", true, 403)
 }
 
 func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
+	t.Parallel()
 	for _, zone := range []string{"Asia/Shanghai", "America/New_York"} {
 		t.Run(zone, func(t *testing.T) {
 			store := permissionDatabase(t)
-			localizer := testLocalization(t, store)
-			_ = localizer
 			ctx := t.Context()
 			exec := func(query string, args ...any) {
 				t.Helper()
@@ -323,7 +330,7 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 				created int64
 			}{
 				{"never", nil, 0, lastCompleteLogin},
-				{"zero", int64(0), 1000, lastCompleteLogin},
+				{"never_with_logins", nil, 1000, lastCompleteLogin},
 				{"before_month", from30 - 1, 3, from30 - 1000},
 				{"month_boundary", from30, 2, from30 - 1000},
 				{"before_fortnight", from14 - 1, 1, from30 - 1000},
@@ -334,7 +341,8 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 				{"future_today", month.Trend[len(month.Trend)-1].To - 1, 500, month.Trend[len(month.Trend)-1].To - 1},
 			}
 			for i, fixture := range fixtures {
-				exec(`INSERT INTO t_user (id,username,code,password,status,last_logged_in_at,login_count,created_at,updated_at) VALUES ($1,$2,$3,'hash',1,$4,$5,$6,42)`, i+1, fixture.name, fmt.Sprintf("RECENT%02d", i), fixture.last, fixture.logins, fixture.created)
+				exec(`INSERT INTO t_user (id,username,code,status,last_logged_in_at,created_at,updated_at) VALUES ($1,$2,$3,1,$4,$5,42)`, i+1, fixture.name, fmt.Sprintf("RECENT%02d", i), fixture.last, fixture.created)
+				exec(`INSERT INTO t_user_security (user_id,password_hash,login_count) VALUES ($1,'hash',$2)`, i+1, fixture.logins)
 			}
 			assertSummary := func(days int, want int64) *report.ManagementSummary {
 				t.Helper()
@@ -365,7 +373,7 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 				return value
 			}
 			// The lower boundary is included; the millisecond before it belongs only
-			// to the longer range. Null/zero/future values and high login_count are inert.
+			// to the longer range. Null/future values and high login_count are inert.
 			first14, first30 := assertSummary(14, 3), assertSummary(30, 5)
 			if first14.Trend[0].RecentLoggedInUsers != 1 || first30.Trend[0].RecentLoggedInUsers != 1 || first30.Trend[15].RecentLoggedInUsers != 1 || first30.Trend[16].RecentLoggedInUsers != 1 {
 				t.Fatalf("login day boundaries: %#v / %#v", first14.Trend, first30.Trend)
@@ -378,7 +386,8 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 				t.Fatal("previous last-login bucket retained a moved account")
 			}
 			// More completed logins for the same account do not increase unique users.
-			exec(`UPDATE t_user SET login_count=login_count+100,last_logged_in_at=$1 WHERE username='old_account_recent'`, lastCompleteLogin+1)
+			exec(`UPDATE t_user SET last_logged_in_at=$1 WHERE username='old_account_recent'`, lastCompleteLogin+1)
+			exec(`UPDATE t_user_security SET login_count=login_count+100 WHERE user_id=(SELECT id FROM t_user WHERE username='old_account_recent')`)
 			assertSummary(14, 3)
 			assertSummary(30, 5)
 			// Removing the timestamp makes the account ineligible even with a count.
@@ -386,7 +395,7 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 			assertSummary(14, 2)
 			assertSummary(30, 4)
 			var resetCount, resetLast int64
-			if err := store.DB.QueryRow(ctx, `SELECT login_count,last_logged_in_at FROM t_user WHERE username='password_reset'`).Scan(&resetCount, &resetLast); err != nil || resetCount != 0 || resetLast != lastCompleteLogin {
+			if err := store.DB.QueryRow(ctx, `SELECT s.login_count,u.last_logged_in_at FROM t_user AS u JOIN t_user_security AS s ON s.user_id=u.id WHERE u.username='password_reset'`).Scan(&resetCount, &resetLast); err != nil || resetCount != 0 || resetLast != lastCompleteLogin {
 				t.Fatalf("summary changed reset account: %d %d %v", resetCount, resetLast, err)
 			}
 		})
@@ -394,6 +403,7 @@ func TestRecentLoggedInUsersSummaryPostgres(t *testing.T) {
 }
 
 func TestUserCalendarDayDrilldownPostgres(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		zone  string
 		year  int
@@ -408,7 +418,6 @@ func TestUserCalendarDayDrilldownPostgres(t *testing.T) {
 		t.Run(fmt.Sprintf("%s-%02d-%02d", tc.zone, tc.month, tc.day), func(t *testing.T) {
 			store := permissionDatabase(t)
 			localizer := testLocalization(t, store)
-			_ = localizer
 			ctx := t.Context()
 			exec := func(query string, args ...any) {
 				t.Helper()
@@ -426,20 +435,18 @@ func TestUserCalendarDayDrilldownPostgres(t *testing.T) {
 			if to-from != tc.hours*int64(time.Hour/time.Millisecond) {
 				t.Fatal("calendar day duration")
 			}
-			timestamps := []int64{from - 1, from, to - 1000, to - 1, to, from - 2, from - 2}
+			timestamps := []int64{from - 1, from, to - 1000, to - 1, to, from - 2}
 			for i, at := range timestamps {
 				var last any = at
 				if i == 5 {
 					last = nil
 				}
-				if i == 6 {
-					last = int64(0)
-				}
 				status := user.StatusActive
 				if i == 3 {
 					status = user.StatusPending
 				}
-				exec(`INSERT INTO t_user (id,username,code,password,status,created_at,updated_at,last_logged_in_at) VALUES ($1,$2,$3,'hash',$4,$5,42,$6)`, i+1, fmt.Sprintf("calendar%d", i), fmt.Sprintf("CALD%04d", i), status, at, last)
+				exec(`INSERT INTO t_user (id,username,code,status,created_at,updated_at,last_logged_in_at) VALUES ($1,$2,$3,$4,$5,42,$6)`, i+1, fmt.Sprintf("calendar%d", i), fmt.Sprintf("CALD%04d", i), status, at, last)
+				exec(`INSERT INTO t_user_security (user_id,password_hash) VALUES ($1,'hash')`, i+1)
 			}
 			limits, _ := pagination.New(100, 100)
 			actions := action.New(store, limits, localizer)

@@ -12,6 +12,7 @@ import (
 )
 
 func TestAuditDailyTrendAndDrilldown(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	limits, _ := pagination.New(100, 100)
 	recorder := audit.New(store, limits, config.DefaultAudit())
@@ -32,7 +33,7 @@ func TestAuditDailyTrendAndDrilldown(t *testing.T) {
 				"2026-11-21T23:59:59.999+08:00",
 				"2026-11-22T00:00:00+08:00",
 			} {
-				event := auditctx.Event{Kind: kind, Username: "daily-trend", Status: 200, OccurredAt: epoch(timestamp)}
+				event := auditctx.Event{Kind: kind, Module: "auth", Path: "/pub/login", Username: "daily-trend", Status: 200, OccurredAt: epoch(timestamp)}
 				if err := recorder.RecordHTTP(t.Context(), event); err != nil {
 					t.Fatal(err)
 				}

@@ -55,11 +55,10 @@ type HTTPPath struct {
 }
 
 type Feature struct {
-	PermissionResource string     `json:"permission_resource,omitempty"`
-	EntryKeys          []string   `json:"entry_keys,omitempty"`
-	Btn                []string   `json:"btn"`
-	HTTP               []HTTPPath `json:"http"`
-	GRPC               []string   `json:"grpc"`
+	EntryKeys []string   `json:"entry_keys,omitempty"`
+	Btn       []string   `json:"btn"`
+	HTTP      []HTTPPath `json:"http"`
+	GRPC      []string   `json:"grpc"`
 }
 
 type ResourceUI struct {
@@ -81,10 +80,9 @@ func (e ResourceEndpoint) Display() string {
 }
 
 type ResourceGrant struct {
-	PermissionScopes []string           `json:"permission_scopes,omitempty"`
-	PermissionScope  string             `json:"permission_scope,omitempty"`
-	UI               []ResourceUI       `json:"ui"`
-	Endpoints        []ResourceEndpoint `json:"endpoints"`
+	PermissionScope string             `json:"permission_scope,omitempty"`
+	UI              []ResourceUI       `json:"ui"`
+	Endpoints       []ResourceEndpoint `json:"endpoints"`
 }
 
 func catalogKey(key string, min, max int) bool {
@@ -121,7 +119,7 @@ func (c ResourceCatalog) Validate(scopes, operations []string) error {
 	}
 	seenScopes := map[string]bool{}
 	for _, scope := range scopes {
-		if !catalogKey(scope, 1, 1) || seenScopes[scope] {
+		if len(scope) > 32 || !catalogKey(scope, 1, 1) || seenScopes[scope] {
 			return errors.New("invalid or duplicate scope")
 		}
 		seenScopes[scope] = true
@@ -142,9 +140,6 @@ func (c ResourceCatalog) Validate(scopes, operations []string) error {
 		}
 		if r.Kind == "directory" && (len(r.Entries) > 0 || len(r.Operations) > 0) {
 			return fmt.Errorf("directory cannot grant permissions: %s", key)
-		}
-		if r.FrontendVisible != nil && (r.Kind != "directory" || r.Parent != "") {
-			return fmt.Errorf("frontend visibility requires a root directory: %s", key)
 		}
 		if r.PermissionGroup != "" && (r.Kind != "directory" || r.Parent != "" || len(r.PermissionGroup) > 128 || !catalogKey(r.PermissionGroup, 3, 128) || strings.Split(r.PermissionGroup, ":")[0] != parts[0]) {
 			return fmt.Errorf("invalid directory permission group: %s", key)
@@ -253,9 +248,6 @@ func (c ResourceCatalog) Validate(scopes, operations []string) error {
 		if !catalogKey(key, 4, 128) || featureOwners[key] == "" || feature.Btn == nil || feature.HTTP == nil || feature.GRPC == nil {
 			return fmt.Errorf("invalid or unused feature %s", key)
 		}
-		if feature.PermissionResource != "" && !catalogSegment.MatchString(feature.PermissionResource) {
-			return fmt.Errorf("invalid permission management resource %s", key)
-		}
 		owner := featureOwners[key]
 		// Menu/button keys are stable frontend bindings, independent of resource ownership.
 		validButton := func(button string) bool {
@@ -360,9 +352,6 @@ func (c ResourceCatalog) ResolveBinding(scope, key, operation string, selected [
 			return result, errors.New("feature outside resource operation")
 		}
 		seen[featureKey] = true
-		if feature.PermissionResource != "" {
-			result.PermissionScopes = append(result.PermissionScopes, feature.PermissionResource+":"+operation)
-		}
 		if hasField(fields, "ui") {
 			for _, button := range feature.Btn {
 				if !seenButtons[button] {
@@ -434,16 +423,6 @@ func (c Catalog) ResolveResourceBinding(scope, key, operation string, selected [
 	return c.ResourceCatalog.ResolveBinding(scope, key, operation, selected, selections...)
 }
 
-func (m *Module) PermissionCatalog() ResourceCatalog {
-	return m.Select([]string{"resource_catalog"}).ResourceCatalog
-}
-
-// ResolvePermission reads one immutable snapshot. Request authorization does not
-// copy the multilingual dictionary or perform a separate catalog SQL query.
-func (c Catalog) ResolvePermission(word string, selected []string, builtin string, resourceSelections ...[]string) (ResourceGrant, error) {
-	return c.ResolveSelectedPermission(word, selected, builtin, nil, resourceSelections...)
-}
-
 func (c ResourceCatalog) ResolveAll(scope string, fields []string) (ResourceGrant, error) {
 	result := ResourceGrant{PermissionScope: "*", UI: []ResourceUI{}, Endpoints: []ResourceEndpoint{}}
 	keys := []string{}
@@ -503,9 +482,6 @@ func (c Catalog) ResolveSelectedPermission(word string, selected []string, built
 			return catalog.ResolveResources(parts[0], resourceSelections[0], selected, fields)
 		}
 		return result, errors.New("default permissions require explicit resource selections")
-	case "all":
-		// Read compatibility for pre-migration records with an explicit marker.
-		return catalog.ResolveAll(parts[0], fields)
 	case "":
 		return result, errors.New("ordinary permissions require an explicit resource binding")
 	default:
@@ -550,7 +526,6 @@ func (c ResourceCatalog) ResolveResources(scope string, keys, selected []string,
 		if err != nil {
 			return result, err
 		}
-		result.PermissionScopes = append(result.PermissionScopes, grant.PermissionScopes...)
 		result.UI = append(result.UI, grant.UI...)
 		result.Endpoints = append(result.Endpoints, grant.Endpoints...)
 	}
@@ -562,17 +537,7 @@ func (m *Module) PublicCatalog(fields ...string) PublicCatalog {
 	selection := []string(fields)
 	source := m.active.Load().catalog
 	c := selectCatalog(source, selection)
-	if hasField(selection, "messages") || hasField(selection, "frontend_messages") {
-		// Resource names are projected only when returning frontend messages.
-		c.ResourceCatalog = source.ResourceCatalog
-		c.projectMenuNames()
-	}
-	return PublicCatalog{selectedFields: selection, SchemaVersion: c.SchemaVersion, DefaultLocale: c.DefaultLocale, Scopes: c.Scopes, GroupOrder: c.GroupOrder, Operations: c.Operations, Locales: c.Locales, Messages: c.Messages}
-}
-
-func (m *Module) ScopeMetadata() ([]string, []string) {
-	c := m.active.Load().catalog
-	return slices.Clone(c.Scopes), slices.Clone(c.Operations)
+	return PublicCatalog{selectedFields: selection, SchemaVersion: c.SchemaVersion, DefaultLocale: c.DefaultLocale, Scopes: c.Scopes, EnabledScopes: c.EnabledScopes(), GroupOrder: c.GroupOrder, Operations: c.Operations, Locales: c.Locales, Messages: c.Messages}
 }
 
 // PublicCatalog is the public language and label projection.
@@ -581,6 +546,7 @@ type PublicCatalog struct {
 	SchemaVersion  int                 `json:"schema_version"`
 	DefaultLocale  string              `json:"default_locale"`
 	Scopes         []string            `json:"scopes"`
+	EnabledScopes  []string            `json:"enabled_scopes,omitempty"`
 	GroupOrder     []string            `json:"group_order"`
 	Operations     []string            `json:"operations"`
 	Locales        []Language          `json:"locales"`
@@ -597,6 +563,9 @@ func (value PublicCatalog) MarshalJSON() ([]byte, error) {
 	}
 	if value.Scopes == nil {
 		value.Scopes = []string{}
+	}
+	if value.EnabledScopes == nil {
+		value.EnabledScopes = []string{}
 	}
 	if value.Operations == nil {
 		value.Operations = []string{}
@@ -616,6 +585,8 @@ func (value PublicCatalog) MarshalJSON() ([]byte, error) {
 			result[field] = value.Locales
 		case "scopes":
 			result[field] = value.Scopes
+		case "enabled_scopes":
+			result[field] = value.EnabledScopes
 		case "operations":
 			result[field] = value.Operations
 		case "group_order":

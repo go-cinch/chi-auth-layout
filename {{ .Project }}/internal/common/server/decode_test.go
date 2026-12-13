@@ -24,6 +24,8 @@ func TestDecodeJSON(t *testing.T) {
 		{"empty", "", 64, false},
 		{"malformed", `{"name":`, 64, false},
 		{"wrong field type", `{"name":1}`, 64, false},
+		{"unicode nul value", `{"name":"a\u0000b"}`, 64, false},
+		{"raw nul byte", "{\"name\":\"a\x00b\"}", 64, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var input struct {
@@ -42,6 +44,26 @@ func TestDecodeJSON(t *testing.T) {
 				t.Fatal("decoder wrote a response")
 			}
 		})
+	}
+}
+
+func TestDecodeJSONNULHandling(t *testing.T) {
+	var input struct {
+		Name string         `json:"name"`
+		Meta map[string]any `json:"meta"`
+	}
+	// Escaped literal backslash + u0000 decodes to the 6-character string \u0000 and must be allowed.
+	if err := decodeJSON(httptest.NewRecorder(), httptest.NewRequest("POST", "/", strings.NewReader(`{"name":"\\u0000"}`)), &input, 64); err != nil || input.Name != `\u0000` {
+		t.Fatalf("escaped literal backslash rejected: name=%q err=%v", input.Name, err)
+	}
+	// NUL in nested object keys or values must be rejected.
+	for _, body := range []string{
+		`{"meta":{"a\u0000b":"ok"}}`,
+		`{"meta":{"nested":["ok","\u0000"]}}`,
+	} {
+		if err := decodeJSON(httptest.NewRecorder(), httptest.NewRequest("POST", "/", strings.NewReader(body)), &input, 128); !errors.Is(err, apperror.InvalidBody) {
+			t.Fatalf("body %s: err = %v, want InvalidBody", body, err)
+		}
 	}
 }
 

@@ -8,14 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/server"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestAuthenticatedChallengeAndChangePasswordHTTP(t *testing.T) {
-	m, authenticator, mock, _, request := newAuthHTTPTest(t)
+	t.Parallel()
+	m, authenticator, store, _, request := newAuthHTTPTest(t)
 	token := issueTestAccessToken(t, m, authenticator)
 
 	request(http.MethodPost, "/challenge", `{`, token, http.StatusBadRequest)
@@ -53,12 +54,6 @@ func TestAuthenticatedChallengeAndChangePasswordHTTP(t *testing.T) {
 	}
 	var passwordFailure PasswordChangeFailureResponse
 	for attempt := 1; attempt <= 3; attempt++ {
-		expectPasswordChangeLock(mock, false)
-		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-			pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
-		)
-		mock.ExpectRollback()
 		failureRecorder := request(http.MethodPatch, "/change/pwd", passwordChangeBody("wrong-password", "new-secret"), token, http.StatusBadRequest)
 		if attempt == 3 {
 			if err := json.Unmarshal(failureRecorder.Body.Bytes(), &passwordFailure); err != nil || !passwordFailure.CaptchaRequired || passwordFailure.Captcha == nil || passwordFailure.Msg != ErrIncorrectPassword.Error() {
@@ -66,42 +61,36 @@ func TestAuthenticatedChallengeAndChangePasswordHTTP(t *testing.T) {
 			}
 		}
 	}
-	expectPasswordChangeLock(mock, false)
 	missingCaptchaRecorder := request(http.MethodPatch, "/change/pwd", passwordChangeBody(authTestPassword, "new-secret"), token, http.StatusBadRequest)
 	if err := json.Unmarshal(missingCaptchaRecorder.Body.Bytes(), &passwordFailure); err != nil || passwordFailure.Captcha == nil || passwordFailure.Msg != ErrPointCaptchaRequired.Error() {
 		t.Fatalf("missing password captcha: %s %v", missingCaptchaRecorder.Body.String(), err)
 	}
 	answer := storedPointCaptchaAnswer(t, m.captcha.store.(*memoryPointCaptchaStore), passwordFailure.Captcha.CaptchaID)
-	expectPasswordChangeLock(mock, false)
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT password, credential_version FROM t_user").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-		pgxmock.NewRows([]string{"password", "credential_version"}).AddRow(passwordHash(t, authTestPassword), int64(1)),
-	)
-	mock.ExpectExec("UPDATE t_user SET password").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), int64(3), "EXP78RGH").WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
 	passwordChangeRecorder := request(http.MethodPatch, "/change/pwd", passwordChangeBody(authTestPassword, "new-secret", PasswordChangeInput{
 		CaptchaID: passwordFailure.Captcha.CaptchaID, CaptchaPoints: answer.Points,
 	}), token, http.StatusOK)
 	if passwordChangeRecorder.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("password change cache control = %q", passwordChangeRecorder.Header().Get("Cache-Control"))
 	}
-	expectPasswordChangeLock(mock, true)
-	lockedPasswordRecorder := request(http.MethodPatch, "/change/pwd", passwordChangeBody(authTestPassword, "another-secret"), token, http.StatusForbidden)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_change_fail_count=6 WHERE user_id=3`)
+	lockedPasswordRecorder := request(http.MethodPatch, "/change/pwd", passwordChangeBody("new-secret", "another-secret"), token, http.StatusForbidden)
 	if err := json.Unmarshal(lockedPasswordRecorder.Body.Bytes(), &passwordFailure); err != nil || passwordFailure.Msg != ErrPasswordChangeLocked.Error() || passwordFailure.CaptchaRequired {
 		t.Fatalf("locked password change: %s %v", lockedPasswordRecorder.Body.String(), err)
 	}
 }
 
 func TestConfiguredAuthPathPreservesResetRestriction(t *testing.T) {
+	t.Parallel()
+	m, _, store := newAuthTestModule(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET login_count=0 WHERE user_id=3`)
+	manager, err := authn.New("test", authTestKey, time.Hour, NewIdentityValidator(m.store, m.sessions))
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := issueTestAccessToken(t, m, manager)
 	for _, prefix := range []string{"", "/auth"} {
 		t.Run(prefix, func(t *testing.T) {
-			m, _, mock := newAuthTestModule(t)
 			m.httpPath = prefix
-			manager, err := authn.New("test", authTestKey, time.Hour, NewIdentityValidator(m.store, m.sessions))
-			if err != nil {
-				t.Fatal(err)
-			}
-			token := issueTestAccessToken(t, m, manager)
 			cfg := &config.Config{}
 			cfg.Auth.Path = prefix
 			handler, err := server.NewRouter(cfg, manager, nil, m)
@@ -118,7 +107,6 @@ func TestConfiguredAuthPathPreservesResetRestriction(t *testing.T) {
 				{"POST", "/challenge", `{"purpose":"password_reset"}`, 200},
 				{"PATCH", "/reset/pwd", "{}", 400},
 			} {
-				mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(int64(3), "EXP78RGH").WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", 1, 1, 0))
 				r := httptest.NewRequest(test.method, prefix+test.path, strings.NewReader(test.body))
 				r.Header.Set("Authorization", "Bearer "+token)
 				response := httptest.NewRecorder()

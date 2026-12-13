@@ -6,13 +6,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
 func TestSensitiveVerificationCannotRestoreLoggedOutGrant(t *testing.T) {
-	m, mock, ctx, identity, state := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, state := newVerificationTest(t)
 	record, err := m.sessions.read(ctx, identity.SessionID)
 	if err != nil {
 		t.Fatal(err)
@@ -22,35 +22,32 @@ func TestSensitiveVerificationCannotRestoreLoggedOutGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	setUserTOTP(t, store, m, 3, secret, true, 0)
 	code, err := totpCode(secret, time.Now().Unix()/30)
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectVerificationLock(mock, 1)
-	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
-	store := &delayedSensitiveStore{VerificationStateStore: state, entered: make(chan struct{}), release: make(chan struct{})}
-	m.verification.state = store
+	delayed := &delayedSensitiveStore{VerificationStateStore: state, entered: make(chan struct{}), release: make(chan struct{})}
+	m.verification.state = delayed
 	defer func() {
 		select {
-		case <-store.release:
+		case <-delayed.release:
 		default:
-			close(store.release)
+			close(delayed.release)
 		}
 	}()
 	auditCtx, auditState := auditctx.WithState(ctx)
 	result := make(chan error, 1)
 	go func() { _, err := m.VerifySensitiveTOTP(auditCtx, code); result <- err }()
 	select {
-	case <-store.entered:
+	case <-delayed.entered:
 	case <-time.After(5 * time.Second):
 		t.Fatal("verification did not reach grant write")
 	}
 	if err := m.Logout(context.Background(), refreshToken); err != nil {
 		t.Fatal(err)
 	}
-	close(store.release)
+	close(delayed.release)
 	select {
 	case err := <-result:
 		if !errors.Is(err, ErrUnauthorized) {
@@ -74,16 +71,14 @@ func TestSensitiveVerificationCannotRestoreLoggedOutGrant(t *testing.T) {
 }
 
 func TestSensitiveProofSessionIsolationAndFixedExpiry(t *testing.T) {
-	m, mock, ctx, identity, state := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, state := newVerificationTest(t)
 	if _, err := m.verification.proof(ctx, identity); !errors.Is(err, ErrStepUpRequired) {
 		t.Fatal(err)
 	}
 	secret, _ := newTOTPSecret()
+	setUserTOTP(t, store, m, 3, secret, true, 0)
 	code, _ := totpCode(secret, time.Now().Unix()/30)
-	expectVerificationLock(mock, 1)
-	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
 	auditCtx, auditState := auditctx.WithState(ctx)
 	proof, err := m.VerifySensitiveTOTP(auditCtx, code)
 	if err != nil {
@@ -94,7 +89,6 @@ func TestSensitiveProofSessionIsolationAndFixedExpiry(t *testing.T) {
 	}
 	before := state.values["sensitive:"+identity.SessionID]
 	for range 2 {
-		expectTOTPBound(mock, true)
 		if err := m.checkSensitiveTarget(auditCtx, "DELETE", "/user/7"); err != nil {
 			t.Fatal(err)
 		}
@@ -127,30 +121,28 @@ func TestSensitiveProofSessionIsolationAndFixedExpiry(t *testing.T) {
 }
 
 func TestTOTPLoginTicketDoesNotGrantSensitiveAccess(t *testing.T) {
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
+	secret, _ := newTOTPSecret()
 	for _, debug := range []bool{false, true} {
 		name := "totp"
 		if debug {
 			name = "debug"
 		}
 		t.Run(name, func(t *testing.T) {
-			m, mock, ctx, identity, _ := newVerificationTest(t)
+			setUserTOTP(t, store, m, 3, secret, true, 0)
 			m.verification.config.TOTPDebug = debug
-			identity.SessionID = ""
-			identity.Methods.SecondFactor = ""
-			pending, err := m.beginMFALogin(ctx, identity, false)
+			loginID := identity
+			loginID.SessionID = ""
+			loginID.Methods.SecondFactor = ""
+			pending, err := m.beginMFALogin(ctx, loginID, false)
 			if err != nil || !pending.MFARequired || pending.AccessToken != "" || pending.RefreshToken != "" {
 				t.Fatal("login ticket leaked authenticated session")
 			}
-			secret, _ := newTOTPSecret()
 			code, _ := totpCode(secret, time.Now().Unix()/30)
 			if debug {
 				code = "999999"
 			}
-			expectVerificationLock(mock, 1)
-			expectTOTPFactor(t, m, mock, secret, -1)
-			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			mock.ExpectCommit()
-			mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(2))
 			result, err := m.CompleteTOTPLogin(ctx, pending.MFATicket, code)
 			if err != nil || result.AccessToken == "" {
 				t.Fatal("Verification login failed", err)
@@ -173,15 +165,13 @@ func TestTOTPLoginTicketDoesNotGrantSensitiveAccess(t *testing.T) {
 }
 
 func TestSensitiveCustomLifetimeAndRefresh(t *testing.T) {
-	m, mock, ctx, identity, state := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, state := newVerificationTest(t)
 	const lifetime = 90*time.Second + 250*time.Millisecond
 	m.verification.config.SensitiveLifetime = lifetime
 	secret, _ := newTOTPSecret()
+	setUserTOTP(t, store, m, 3, secret, true, 0)
 	code, _ := totpCode(secret, time.Now().Unix()/30)
-	expectVerificationLock(mock, 1)
-	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
 	proof, err := m.VerifySensitiveTOTP(ctx, code)
 	if err != nil {
 		t.Fatal(err)
@@ -198,8 +188,6 @@ func TestSensitiveCustomLifetimeAndRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow(identity.Username, identity.Code, userStatusActive, identity.CredentialVersion, int64(1)))
-	expectTOTPBound(mock, true)
 	if _, err := m.Refresh(ctx, m.sessions.token(session).RefreshToken); err != nil {
 		t.Fatal(err)
 	}

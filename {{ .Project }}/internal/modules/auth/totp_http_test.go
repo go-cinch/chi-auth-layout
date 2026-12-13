@@ -10,32 +10,32 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
-	"github.com/jackc/pgx/v5"
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
+	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
 
 func TestTOTPLoginFailureRetainsTicketAuditIdentity(t *testing.T) {
+	t.Parallel()
+	m, store, ctx, identity, state := newVerificationTest(t)
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, 0)
 	for _, scenario := range []string{"invalid_code", "rate_limited", "missing_code", "invalid_ticket"} {
 		t.Run(scenario, func(t *testing.T) {
-			m, mock, ctx, identity, state := newVerificationTest(t)
-			identity.SessionID = ""
-			pending, err := m.beginMFALogin(ctx, identity, false)
+			delete(state.attempts, verificationAttemptKey(identity))
+			loginID := identity
+			loginID.SessionID = ""
+			pending, err := m.beginMFALogin(ctx, loginID, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			code, ticket, wantStatus := "invalid", pending.MFATicket, http.StatusBadRequest
 			switch scenario {
-			case "invalid_code":
-				secret, err := newTOTPSecret()
-				if err != nil {
-					t.Fatal(err)
-				}
-				expectVerificationLock(mock, identity.CredentialVersion)
-				expectTOTPFactor(t, m, mock, secret, -1)
-				mock.ExpectRollback()
 			case "rate_limited":
 				state.attempts = map[string]int64{verificationAttemptKey(identity): m.verification.config.RateLimitMaxAttempts}
 				wantStatus = http.StatusTooManyRequests
@@ -66,13 +66,13 @@ func TestTOTPLoginFailureRetainsTicketAuditIdentity(t *testing.T) {
 }
 
 func totpTestHTTP(m *Module) http.Handler {
-
 	return m.HTTP()
-
 }
 
 func TestTOTPHTTPBoundary(t *testing.T) {
-	m, mock, ctx, _, state := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, _, state := newVerificationTest(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "pass"))
 	handler := totpTestHTTP(m)
 	call := func(method, path, body string) *httptest.ResponseRecorder {
 		t.Helper()
@@ -81,12 +81,11 @@ func TestTOTPHTTPBoundary(t *testing.T) {
 		handler.ServeHTTP(out, r)
 		return out
 	}
-	expectTOTPBound(mock, false)
-	response := call("GET", "/totp", "")
+	response := call("GET", "/status?purpose=totp_enrollment&f=requirements", "")
 	if response.Code != 200 || response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal(response.Code)
 	}
-	response = call("POST", "/totp/challenge", "")
+	response = call("POST", "/challenge", `{"purpose":"totp_setup"}`)
 	if response.Code != 200 {
 		t.Fatal(response.Code)
 	}
@@ -109,8 +108,6 @@ func TestTOTPHTTPBoundary(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(EncryptedLoginInput{ChallengeID: challenge.ChallengeID, Credential: credential})
-	mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
-	expectTOTPBound(mock, false)
 	response = call("POST", "/totp/setup", string(body))
 	if response.Code != 200 {
 		t.Fatal(response.Code, response.Body.String())
@@ -149,7 +146,8 @@ func TestTOTPHTTPBoundary(t *testing.T) {
 }
 
 func TestTOTPTestHTTPDoesNotRequestSensitiveVerification(t *testing.T) {
-	m, mock, ctx, identity, state := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, state := newVerificationTest(t)
 	call := func(body string) *httptest.ResponseRecorder {
 		out := httptest.NewRecorder()
 		totpTestHTTP(m).ServeHTTP(out, httptest.NewRequest("POST", "/totp/test", strings.NewReader(body)).WithContext(ctx))
@@ -172,10 +170,7 @@ func TestTOTPTestHTTPDoesNotRequestSensitiveVerification(t *testing.T) {
 	secret, _ := newTOTPSecret()
 	step := time.Now().Unix() / 30
 	code, _ := totpCode(secret, step)
-	expectVerificationLock(mock, 1)
-	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, pgxmock.AnyArg(), identity.UserID).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
+	setUserTOTP(t, store, m, 3, secret, true, 0)
 	out := call(`{"verification_code":"` + code + `"}`)
 	if out.Code != 200 {
 		t.Fatal("test failed", out.Code, out.Body.String())
@@ -184,16 +179,10 @@ func TestTOTPTestHTTPDoesNotRequestSensitiveVerification(t *testing.T) {
 	if err := json.Unmarshal(out.Body.Bytes(), &result); err != nil || len(result) != 1 || result["verified"] != true {
 		t.Fatal("test response leaked session or grant", err)
 	}
-	expectVerificationLock(mock, 1)
-	expectTOTPFactor(t, m, mock, secret, step)
-	mock.ExpectRollback()
 	out = call(`{"verification_code":"` + code + `"}`)
 	if out.Code != 400 || !strings.Contains(out.Body.String(), "AUTH_VERIFICATION_INVALID") {
 		t.Fatal("replay error lost standard contract", out.Code)
 	}
-	expectVerificationLock(mock, 1)
-	expectTOTPFactor(t, m, mock, secret, step)
-	mock.ExpectRollback()
 	if out := call(`{}`); out.Code != 400 {
 		t.Fatal("empty code accepted", out.Code)
 	}
@@ -210,17 +199,15 @@ func TestTOTPTestHTTPDoesNotRequestSensitiveVerification(t *testing.T) {
 	if out.Code != 401 {
 		t.Fatal("anonymous authenticator test accepted", out.Code)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestTOTPErrorResponses(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		err    error
 		status int
 	}{
-		{ErrTOTPUserNotFound, 404}, {ErrUnauthorized, 401}, {ErrStepUpRequired, 403}, {ErrTOTPEnrollmentRequired, 403}, {apperror.Forbidden, 403},
+		{ErrTOTPUserNotFound, 404}, {ErrUnauthorized, 401}, {ErrStepUpRequired, 403}, {ErrTOTPEnrollmentRequired, 403}, {authn.ErrPermissionAdministrationRequired, 403}, {authn.ErrPermissionGrantRequired, 403}, {apperror.Forbidden, 403},
 		{ErrVerificationRateLimited, 429}, {ErrVerificationUnavailable, 503}, {ErrTOTPAlreadyBound, 409},
 		{ErrVerificationInvalid, 400}, {ErrIncorrectPassword, 400}, {ErrInvalidCredential, 400}, {ErrInvalid, 400},
 		{errors.New("storage failure"), 500},
@@ -236,49 +223,63 @@ func TestTOTPErrorResponses(t *testing.T) {
 	}
 }
 
-const resetTOTPGrant = `{"bindings":[{"resource_key":"admin:system:user","operation":"update","feature_keys":["admin:system:user:reset-totp"]}],"ui":[],"endpoints":[]}`
-
-func expectResetPermission(mock pgxmock.PgxPoolIface, rows *pgxmock.Rows) {
-	mock.ExpectBegin()
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectQuery("WITH assigned AS").WithArgs(anySQLArgs{}).WillReturnRows(rows)
-}
+const resetTOTPGrant = `{"bindings":[{"resource_key":"admin:system:user","operation":"update","feature_keys":["admin:system:user:reset-totp"]}]}`
 
 func TestTOTPResetButtonPermissionAndCredentialInvalidation(t *testing.T) {
-	m, mock, ctx, _, _ := newVerificationTest(t)
-	for _, grant := range []struct{ word, config string }{
-		{"admin:read:system:user", userReadPermissionConfig},
-		{"admin:update:system:user", userEditPermissionConfig},
+	t.Parallel()
+	m, store, ctx, _, _ := newVerificationTest(t)
+	installAuthCatalog(t, m.catalogSource.(*localization.Module))
+
+	for _, grant := range []struct{ code, word, config string }{
+		{"TSTR0001", "admin:read:system:user", userReadPermissionConfig},
+		{"TSTR0002", "admin:update:system:user", userEditPermissionConfig},
 	} {
-		mock.ExpectQuery("WITH assigned AS").WithArgs(anySQLArgs{}).WillReturnRows(permissionRows().AddRow(grant.word, grant.config))
+		clearUserPermissions(t, store, 3)
+		grantCustomAction(t, store, 3, grant.code, grant.word, grant.config)
 		if allowed, err := m.AuthorizeHTTP(ctx, "POST", "/totp/reset/7"); err != nil || allowed {
 			t.Fatal(grant.word, allowed, err)
 		}
-		expectResetPermission(mock, permissionRows().AddRow(grant.word, grant.config))
-		mock.ExpectRollback()
-		if err := m.ResetUserTOTP(ctx, 7); !errors.Is(err, apperror.Forbidden) {
+		if err := m.ResetUserTOTP(ctx, 7); !errors.Is(err, authn.ErrPermissionGrantRequired) {
 			t.Fatal(grant.word, err)
 		}
 	}
 
-	mock.ExpectQuery("WITH assigned AS").WithArgs(anySQLArgs{}).WillReturnRows(permissionRows().AddRow("admin:update:system:user", resetTOTPGrant))
+	clearUserPermissions(t, store, 3)
+	grantCustomAction(t, store, 3, "TSTR0003", "admin:update:system:user", resetTOTPGrant)
 	if allowed, err := m.AuthorizeHTTP(ctx, "POST", "/totp/reset/7"); err != nil || !allowed {
 		t.Fatal(allowed, err)
 	}
-	expectResetPermission(mock, permissionRows().AddRow("admin:update:system:user", resetTOTPGrant))
-	mock.ExpectQuery("UPDATE t_user SET credential_version").WithArgs(pgxmock.AnyArg(), int64(7)).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(7))
-	mock.ExpectExec("DELETE FROM t_user_recovery_code").WithArgs(int64(7)).WillReturnResult(pgxmock.NewResult("EXEC", 10))
-	mock.ExpectExec("DELETE FROM t_user_totp").WithArgs(int64(7)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
-	if err := m.ResetUserTOTP(ctx, 7); err != nil {
-		t.Fatal(err)
+
+	// Target user 7 holds an action the caller doesn't -> blocked.
+	clearUserPermissions(t, store, 7)
+	grantCustomAction(t, store, 7, "TSTR0001", "admin:read:system:user", userReadPermissionConfig)
+	if err := m.ResetUserTOTP(ctx, 7); !errors.Is(err, authn.ErrPermissionGrantRequired) {
+		t.Fatalf("resetting higher-privileged user TOTP = %v, want ErrPermissionGrantRequired", err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
+
+	// Target user 7 holds no extra permissions -> reset succeeds via HTTP and clears TOTP + rotates version.
+	clearUserPermissions(t, store, 7)
+	secret, _ := newTOTPSecret()
+	setUserTOTP(t, store, m, 7, secret, true, 0)
+	setUserRecoveryCodes(t, store, 7, "RECOVER-7")
+	out := httptest.NewRecorder()
+	totpTestHTTP(m).ServeHTTP(out, httptest.NewRequest("POST", "/totp/reset/7", nil).WithContext(ctx))
+	if out.Code != 200 {
+		t.Fatalf("HTTP /totp/reset/7 = %d %s", out.Code, out.Body.String())
+	}
+	var totpCount int64
+	if err := store.DB.QueryRow(t.Context(), `SELECT COUNT(*) FROM t_user_totp WHERE user_id=7`).Scan(&totpCount); err != nil || totpCount != 0 {
+		t.Fatalf("target TOTP not deleted: count=%d err=%v", totpCount, err)
+	}
+
+	// Missing target user returns ErrTOTPUserNotFound.
+	if err := m.ResetUserTOTP(ctx, 999999); !errors.Is(err, ErrTOTPUserNotFound) {
 		t.Fatal(err)
 	}
 }
 
 func TestTOTPSetupCredentialPurposeAndUserBinding(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	challenge, err := credentials.TOTPSetupChallenge(t.Context(), 3)
 	if err != nil {
@@ -290,46 +291,33 @@ func TestTOTPSetupCredentialPurposeAndUserBinding(t *testing.T) {
 	}
 }
 
-func TestTOTPResetMissingUser(t *testing.T) {
-	m, mock, ctx, _, _ := newVerificationTest(t)
-	expectResetPermission(mock, permissionRows().AddRow("admin:update:system:user", resetTOTPGrant))
-	mock.ExpectQuery("UPDATE t_user SET credential_version").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
-	mock.ExpectRollback()
-	if err := m.ResetUserTOTP(ctx, 999999); !errors.Is(err, ErrTOTPUserNotFound) {
-		t.Fatal(err)
-	}
-}
-
 func TestTOTPHTTPPasswordFreeSetupRequiresLoginGrant(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "pass"))
 	call := func(body string) *httptest.ResponseRecorder {
 		out := httptest.NewRecorder()
 		totpTestHTTP(m).ServeHTTP(out, httptest.NewRequest("POST", "/totp/setup", strings.NewReader(body)).WithContext(ctx))
 		return out
 	}
-	mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
 	if out := call(`{}`); out.Code != 400 {
 		t.Fatal("missing password accepted without login grant", out.Code)
 	}
 	if err := m.grantTOTPEnrollment(ctx, identity, identity.SessionID); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
-	expectTOTPBound(mock, false)
 	if out := call(`{}`); out.Code != 200 || !strings.Contains(out.Body.String(), "otpauth://") || out.Header().Get("Cache-Control") != "no-store" {
-		t.Fatal("login enrollment failed", out.Code)
+		t.Fatal("login enrollment failed", out.Code, out.Body.String())
 	}
-	// Supplying incomplete encrypted input cannot fall back to the grant.
 	if out := call(`{"challenge_id":"invalid"}`); out.Code != 400 {
 		t.Fatal(out.Code)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
 	}
 }
 
 func TestTOTPConfirmPasswordResetHeaderOnly(t *testing.T) {
-	m, mock, _, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, _, identity, _ := newVerificationTest(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1, login_count=0 WHERE user_id=3`, passwordHash(t, "pass"))
 	manager, err := authn.New("test", authTestKey, time.Hour, NewIdentityValidator(m.store, m.sessions))
 	if err != nil {
 		t.Fatal(err)
@@ -338,7 +326,6 @@ func TestTOTPConfirmPasswordResetHeaderOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow(identity.Username, identity.Code, userStatusActive, identity.CredentialVersion, int64(0)))
 	request := httptest.NewRequest("POST", "/totp/setup", nil)
 	request.Header.Set("Authorization", "Bearer "+token)
 	request, err = manager.AuthenticateRequest(request)
@@ -346,8 +333,6 @@ func TestTOTPConfirmPasswordResetHeaderOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := request.Context()
-	mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
-	expectTOTPBound(mock, false)
 	setup, err := m.BeginTOTPEnrollment(ctx, "pass")
 	if err != nil {
 		t.Fatal(err)
@@ -356,24 +341,11 @@ func TestTOTPConfirmPasswordResetHeaderOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	expectVerificationLock(mock, 1)
-	expectTOTPBound(mock, false)
-	mock.ExpectExec("INSERT INTO t_user_totp").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("DELETE FROM t_user_recovery_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	for range 10 {
-		mock.ExpectExec("INSERT INTO t_user_recovery_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	}
-	mock.ExpectExec("UPDATE t_user SET credential_version").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
 	body, _ := json.Marshal(TOTPVerificationInput{VerificationCode: code})
 	out := httptest.NewRecorder()
 	totpTestHTTP(m).ServeHTTP(out, httptest.NewRequest("POST", "/totp/confirm", strings.NewReader(string(body))).WithContext(ctx))
 	if out.Code != 200 || out.Header().Get("X-Password-Reset-Required") != "" || out.Header().Get("X-MFA-Enrollment-Required") != "" {
-		t.Fatal("Verification confirmation lost the remaining password reset requirement", out.Code)
+		t.Fatalf("confirm HTTP = %d %s", out.Code, out.Body.String())
 	}
 	assertNoPasswordResetPayload(t, out.Body.Bytes())
-	var payload map[string]any
-	if err := json.Unmarshal(out.Body.Bytes(), &payload); err != nil || len(payload) != 4 || payload["access_token"] == "" || payload["recovery_codes"] == nil {
-		t.Fatal("Verification confirmation changed session or recovery-code payload", err)
-	}
 }

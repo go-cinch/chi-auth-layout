@@ -7,6 +7,7 @@ import (
 )
 
 func TestCatalogHTTPPathsFollowConfiguredMount(t *testing.T) {
+	t.Parallel()
 	const raw = `{"schema_version":2,"default_locale":"en-US","scopes":["admin"],"locales":[{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{}},"resource_catalog":{"resources":{"admin:session:access":{"kind":"resource","operations":{"read":{"entry_keys":[],"button_keys":["admin:session:access:info"]}}}},"buttons":{"admin:session:access:info":{"btn":[],"http":[{"method":"GET","path":"/auth/info"},{"method":"GET","path":"/user"}],"grpc":["/auth.v1.Auth/Info"]}}}}`
 	for _, prefix := range []string{"", "/auth", "/identity/v2"} {
 		t.Run(prefix, func(t *testing.T) {
@@ -33,6 +34,7 @@ func TestCatalogHTTPPathsFollowConfiguredMount(t *testing.T) {
 }
 
 func TestCanonicalHTTPPathsPreserveCatalogExtensions(t *testing.T) {
+	t.Parallel()
 	m := New(map[string]string{"/auth/info": "/info"})
 	input := []byte(`{"extension":123,"resource_catalog":{"extension":{"keep":true},"buttons":{"feature":{"extension":"keep","http":[{"method":"GET","path":"/info","extension":"keep"}],"grpc":["/auth.v1.Auth/Info"]}}}}`)
 	canonical, err := m.CanonicalCatalog(input)

@@ -8,12 +8,32 @@ import (
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/reflection"
+	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/modules"
 )
 
-func NewServer(cfg *config.Config, mounted ...modules.GRPCModule) (*grpc.Server, error) {
-	server := grpc.NewServer(grpc.ChainUnaryInterceptor(Unary(cfg)), grpc.ChainStreamInterceptor(Stream(cfg)))
+func NewServer(cfg *config.Config, authenticator *authn.Manager, authorizer modules.GRPCPermissionAuthorizer, mounted ...modules.GRPCModule) (*grpc.Server, error) {
+	if cfg == nil {
+		return nil, errors.New("grpc config is required")
+	}
+	if len(mounted) > 0 {
+		if authenticator == nil {
+			return nil, errors.New("grpc authenticator is required")
+		}
+		if cfg.Auth.Authorization.Enabled && authorizer == nil {
+			return nil, errors.New("grpc authorizer is required")
+		}
+		if grpcSecurityPolicyRequired(cfg) {
+			if _, ok := authorizer.(modules.GRPCSecurityPolicy); !ok {
+				return nil, errors.New("grpc security policy is required")
+			}
+		}
+	}
+	server := grpc.NewServer(
+		grpc.ChainUnaryInterceptor(Unary(cfg, authenticator, authorizer)),
+		grpc.ChainStreamInterceptor(Stream(cfg, authenticator, authorizer)),
+	)
 	for _, module := range mounted {
 		if module == nil {
 			return nil, errors.New("grpc module is required")
@@ -30,6 +50,13 @@ func NewServer(cfg *config.Config, mounted ...modules.GRPCModule) (*grpc.Server,
 		reflection.Register(server)
 	}
 	return server, nil
+}
+
+func grpcSecurityPolicyRequired(cfg *config.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	return cfg.Auth.TOTP.Enabled || (cfg.Email.Enabled && cfg.Auth.Email.RequireBinding)
 }
 
 func Shutdown(ctx context.Context, server *grpc.Server) error {

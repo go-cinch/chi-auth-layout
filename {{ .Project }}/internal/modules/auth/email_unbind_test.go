@@ -8,45 +8,53 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestUnlinkProofUsesAccountHistory(t *testing.T) {
+	t.Parallel()
 	const address = "owner@example.test"
+	m, store, ctx, identity, _ := newVerificationTest(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "pw"))
+
 	for _, tc := range []struct {
-		name, method, address, password, code string
-		want                                  error
+		name, address, password, code string
+		totpBound, everBound          bool
+		want                          error
 	}{
-		{"already unbound", "password", "", "pw", "", ErrUnlinkInvalid},
-		{"factor required", "verification", address, "pw", "", ErrVerificationInvalid},
-		{"previous factor", "enroll", address, "pw", "", ErrUnlinkFactor},
-		{"password required", "password", address, "", "123456", ErrIncorrectPassword},
-		{"wrong password", "password", address, "wrong", "", ErrIncorrectPassword},
-		{"correct password", "password", address, "pw", "", nil},
+		{"already unbound", "", "pw", "", false, false, ErrUnlinkInvalid},
+		{"factor required", address, "pw", "", true, true, ErrVerificationInvalid},
+		{"previous factor", address, "pw", "", false, true, ErrUnlinkFactor},
+		{"password required", address, "", "123456", false, false, ErrIncorrectPassword},
+		{"wrong password", address, "wrong", "", false, false, ErrIncorrectPassword},
+		{"correct password", address, "pw", "", false, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock, ctx, identity, _ := newVerificationTest(t)
-			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT COALESCE").WithArgs(identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(tc.address, tc.method))
-			if tc.address != "" && tc.method == "password" && tc.password != "" {
-				mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pw")))
-			}
-			if tc.want != nil {
-				mock.ExpectRollback()
+			setUserEmail(t, store, 3, tc.address, tc.address != "")
+			if tc.totpBound {
+				secret, err := newTOTPSecret()
+				if err != nil {
+					t.Fatal(err)
+				}
+				setUserTOTP(t, store, m, 3, secret, true, -1)
 			} else {
-				mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				mock.ExpectCommit()
+				setUserTOTP(t, store, m, 3, "", false, -1)
 			}
+			dbtest.Exec(t, store, `UPDATE t_user_security SET totp_ever_bound=$1, password_change_fail_count=0 WHERE user_id=3`, tc.everBound)
+			_ = m.passwordGuard.Clear(ctx, 3)
+
 			err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: tc.password, VerificationCode: tc.code})
 			if !errors.Is(err, tc.want) {
-				t.Fatal(err)
+				t.Fatalf("got %v, want %v", err, tc.want)
 			}
 		})
 	}
 }
 
 func TestUnlinkLinkStateAndNotification(t *testing.T) {
+	t.Parallel()
+	m, store, ctx, _, _ := newVerificationTest(t)
+	attachTestEmail(t, m)
 	for _, tc := range []struct {
 		name                           string
 		offset                         time.Duration
@@ -62,38 +70,43 @@ func TestUnlinkLinkStateAndNotification(t *testing.T) {
 		{"smtp pending", time.Minute, 1, false, false, false, ErrEmailUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock, ctx, _, _ := newVerificationTest(t)
-			attachTestEmail(t, m)
+			setUserEmail(t, store, 3, "owner@example.test", true)
+			dbtest.Exec(t, store, `UPDATE t_user_security SET credential_version=1, frozen_until=NULL WHERE user_id=3`)
 			id, err := randomSessionValue()
 			if err != nil {
 				t.Fatal(err)
 			}
 			token := id + "." + m.emailCodes.digest("unlink-link", id)
-			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT u.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "version", "email"}).AddRow(3, int64(1), "owner@example.test"))
-			mock.ExpectQuery("SELECT recipient,credential_version").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "version", "expires", "delivered", "consumed", "confirmed"}).AddRow("owner@example.test", tc.version, time.Now().Add(tc.offset).UnixMilli(), tc.delivered, tc.consumed, tc.confirmed))
-			if tc.want != nil {
-				mock.ExpectRollback()
-			} else {
-				if !tc.confirmed {
-					for _, query := range []string{"UPDATE t_user SET email=NULL", "UPDATE t_auth_email_code SET consumed=TRUE", "UPDATE t_auth_email_code SET unlink_confirmed", "INSERT INTO t_auth_email_code"} {
-						mock.ExpectExec(query).WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-						if query == "INSERT INTO t_auth_email_code" {
-							expectEmailSeal(mock)
-						}
-					}
-				}
-				mock.ExpectCommit()
+			now := time.Now().UnixMilli()
+			exp := now + tc.offset.Milliseconds()
+			created := min(now-1000, exp-1000)
+			var cid int64
+			if err := store.DB.QueryRow(t.Context(), `
+				INSERT INTO t_auth_email_challenge (created_at, verification_id, browser_uuid, purpose, identifier, recipient, user_id, credential_version, code_hash, consumed, unlink_confirmed, expired_at)
+				VALUES ($1, $2, $3, $4, 'owner@example.test', 'owner@example.test', 3, $5, $6, $7, $8, $9)
+				RETURNING id
+			`, created, id, emailTestUUID, emailPurposeUnlink, tc.version, m.emailCodes.mac(id, "123456"), tc.consumed, tc.confirmed, exp).Scan(&cid); err != nil {
+				t.Fatal(err)
 			}
+			outboxStatus := emailOutboxStatusPending
+			if tc.delivered {
+				outboxStatus = emailOutboxStatusDelivered
+			}
+			dbtest.Exec(t, store, `
+				INSERT INTO t_auth_email_outbox (created_at, ticket_id, user_id, challenge_id, expired_at, credential_version, purpose, status, recipient, delivery_account, delivery_language, delivery_mac)
+				VALUES ($1, $2, 3, $3, $4, $5, $6, $7, 'owner@example.test', 'readonly', 'en-US', $8)
+			`, created, id, cid, exp, tc.version, emailPurposeUnlink, outboxStatus, m.emailCodes.mac(id, "123456"))
+
 			r, err := m.confirmUnlinkToken(ctx, token)
 			if !errors.Is(err, tc.want) || r.AlreadyConfirmed != tc.confirmed {
-				t.Fatal(r, err)
+				t.Fatalf("r=%+v err=%v want=%v", r, err, tc.want)
 			}
 		})
 	}
 }
 
 func TestUnlinkPublicAndCredentialBoundaries(t *testing.T) {
+	t.Parallel()
 	m, _, ctx, _, _ := newVerificationTest(t)
 	attachTestEmail(t, m)
 	for _, input := range []any{map[string]string{"token": "invalid"}, map[string]string{"password": "pw"}} {
@@ -124,66 +137,35 @@ func TestUnlinkPublicAndCredentialBoundaries(t *testing.T) {
 }
 
 func TestProfileUnlinkStatusAndRequest(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, _, _ := newVerificationTest(t)
 	sender := attachTestEmail(t, m)
 	m.emailCodes.config.UnlinkURL = "https://pc.example.test/#/auth/unbind-email"
 	const address = "owner@example.test"
-	path := "/email/unbind/status?browser_uuid=" + emailTestUUID
-	row := func(email, method string) {
-		mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(email, method))
+	path := "/status?purpose=email_unbind&f=email_code,methods&browser_uuid=" + emailTestUUID
+
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
 	}
-	row(address, "verification")
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(123))
-	mock.ExpectQuery("SELECT verification_id,expired_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "expired_at"}).AddRow("public-ticket-id", 456))
-	r := emailHTTP(t, m, ctx, "GET", path, nil)
-	var state EmailUnlinkStatus
-	if err := json.Unmarshal(r.Body.Bytes(), &state); err != nil || r.Code != 200 || !state.Bound || !state.CanSend || state.Fallback != "verification" || state.VerificationID != "public-ticket-id" {
-		t.Fatal(state, r.Code, err)
-	}
-	row("", "password")
-	r = emailHTTP(t, m, ctx, "GET", path, nil)
-	state = EmailUnlinkStatus{}
-	if err := json.Unmarshal(r.Body.Bytes(), &state); err != nil || r.Code != 200 || state.Bound || state.VerificationID != "" {
-		t.Fatal(state, r.Code, err)
-	}
-	sender.disabled = true
-	row(address, "password")
+	setUserTOTP(t, store, m, 3, secret, true, -1)
+	setUserEmail(t, store, 3, address, true)
 	req := EmailUnlinkRequest{BrowserUUID: emailTestUUID}
-	if r = emailHTTP(t, m, ctx, "POST", "/email/unbind/request", req); r.Code != 503 {
+
+	sender.disabled = true
+	if r := emailHTTP(t, m, ctx, "POST", "/email/unbind/request", req); r.Code != 503 {
 		t.Fatal(r.Code)
 	}
 	sender.disabled = false
-	if r = emailHTTP(t, m, ctx, "POST", "/email/unbind/request", map[string]string{"browser_uuid": emailTestUUID, "email": "other@example.test"}); r.Code != 400 {
+	if r := emailHTTP(t, m, ctx, "POST", "/email/unbind/request", map[string]string{"browser_uuid": emailTestUUID, "email": "other@example.test"}); r.Code != 400 {
 		t.Fatal(r.Code)
 	}
-	row("", "verification")
-	if r = emailHTTP(t, m, ctx, "POST", "/email/unbind/request", req); r.Code != 409 {
-		t.Fatal(r.Code)
-	}
-	row(address, "password")
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT email FROM t_user").WithArgs(identity.UserID, identity.CredentialVersion, address, userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(address))
-	for range 3 {
-		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	}
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(0))
-	for range 3 {
-		mock.ExpectExec("INSERT INTO t_auth_email_cooldown").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	}
-	for _, q := range []string{"UPDATE t_auth_email_code", "INSERT INTO t_auth_email_code"} {
-		mock.ExpectExec(q).WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-		if q == "INSERT INTO t_auth_email_code" {
-			expectEmailSeal(mock)
-		}
-	}
-	mock.ExpectCommit()
-	r = emailHTTP(t, m, ctx, "POST", "/email/unbind/request", req)
+
+	r := emailHTTP(t, m, ctx, "POST", "/email/unbind/request", req)
 	var issued EmailCodeStatus
 	if err := json.Unmarshal(r.Body.Bytes(), &issued); err != nil || r.Code != 200 || !validSessionID(issued.VerificationID) {
-		t.Fatal(err, r.Code)
+		t.Fatal(err, r.Code, r.Body.String())
 	}
-	m.emailCodes.config.Templates = testEmailTemplateIDs()
-	m.emailCodes.SetEmailTemplates(testEmailTemplates{})
 	_, body, _, err := m.emailCodes.deliveryMessage(t.Context(), issued.VerificationID, emailAttempt{purpose: "unlink", account: "tester"})
 	if err != nil {
 		t.Fatal(err)
@@ -191,10 +173,28 @@ func TestProfileUnlinkStatusAndRequest(t *testing.T) {
 	if !strings.Contains(body, "/#/auth/unbind-email#token="+issued.VerificationID+".") || strings.Contains(r.Body.String(), m.emailCodes.digest("unlink-link", issued.VerificationID)) {
 		t.Fatal("incorrect link or exposed email proof")
 	}
+
+	r = emailHTTP(t, m, ctx, "GET", path, nil)
+	var state StatusResult
+	if err := json.Unmarshal(r.Body.Bytes(), &state); err != nil || r.Code != 200 || state.Methods == nil || !state.Methods.Email || state.Methods.Fallback != "verification" || state.EmailCode == nil || state.EmailCode.VerificationID != issued.VerificationID {
+		t.Fatal(state, r.Code, err)
+	}
+
+	// Unbound user gets completed=true on status and 409 on request.
+	setUserEmail(t, store, 3, "", false)
+	r = emailHTTP(t, m, ctx, "GET", path, nil)
+	state = StatusResult{}
+	if err := json.Unmarshal(r.Body.Bytes(), &state); err != nil || r.Code != 200 || state.Methods == nil || state.Methods.Email || state.EmailCode == nil || !state.EmailCode.Completed || state.EmailCode.VerificationID != "" {
+		t.Fatal(state, r.Code, err)
+	}
+	if r = emailHTTP(t, m, ctx, "POST", "/email/unbind/request", req); r.Code != 409 {
+		t.Fatal(r.Code)
+	}
 }
 
 func TestUnlinkTOTPHeaderTransport(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, _, _ := newVerificationTest(t)
 	const address = "owner@example.test"
 	const path = "/email/unbind"
 	body := map[string]string{}
@@ -228,30 +228,25 @@ func TestUnlinkTOTPHeaderTransport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, used := range []bool{false, true} {
-		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(address, "verification"))
-		if used {
-			expectTOTPFactor(t, m, mock, secret, step)
-			mock.ExpectRollback()
-		} else {
-			expectTOTPFactor(t, m, mock, secret, -1)
-			mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(step, pgxmock.AnyArg(), int64(3)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			mock.ExpectCommit()
-		}
-		r := emailHTTP(t, m, ctx, "POST", path, body, code)
-		if !used && r.Code != 200 || used && r.Code != 400 {
-			t.Fatal(used, r.Code)
-		}
+	setUserTOTP(t, store, m, 3, secret, true, -1)
+	setUserEmail(t, store, 3, address, true)
+	if r := emailHTTP(t, m, ctx, "POST", path, body, code); r.Code != 200 {
+		t.Fatal("initial TOTP unlink failed:", r.Code, r.Body.String())
+	}
+	// Replay same TOTP step after re-binding email must fail.
+	setUserEmail(t, store, 3, address, true)
+	if r := emailHTTP(t, m, ctx, "POST", path, body, code); r.Code != 400 {
+		t.Fatal("replayed TOTP step accepted:", r.Code)
 	}
 }
 
 func TestUnlinkPasswordChallengeTransport(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, _, _ := newVerificationTest(t)
 	attachTestEmail(t, m)
 	const address = "owner@example.test"
+	setUserEmail(t, store, 3, address, true)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "pw"))
 	challenge, err := m.credentials.challenge(ctx, unlinkCredentialType, 3)
 	if err != nil {
 		t.Fatal(err)
@@ -271,18 +266,194 @@ func TestUnlinkPasswordChallengeTransport(t *testing.T) {
 		t.Fatalf("address in password credential: %d", status)
 	}
 	delete(payload, "email")
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email", "fallback"}).AddRow(address, "password"))
-	mock.ExpectQuery("SELECT password FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pw")))
-	mock.ExpectExec("UPDATE t_user SET email=NULL").WithArgs(identity.UserID, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("UPDATE t_auth_email_code SET consumed=TRUE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(pgxmock.AnyArg(), identity.UserID, address, identity.CredentialVersion, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectEmailSeal(mock)
-	mock.ExpectCommit()
 	if status := send(); status != 200 {
 		t.Fatal(status)
 	}
 	if status := send(); status != 400 {
 		t.Fatalf("reused password challenge: %d", status)
 	}
+}
+
+func TestUnlinkFrozenEnforcedWithoutRecoveryConfig(t *testing.T) {
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
+	sender := attachTestEmail(t, m)
+	sender.disabled = true
+	m.emailCodes.config.UnlinkURL = "https://pc.example.test/auth/unbind-email"
+	setUserEmail(t, store, 3, "owner@example.test", true)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET frozen_until=$1 WHERE user_id=3`, time.Now().Add(time.Hour).UnixMilli())
+
+	if err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: "pw"}); !errors.Is(err, ErrEmailChangeFrozen) {
+		t.Fatalf("verifyUnlinkProof frozen err = %v", err)
+	}
+
+	sender.disabled = false
+	r := emailHTTP(t, m, ctx, "POST", "/email/unbind/request", EmailUnlinkRequest{BrowserUUID: emailTestUUID})
+	if r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "AUTH_EMAIL_CHANGE_FROZEN") {
+		t.Fatalf("requestUnlink frozen = %d %s", r.Code, r.Body.String())
+	}
+
+	sender.disabled = true
+	id, err := randomSessionValue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := id + "." + m.emailCodes.digest("unlink-link", id)
+	now := time.Now().UnixMilli()
+	var cid int64
+	if err := store.DB.QueryRow(t.Context(), `
+		INSERT INTO t_auth_email_challenge (created_at, verification_id, browser_uuid, purpose, identifier, recipient, user_id, credential_version, code_hash, expired_at)
+		VALUES ($1, $2, $3, $4, 'owner@example.test', 'owner@example.test', 3, 1, $5, $6)
+		RETURNING id
+	`, now-1000, id, emailTestUUID, emailPurposeUnlink, m.emailCodes.mac(id, "123456"), now+60000).Scan(&cid); err != nil {
+		t.Fatal(err)
+	}
+	dbtest.Exec(t, store, `
+		INSERT INTO t_auth_email_outbox (created_at, ticket_id, user_id, challenge_id, expired_at, credential_version, purpose, status, recipient, delivery_account, delivery_language, delivery_mac)
+		VALUES ($1, $2, 3, $3, $4, 1, $5, $6, 'owner@example.test', 'readonly', 'en-US', $7)
+	`, now-1000, id, cid, now+60000, emailPurposeUnlink, emailOutboxStatusDelivered, m.emailCodes.mac(id, "123456"))
+
+	if _, err := m.confirmUnlinkToken(ctx, token); !errors.Is(err, ErrEmailChangeFrozen) {
+		t.Fatalf("confirmUnlinkToken frozen err = %v", err)
+	}
+}
+
+func TestInspectEmailUnlinkStatesAndHTTP(t *testing.T) {
+	t.Parallel()
+	m, _, store := newAuthTestModule(t)
+	attachTestEmail(t, m)
+
+	res, err := m.InspectEmailUnlink(t.Context(), "invalid-token")
+	if err != nil || res.Status != "invalid" {
+		t.Fatalf("malformed token = %#v, %v", res, err)
+	}
+
+	id, err := randomSessionValue()
+	if err != nil {
+		t.Fatal(err)
+	}
+	token := id + "." + m.emailCodes.digest("unlink-link", id)
+
+	res, err = m.InspectEmailUnlink(t.Context(), token)
+	if err != nil || res.Status != "invalid" {
+		t.Fatalf("missing row = %#v, %v", res, err)
+	}
+
+	now := time.Now().UnixMilli()
+	setUserEmail(t, store, 3, "alice@example.test", true)
+	dbtest.Exec(t, store, `UPDATE t_user SET metadata='{"language":"zh-CN","ui_preferences":{"vben_pc":{"theme":{"mode":"light"}}}}'::jsonb WHERE id=3`)
+	var cid int64
+	if err := store.DB.QueryRow(t.Context(), `
+		INSERT INTO t_auth_email_challenge (created_at, verification_id, browser_uuid, purpose, identifier, recipient, user_id, credential_version, code_hash, expired_at)
+		VALUES ($1, $2, $3, $4, 'alice@example.test', 'alice@example.test', 3, 1, $5, $6)
+		RETURNING id
+	`, now-1000, id, emailTestUUID, emailPurposeUnlink, m.emailCodes.mac(id, "123456"), now+60000).Scan(&cid); err != nil {
+		t.Fatal(err)
+	}
+	dbtest.Exec(t, store, `
+		INSERT INTO t_auth_email_outbox (created_at, ticket_id, user_id, challenge_id, expired_at, credential_version, purpose, status, recipient, delivery_account, delivery_language, delivery_mac)
+		VALUES ($1, $2, 3, $3, $4, 1, $5, $6, 'alice@example.test', 'readonly', 'zh-CN', $7)
+	`, now-1000, id, cid, now+60000, emailPurposeUnlink, emailOutboxStatusDelivered, m.emailCodes.mac(id, "123456"))
+
+	// Active record via HTTP endpoint.
+	httpRes := emailHTTP(t, m, t.Context(), http.MethodPost, "/pub/email/unbind/inspect?ui=vben_pc", EmailUnlinkConfirmation{Token: token})
+	if httpRes.Code != http.StatusOK {
+		t.Fatalf("inspect HTTP = %d %s", httpRes.Code, httpRes.Body.String())
+	}
+	var out EmailUnlinkInspectResult
+	if err := json.Unmarshal(httpRes.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	themeMap, _ := out.UIPreferences["vben_pc"]["theme"].(map[string]any)
+	if out.Status != "active" || out.Account != "readonly" || out.Email != "alice@example.test" || out.Language != "zh-CN" || themeMap["mode"] != "light" {
+		t.Fatalf("unexpected active inspect = %#v", out)
+	}
+
+	// Undelivered record -> ErrEmailUnavailable.
+	dbtest.Exec(t, store, `UPDATE t_auth_email_outbox SET status=$1 WHERE ticket_id=$2`, emailOutboxStatusPending, id)
+	if _, err := m.InspectEmailUnlink(t.Context(), token); !errors.Is(err, ErrEmailUnavailable) {
+		t.Fatalf("undelivered inspect err = %v", err)
+	}
+	dbtest.Exec(t, store, `UPDATE t_auth_email_outbox SET status=$1 WHERE ticket_id=$2`, emailOutboxStatusDelivered, id)
+
+	// Already confirmed -> used, without leaking PII.
+	dbtest.Exec(t, store, `UPDATE t_auth_email_challenge SET consumed=TRUE, unlink_confirmed=TRUE WHERE id=$1`, cid)
+	res, err = m.InspectEmailUnlink(t.Context(), token, "vben_pc")
+	if err != nil || res.Status != "used" || res.Account != "" || res.Email != "" || res.Language != "" || len(res.UIPreferences) != 0 {
+		t.Fatalf("used inspect = %#v, %v", res, err)
+	}
+
+	// Expired record -> expired, without leaking PII.
+	dbtest.Exec(t, store, `UPDATE t_auth_email_challenge SET consumed=FALSE, unlink_confirmed=FALSE, created_at=$1, expired_at=$2 WHERE id=$3`, now-5000, now-1000, cid)
+	res, err = m.InspectEmailUnlink(t.Context(), token)
+	if err != nil || res.Status != "expired" || res.Account != "" || res.Email != "" {
+		t.Fatalf("expired inspect = %#v, %v", res, err)
+	}
+
+	// HTTP input validation: invalid ui query and invalid JSON body -> 400.
+	if r := emailHTTP(t, m, t.Context(), http.MethodPost, "/pub/email/unbind/inspect?ui=unknown", EmailUnlinkConfirmation{Token: token}); r.Code != http.StatusBadRequest {
+		t.Fatalf("bad ui query = %d", r.Code)
+	}
+	if r := emailHTTP(t, m, t.Context(), http.MethodPost, "/pub/email/unbind/inspect", "{"); r.Code != http.StatusBadRequest {
+		t.Fatalf("bad body = %d", r.Code)
+	}
+}
+
+func TestUnlinkPasswordGuardPersistenceAndNilSafety(t *testing.T) {
+	t.Parallel()
+	const address = "owner@example.test"
+	m, store, ctx, identity, _ := newVerificationTest(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "pw"))
+
+	t.Run("persisted lock blocks unlink even when counter is zero", func(t *testing.T) {
+		setUserEmail(t, store, 3, address, true)
+		dbtest.Exec(t, store, `UPDATE t_user_security SET password_change_fail_count=$1 WHERE user_id=3`, m.passwordGuard.LockThreshold())
+		if err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: "pw"}); !errors.Is(err, ErrUnlinkThrottled) {
+			t.Fatalf("persisted lock err = %v, want ErrUnlinkThrottled", err)
+		}
+	})
+
+	t.Run("reaching threshold persists lock outside rolled-back tx", func(t *testing.T) {
+		setUserEmail(t, store, 3, address, true)
+		dbtest.Exec(t, store, `UPDATE t_user_security SET password_change_fail_count=0 WHERE user_id=3`)
+		_ = m.passwordGuard.Clear(ctx, identity.UserID)
+		threshold := m.passwordGuard.LockThreshold()
+		for range threshold - 1 {
+			if _, err := m.passwordGuard.RecordFailure(ctx, identity.UserID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: "wrong"}); !errors.Is(err, ErrUnlinkThrottled) {
+			t.Fatalf("threshold lock err = %v, want ErrUnlinkThrottled", err)
+		}
+		if count, err := m.passwordGuard.FailureCount(ctx, identity.UserID); err != nil || count != 0 {
+			t.Fatalf("expected short-lived counter cleared after persisting lock, got %d err=%v", count, err)
+		}
+	})
+
+	t.Run("successful unlink clears accumulated password failures", func(t *testing.T) {
+		setUserEmail(t, store, 3, address, true)
+		dbtest.Exec(t, store, `UPDATE t_user_security SET password_change_fail_count=0 WHERE user_id=3`)
+		if _, err := m.passwordGuard.RecordFailure(ctx, identity.UserID); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: "pw"}); err != nil {
+			t.Fatalf("valid password unlink err = %v", err)
+		}
+		if count, err := m.passwordGuard.FailureCount(ctx, identity.UserID); err != nil || count != 0 {
+			t.Fatalf("expected password failures cleared after unlink, got %d err=%v", count, err)
+		}
+	})
+
+	t.Run("nil passwordGuard does not panic", func(t *testing.T) {
+		setUserEmail(t, store, 3, address, true)
+		dbtest.Exec(t, store, `UPDATE t_user_security SET password_change_fail_count=0 WHERE user_id=3`)
+		m.passwordGuard = nil
+		if err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: "wrong"}); !errors.Is(err, ErrIncorrectPassword) {
+			t.Fatalf("nil guard wrong password err = %v, want ErrIncorrectPassword", err)
+		}
+		if err := m.verifyUnlinkProof(ctx, identity, EmailUnlinkProof{Password: "pw"}); err != nil {
+			t.Fatalf("nil guard valid password err = %v", err)
+		}
+	})
 }

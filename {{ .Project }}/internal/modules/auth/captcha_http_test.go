@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func validSliderProof(t *testing.T, slider *SliderCaptcha, purpose, username string) string {
@@ -35,6 +35,7 @@ func validSliderProof(t *testing.T, slider *SliderCaptcha, purpose, username str
 }
 
 func TestPublicChallengeHTTP(t *testing.T) {
+	t.Parallel()
 	m, _, _, _, request := newAuthHTTPTest(t)
 
 	request(http.MethodPost, "/pub/challenge", `{`, "", http.StatusBadRequest)
@@ -68,6 +69,7 @@ func TestPublicChallengeHTTP(t *testing.T) {
 }
 
 func TestSliderCaptchaHTTP(t *testing.T) {
+	t.Parallel()
 	_, _, _, _, request := newAuthHTTPTest(t)
 
 	request(http.MethodPost, "/pub/slider/challenge", `{`, "", http.StatusBadRequest)
@@ -107,16 +109,16 @@ func TestSliderCaptchaHTTP(t *testing.T) {
 }
 
 func TestPointCaptchaHTTP(t *testing.T) {
-	m, authenticator, mock, _, request := newAuthHTTPTest(t)
+	t.Parallel()
+	m, authenticator, store, _, request := newAuthHTTPTest(t)
 
 	request(http.MethodPost, "/pub/captcha/verify", `{`, "", http.StatusBadRequest)
 
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=4 WHERE user_id=3`)
 	loginBody, err := json.Marshal(encryptedLoginInputWithProof(t, m.credentials, "readonly", "wrong", validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")))
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive, 4))
-	mock.ExpectQuery("UPDATE t_user SET wrong").WithArgs(pgxmock.AnyArg(), int64(3)).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(5)))
 	captchaRecorder := request(http.MethodPost, "/pub/login", string(loginBody), "", http.StatusUnauthorized)
 	var captchaFailure LoginFailureResponse
 	if err := json.Unmarshal(captchaRecorder.Body.Bytes(), &captchaFailure); err != nil || !captchaFailure.CaptchaRequired || captchaFailure.Captcha == nil || captchaFailure.Captcha.CaptchaID == "" {

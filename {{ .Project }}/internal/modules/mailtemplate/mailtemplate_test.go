@@ -2,68 +2,95 @@ package mailtemplate
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/common/i18n"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
-func testModule(t *testing.T) (*Module, pgxmock.PgxPoolIface) {
+func testModule(t *testing.T) (*Module, *db.Store) {
 	t.Helper()
-	mock, err := pgxmock.NewPool()
+	store := dbtest.Open(t)
+	dbtest.SeedParticipants(t, store)
+	limits, err := pagination.New(100, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
-	limits, _ := pagination.New(100, 100)
-	return New(&db.Store{DB: mock}, limits), mock
+	return New(store, limits), store
+}
+
+func rawTestModule(t *testing.T) *Module {
+	t.Helper()
+	limits, err := pagination.New(100, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(dbtest.OpenRaw(t), limits)
+}
+
+func sampleNames() Names {
+	return Names{"zh-CN": "测试模板", "en-US": "Test"}
 }
 
 func sampleContent() Content {
-	return Content{"zh-CN": {Subject: "验证码", HTML: "<p>\x7b\x7bcode\x7d\x7d</p>", Text: "code", PreviewValues: map[string]string{"code": "123456"}}, "en-US": {Subject: "Code", HTML: "<p>\x7b\x7bcode\x7d\x7d</p>", Text: "Code", PreviewValues: map[string]string{}}}
-}
-
-func recordRow(content bool, revision, version int64, draft bool, templateIDs ...string) *pgxmock.Rows {
-	templateID := "notice.test"
-	if len(templateIDs) > 0 {
-		templateID = templateIDs[0]
+	return Content{
+		"zh-CN": {Subject: "验证码", HTML: "<p>\x7b\x7bcode\x7d\x7d</p>", Text: "code", PreviewValues: map[string]string{"code": "123456"}},
+		"en-US": {Subject: "Code", HTML: "<p>\x7b\x7bcode\x7d\x7d</p>", Text: "Code", PreviewValues: map[string]string{}},
 	}
-	columns := strings.Split(strings.ReplaceAll(recordColumns, " ", ""), ",")
-	if content {
-		columns = append(columns, "content")
-	}
-	rows := pgxmock.NewRows(columns)
-	if content {
-		raw, _ := json.Marshal(sampleContent())
-		return rows.AddRow(1, 100, 200, templateID, "Test", "notification", revision, version, draft, raw)
-	}
-	return rows.AddRow(1, 100, 200, templateID, "Test", "notification", revision, version, draft)
 }
 
 func TestParametersAndValidation(t *testing.T) {
+	t.Parallel()
 	if got := Parameters("\x7b\x7b code \x7d\x7d \x7b\x7bcode\x7d\x7d \x7b\x7baccount\x7d\x7d"); !reflect.DeepEqual(got, []string{"code", "account"}) {
 		t.Fatal(got)
 	}
-	if err := validate("Test", "verification", sampleContent(), true); err != nil {
+	defaultLocales := []string{"zh-CN", "en-US"}
+	if err := validate(sampleNames(), "verification", sampleContent(), defaultLocales, true); err != nil {
 		t.Fatal(err)
 	}
-	for _, category := range []string{"confirmation", "security", "notification"} {
+	for _, category := range []string{"verification", "confirmation", "security", "notification", "recovery"} {
 		if !validCategory(category) {
 			t.Fatal(category)
 		}
+		code, ok := categoryCode(category)
+		if !ok {
+			t.Fatalf("missing code for %s", category)
+		}
+		got, err := categoryName(code)
+		if err != nil || got != category {
+			t.Fatalf("roundtrip %s -> %d -> %q (%v)", category, code, got, err)
+		}
+	}
+	if _, err := categoryName(99); err == nil {
+		t.Fatal("unknown category code accepted")
+	}
+	var scanned string
+	for _, raw := range []any{int16(1), int32(2), int64(3), int(4)} {
+		if err := scanCategory(&scanned).Scan(raw); err != nil {
+			t.Fatalf("scan %T: %v", raw, err)
+		}
+	}
+	for _, bad := range []any{"invalid", int16(99)} {
+		if err := scanCategory(&scanned).Scan(bad); err == nil {
+			t.Fatalf("accepted invalid scan value %#v", bad)
+		}
+	}
+	if got := resolveName(Names{"fr-FR": "Bonjour", "de-DE": "Hallo"}, "ja-JP", "zh-CN", []string{"zh-CN", "en-US"}); got != "Hallo" {
+		t.Fatalf("sorted fallback = %q", got)
+	}
+	if got := resolveName(Names{"en-US": "English"}, "ja-JP", "zh-CN", []string{"zh-CN", "en-US"}); got != "English" {
+		t.Fatalf("enabled fallback = %q", got)
+	}
+	if got := resolveName(Names{}, "zh-CN", "zh-CN", []string{"zh-CN"}); got != "" {
+		t.Fatalf("empty fallback = %q", got)
 	}
 	for _, edit := range []func(Content){
 		func(c Content) { delete(c, "zh-CN") },
@@ -77,16 +104,30 @@ func TestParametersAndValidation(t *testing.T) {
 	} {
 		c := sampleContent()
 		edit(c)
-		if !errors.Is(validate("Test", "notification", c, true), ErrInvalid) {
+		if !errors.Is(validate(sampleNames(), "notification", c, defaultLocales, true), ErrInvalid) {
 			t.Fatal("accepted invalid content")
 		}
 	}
-	for _, name := range []string{"", strings.Repeat("中", 101)} {
-		if validate(name, "notification", sampleContent(), false) == nil {
-			t.Fatal(name)
+	for _, names := range []Names{
+		{},
+		{"zh-CN": "", "en-US": "   "},
+		{"zh-CN": strings.Repeat("中", 101), "en-US": "Ok"},
+		{"zh-CN": "a\nb", "en-US": "Ok"},
+		{"fr-FR": "Bonjour"},
+	} {
+		if validate(names, "notification", sampleContent(), defaultLocales, false) == nil {
+			t.Fatalf("accepted invalid names: %+v", names)
 		}
 	}
-	if validate("name", "unknown", sampleContent(), false) == nil {
+	// Draft allows filling only one enabled locale name; publish requires all enabled locales.
+	partialNames := Names{"zh-CN": "仅中文草稿", "en-US": ""}
+	if err := validate(partialNames, "notification", sampleContent(), defaultLocales, false); err != nil {
+		t.Fatalf("draft should accept single-locale name: %v", err)
+	}
+	if !errors.Is(validate(partialNames, "notification", sampleContent(), defaultLocales, true), ErrInvalid) {
+		t.Fatal("publish should reject missing locale name")
+	}
+	if validate(sampleNames(), "unknown", sampleContent(), defaultLocales, false) == nil {
 		t.Fatal("invalid category")
 	}
 	c := sampleContent()
@@ -94,33 +135,93 @@ func TestParametersAndValidation(t *testing.T) {
 	v.HTML = ""
 	v.Subject = ""
 	c["zh-CN"] = v
-	if err := validate("Draft", "notification", c, false); err != nil {
+	if err := validate(Names{"zh-CN": "草稿"}, "notification", c, defaultLocales, false); err != nil {
 		t.Fatal(err)
 	}
 }
 
+type stubLocales struct {
+	defaultLocale string
+	enabled       []string
+}
+
+func (s stubLocales) DefaultLocale() string    { return s.defaultLocale }
+func (s stubLocales) EnabledLocales() []string { return s.enabled }
+
+func TestDynamicLocaleValidation(t *testing.T) {
+	t.Parallel()
+	m, _ := testModule(t)
+	m.SetLocales(stubLocales{defaultLocale: "en-US", enabled: []string{"en-US", "ja-JP"}})
+	if m.defaultLocale() != "en-US" || !reflect.DeepEqual(m.enabledLocales(), []string{"en-US", "ja-JP"}) {
+		t.Fatalf("unexpected locales: %q %v", m.defaultLocale(), m.enabledLocales())
+	}
+	if _, err := m.Create(t.Context(), CreateInput{TemplateID: "notice.ja", Names: Names{"en-US": "JA"}, Category: "notification", Content: sampleContent()}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for mismatched locales, got %v", err)
+	}
+	jaNames := Names{"en-US": "JA", "ja-JP": "日本語通知"}
+	jaContent := Content{
+		"en-US": {Subject: "Code", HTML: "<p>\x7b\x7bcode\x7d\x7d</p>", Text: "Code"},
+		"ja-JP": {Subject: "コード", HTML: "<p>\x7b\x7bcode\x7d\x7d</p>", Text: "コード"},
+	}
+	r, err := m.Create(i18n.WithLocale(t.Context(), "ja-JP"), CreateInput{
+		TemplateID: "notice.ja",
+		Names:      jaNames,
+		Category:   "notification",
+		Content:    jaContent,
+	})
+	if err != nil || r.Content["ja-JP"].Subject != "コード" || r.Name != "日本語通知" || !r.HasDraft {
+		t.Fatalf("dynamic locale create: %+v %v", r, err)
+	}
+}
+
 func TestCreateGetAndList(t *testing.T) {
-	m, mock := testModule(t)
-	ctx := context.Background()
-	input := CreateInput{TemplateID: "notice.test", Name: " Test ", Category: "notification", Content: sampleContent()}
-	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_mail_template").WithArgs("notice.test", "Test", "notification", pgxmock.AnyArg()).WillReturnRows(recordRow(true, 1, 0, true))
-	mock.ExpectCommit()
-	if r, err := m.Create(ctx, input); err != nil || r.ID != 1 {
-		t.Fatalf("create: %+v %v", r, err)
+	t.Parallel()
+	m, store := testModule(t)
+	dbtest.Exec(t, store, `DELETE FROM t_mail_template`)
+	ctx := i18n.WithLocale(t.Context(), "en-US")
+
+	created, err := m.Create(ctx, CreateInput{
+		TemplateID: " notice.test ",
+		Names:      Names{"zh-CN": " 测试模板 ", "en-US": " Test "},
+		Category:   "notification",
+		Content:    sampleContent(),
+	})
+	if err != nil || created.ID <= 0 || created.TemplateID != "notice.test" || created.Name != "Test" || created.Names["zh-CN"] != "测试模板" || !created.HasDraft {
+		t.Fatalf("create: %+v %v", created, err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(int64(1)).WillReturnRows(recordRow(true, 1, 0, true))
-	if r, err := m.Get(ctx, 1); err != nil || r.Content["zh-CN"].Subject != "验证码" {
-		t.Fatalf("get: %+v %v", r, err)
+	if _, err := m.Create(ctx, CreateInput{TemplateID: "notice.test", Names: sampleNames(), Category: "notification", Content: sampleContent()}); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate create = %v, want ErrDuplicate", err)
 	}
-	mock.ExpectQuery("SELECT count").WithArgs("test", "").WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT id, created_at").WithArgs("test", "", int32(1), int64(0)).WillReturnRows(recordRow(false, 1, 0, true))
-	if page, err := m.List(ctx, ListInput{Q: "test"}); err != nil || page.T != 1 || len(page.Items) != 1 || page.Items[0].Content != nil {
+
+	got, err := m.Get(i18n.WithLocale(ctx, "zh-CN"), created.ID)
+	if err != nil || got.Content["zh-CN"].Subject != "验证码" || got.Name != "测试模板" {
+		t.Fatalf("get: %+v %v", got, err)
+	}
+	if _, err := m.Get(ctx, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing get = %v", err)
+	}
+
+	// Create a second template with wildcard characters in its name to verify escaping.
+	if _, err := m.Create(ctx, CreateInput{
+		TemplateID: "security.pct",
+		Names:      Names{"zh-CN": "安全100%_通知", "en-US": "Alert 100%_\\"},
+		Category:   "security",
+		Content:    sampleContent(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	page, err := m.List(ctx, ListInput{Q: "test", Category: "notification"})
+	if err != nil || page.T != 1 || len(page.Items) != 1 || page.Items[0].Content != nil || page.Items[0].Name != "Test" {
 		t.Fatalf("list: %+v %v", page, err)
 	}
+	escapedPage, err := m.List(ctx, ListInput{Q: "100%_\\"})
+	if err != nil || escapedPage.T != 1 || escapedPage.Items[0].TemplateID != "security.pct" {
+		t.Fatalf("escaped list: %+v %v", escapedPage, err)
+	}
 	out := int32(101)
-	if page, err := m.List(ctx, ListInput{P: &out}); err != nil || page.T != 0 {
-		t.Fatal(page, err)
+	if page, err := m.List(ctx, ListInput{P: &out}); err != nil || page.T != 0 || len(page.Items) != 0 {
+		t.Fatalf("out of range: %+v %v", page, err)
 	}
 	if _, err := m.List(ctx, ListInput{Category: "bad"}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
@@ -133,134 +234,143 @@ func TestCreateGetAndList(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	input.TemplateID = "INVALID"
-	if _, err := m.Create(ctx, input); !errors.Is(err, ErrInvalid) {
+	if _, err := m.Create(ctx, CreateInput{TemplateID: "INVALID", Names: sampleNames(), Category: "notification", Content: sampleContent()}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	input.TemplateID = "valid"
-	input.Name = ""
-	if _, err := m.Create(ctx, input); !errors.Is(err, ErrInvalid) {
+	if _, err := m.Create(ctx, CreateInput{TemplateID: "valid", Names: Names{}, Category: "notification", Content: sampleContent()}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
 }
 
-func TestDraftPublicationAndHistory(t *testing.T) {
-	m, mock := testModule(t)
-	ctx := context.Background()
-	name, category, content := "Next", "security", sampleContent()
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT .* FOR UPDATE").WithArgs(int64(1)).WillReturnRows(recordRow(true, 2, 1, false))
-	mock.ExpectQuery("UPDATE t_mail_template SET name").WithArgs(int64(1), name, category, pgxmock.AnyArg(), "notice.test").WillReturnRows(recordRow(true, 3, 1, true))
-	mock.ExpectCommit()
-	r, err := m.Update(ctx, 1, UpdateInput{Revision: 2, Name: &name, Category: &category, Content: &content})
-	if err != nil || r.Revision != 3 || r.PublishedVersion != 1 {
-		t.Fatal(r, err)
-	}
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT .* FOR UPDATE").WithArgs(int64(1)).WillReturnRows(recordRow(true, 3, 1, true))
-	mock.ExpectExec("INSERT INTO t_mail_template_version").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectQuery("UPDATE t_mail_template SET published_version").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 4, 2, false))
-	mock.ExpectCommit()
-	r, err = m.Publish(ctx, 1, PublishInput{Revision: 3})
-	if err != nil || r.PublishedVersion != 2 || r.HasDraft {
-		t.Fatal(r, err)
-	}
-	mock.ExpectQuery("SELECT EXISTS").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery("SELECT id,created_at,version").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "version", "name", "category", "published_by"}).AddRow(10, 200, 2, "Test", "notification", 0))
-	if versions, err := m.Versions(ctx, 1); err != nil || len(versions) != 1 {
-		t.Fatal(versions, err)
-	}
-	raw, _ := json.Marshal(content)
-	mock.ExpectQuery("SELECT id,created_at,version").WithArgs(int64(1), int64(2)).WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "version", "name", "category", "published_by", "content"}).AddRow(10, 200, 2, "Test", "notification", 0, raw))
-	if v, err := m.GetVersion(ctx, 1, 2); err != nil || v.Content == nil {
-		t.Fatal(v, err)
-	}
-	mock.ExpectBegin()
-	mock.ExpectExec("DELETE FROM t_mail_template").WithArgs(int64(1)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
-	if err := m.Delete(ctx, 1); err != nil {
-		t.Fatal(err)
-	}
-}
+func TestDraftPublicationHistoryAndDiscard(t *testing.T) {
+	t.Parallel()
+	m, _ := testModule(t)
+	ctx := t.Context()
 
-func TestConflictsRollbackAndDatabaseFailures(t *testing.T) {
-	m, mock := testModule(t)
-	ctx := context.Background()
-	name := "Changed"
-	for _, op := range []string{"update", "publish"} {
-		mock.ExpectBegin()
-		mock.ExpectQuery("SELECT .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 9, 1, true))
-		mock.ExpectRollback()
-		var err error
-		if op == "update" {
-			_, err = m.Update(ctx, 1, UpdateInput{Revision: 8, Name: &name})
-		} else {
-			_, err = m.Publish(ctx, 1, PublishInput{Revision: 8})
-		}
-		if !errors.Is(err, ErrConflict) {
-			t.Fatal(err)
-		}
-	}
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 9, 1, false))
-	mock.ExpectRollback()
-	if _, err := m.Publish(ctx, 1, PublishInput{Revision: 9}); !errors.Is(err, ErrConflict) {
+	created, err := m.Create(ctx, CreateInput{
+		TemplateID: "lifecycle.test",
+		Names:      sampleNames(),
+		Category:   "notification",
+		Content:    sampleContent(),
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_mail_template").WithArgs(anySQLArgs{}).WillReturnError(&pgconn.PgError{Code: "23505"})
-	mock.ExpectRollback()
-	if _, err := m.Create(ctx, CreateInput{TemplateID: "a", Name: "Name", Category: "notification", Content: sampleContent()}); !errors.Is(err, ErrDuplicate) {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
-	if _, err := m.Get(ctx, 1); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT .* FROM t_mail_template WHERE id").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Get(ctx, 1); !errors.Is(err, pgconn.ErrConnClosed) {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT count").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.List(ctx, ListInput{}); err == nil {
-		t.Fatal("count error")
-	}
-	mock.ExpectQuery("SELECT count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT id, created_at").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.List(ctx, ListInput{}); err == nil {
-		t.Fatal("list error")
-	}
-	for _, input := range []UpdateInput{ {}, {Revision: 1}} {
-		if _, err := m.Update(ctx, 1, input); !errors.Is(err, ErrInvalid) {
-			t.Fatal(err)
+
+	// Discarding draft on an unpublished template is rejected.
+	yes, no := true, false
+	otherNames := Names{"zh-CN": "其他", "en-US": "Other"}
+	for _, input := range []UpdateInput{
+		{},
+		{Revision: 1},
+		{Revision: created.Revision, DiscardDraft: &no},
+		{Revision: created.Revision, DiscardDraft: &yes, Names: &otherNames},
+		{Revision: created.Revision, DiscardDraft: &yes},
+	} {
+		if _, err := m.Update(ctx, created.ID, input); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("input %+v = %v, want ErrInvalid", input, err)
 		}
 	}
-	if _, err := m.Publish(ctx, 0, PublishInput{}); !errors.Is(err, ErrInvalid) {
+
+	// Publish version 1 with authenticated publisher identity.
+	pubCtx := testRequest(t, newEmptyPostRequest()).Context()
+	pub1, err := m.Publish(pubCtx, created.ID, PublishInput{Revision: created.Revision})
+	if err != nil || pub1.PublishedVersion != 1 || pub1.HasDraft || pub1.Revision != created.Revision+1 {
+		t.Fatalf("publish v1: %+v %v", pub1, err)
+	}
+
+	// Publishing without a draft fails with ErrConflict; stale revision also fails with ErrConflict.
+	if _, err := m.Publish(ctx, created.ID, PublishInput{Revision: pub1.Revision}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("publish without draft = %v", err)
+	}
+	if _, err := m.Publish(ctx, created.ID, PublishInput{Revision: pub1.Revision - 1}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale publish = %v", err)
+	}
+
+	// Save a draft change (names + category + content), then verify conflict on stale revision.
+	nextNames, nextCategory, nextContent := Names{"zh-CN": "下一个", "en-US": "Next"}, "security", sampleContent()
+	zh := nextContent["zh-CN"]
+	zh.Subject = "新主题"
+	nextContent["zh-CN"] = zh
+	if _, err := m.Update(ctx, created.ID, UpdateInput{Revision: pub1.Revision - 1, Names: &nextNames}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale update = %v", err)
+	}
+	draft, err := m.Update(ctx, created.ID, UpdateInput{
+		Revision: pub1.Revision,
+		Names:    &nextNames,
+		Category: &nextCategory,
+		Content:  &nextContent,
+	})
+	if err != nil || !draft.HasDraft || draft.PublishedVersion != 1 || draft.Category != "security" || draft.Revision != pub1.Revision+1 {
+		t.Fatalf("update draft: %+v %v", draft, err)
+	}
+
+	// Discard draft restores published version's names, category, and content.
+	if _, err := m.Update(ctx, created.ID, UpdateInput{Revision: draft.Revision - 1, DiscardDraft: &yes}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("stale discard = %v", err)
+	}
+	restored, err := m.Update(ctx, created.ID, UpdateInput{Revision: draft.Revision, DiscardDraft: &yes})
+	if err != nil || restored.HasDraft || restored.PublishedVersion != 1 || restored.Category != "notification" || restored.Names["en-US"] != "Test" || restored.Content["zh-CN"].Subject != "验证码" {
+		t.Fatalf("discard draft: %+v %v", restored, err)
+	}
+
+	// Save another draft (names only -> aligns content to locales), then publish v2.
+	draft2, err := m.Update(ctx, created.ID, UpdateInput{Revision: restored.Revision, Names: &nextNames, Category: &nextCategory})
+	if err != nil || !draft2.HasDraft {
+		t.Fatalf("draft2: %+v %v", draft2, err)
+	}
+	pub2, err := m.Publish(ctx, created.ID, PublishInput{Revision: draft2.Revision})
+	if err != nil || pub2.PublishedVersion != 2 || pub2.HasDraft {
+		t.Fatalf("publish v2: %+v %v", pub2, err)
+	}
+
+	// Incomplete draft cannot be published.
+	incompleteNames := Names{"zh-CN": "仅中文"}
+	incomplete, err := m.Update(ctx, created.ID, UpdateInput{Revision: pub2.Revision, Names: &incompleteNames})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.Versions(ctx, 0); !errors.Is(err, ErrInvalid) {
+	if _, err := m.Publish(ctx, created.ID, PublishInput{Revision: incomplete.Revision}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("publish incomplete = %v", err)
+	}
+
+	// Verify versions list and individual version snapshot.
+	versions, err := m.Versions(ctx, created.ID)
+	if err != nil || len(versions) != 2 || versions[0].Version != 2 || versions[1].Version != 1 || versions[1].PublishedBy != 7 {
+		t.Fatalf("versions: %+v %v", versions, err)
+	}
+	v1, err := m.GetVersion(ctx, created.ID, 1)
+	if err != nil || v1.Content == nil || v1.Names["en-US"] != "Test" || v1.PublishedBy != 7 {
+		t.Fatalf("get version 1: %+v %v", v1, err)
+	}
+	if _, err := m.GetVersion(ctx, created.ID, 99); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing version = %v", err)
+	}
+	if _, err := m.Versions(ctx, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing template versions = %v", err)
+	}
+	for _, err := range []error{
+		func() error { _, e := m.Publish(ctx, 0, PublishInput{}); return e }(),
+		func() error { _, e := m.Versions(ctx, 0); return e }(),
+		func() error { _, e := m.GetVersion(ctx, 0, 1); return e }(),
+		func() error { _, e := m.GetVersion(ctx, created.ID, math.MaxInt32+1); return e }(),
+	} {
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid, got %v", err)
+		}
+	}
+
+	// Delete removes template and subsequent delete returns ErrNotFound.
+	if err := m.Delete(ctx, created.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.GetVersion(ctx, 0, 1); !errors.Is(err, ErrInvalid) {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT EXISTS").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"exists"}).AddRow(false))
-	if _, err := m.Versions(ctx, 9); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT id,created_at,version").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
-	if _, err := m.GetVersion(ctx, 1, 4); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	mock.ExpectBegin()
-	mock.ExpectExec("DELETE FROM t_mail_template").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	mock.ExpectRollback()
-	if err := m.Delete(ctx, 1); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
+	if err := m.Delete(ctx, created.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second delete = %v", err)
 	}
 }
 
 func TestPreviewExamplesAreOptionalButReturnObjects(t *testing.T) {
+	t.Parallel()
 	content := sampleContent()
 	value := content["en-US"]
 	value.PreviewValues = nil
@@ -272,114 +382,48 @@ func TestPreviewExamplesAreOptionalButReturnObjects(t *testing.T) {
 }
 
 func TestTemplateIDCanBeRenamedWithoutChangingRecordIdentity(t *testing.T) {
-	m, mock := testModule(t)
-	ctx := context.Background()
+	t.Parallel()
+	m, _ := testModule(t)
+	ctx := t.Context()
+
+	first, err := m.Create(ctx, CreateInput{TemplateID: "order.created", Names: sampleNames(), Category: "notification", Content: sampleContent()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := m.Publish(ctx, first.ID, PublishInput{Revision: first.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := m.Create(ctx, CreateInput{TemplateID: "order.other", Names: sampleNames(), Category: "notification", Content: sampleContent()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Renaming a published template with an authenticated request and no publishGuard fails closed.
 	nextID := "  order.payment_success  "
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT .* FOR UPDATE").WithArgs(int64(1)).WillReturnRows(recordRow(true, 3, 2, false))
-	mock.ExpectQuery("UPDATE t_mail_template SET name").WithArgs(int64(1), "Test", "notification", pgxmock.AnyArg(), "order.payment_success").WillReturnRows(recordRow(true, 4, 2, true, "order.payment_success"))
-	mock.ExpectCommit()
-	value, err := m.Update(ctx, 1, UpdateInput{Revision: 3, TemplateID: &nextID})
-	if err != nil || value.ID != 1 || value.TemplateID != "order.payment_success" || value.PublishedVersion != 2 {
-		t.Fatal(value, err)
+	authCtx := testRequest(t, newEmptyPostRequest()).Context()
+	if _, err := m.Update(authCtx, published.ID, UpdateInput{Revision: published.Revision, TemplateID: &nextID}); !errors.Is(err, authn.ErrPermissionGrantRequired) {
+		t.Fatalf("authenticated rename without guard = %v, want ErrPermissionGrantRequired", err)
+	}
+
+	// Unauthenticated internal call without publishGuard renames template_id while keeping ID and published version.
+	renamed, err := m.Update(ctx, published.ID, UpdateInput{Revision: published.Revision, TemplateID: &nextID})
+	if err != nil || renamed.ID != published.ID || renamed.TemplateID != "order.payment_success" || renamed.PublishedVersion != 1 {
+		t.Fatalf("rename: %+v %v", renamed, err)
 	}
 	for _, invalid := range []string{"", "UpperCase", "has space", strings.Repeat("a", 101)} {
-		if _, err := m.Update(ctx, 1, UpdateInput{Revision: 4, TemplateID: &invalid}); !errors.Is(err, ErrInvalid) {
+		if _, err := m.Update(ctx, renamed.ID, UpdateInput{Revision: renamed.Revision, TemplateID: &invalid}); !errors.Is(err, ErrInvalid) {
 			t.Fatal("accepted invalid ID", invalid, err)
 		}
 	}
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnRows(recordRow(true, 4, 2, true))
-	mock.ExpectQuery("UPDATE t_mail_template SET name").WithArgs(anySQLArgs{}).WillReturnError(&pgconn.PgError{Code: "23505", ConstraintName: "uk_mail_template_template_id"})
-	mock.ExpectRollback()
-	if _, err := m.Update(ctx, 1, UpdateInput{Revision: 4, TemplateID: &nextID}); !errors.Is(err, ErrDuplicate) {
-		t.Fatal("duplicate mapping", err)
+	dup := second.TemplateID
+	if _, err := m.Update(ctx, renamed.ID, UpdateInput{Revision: renamed.Revision, TemplateID: &dup}); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("duplicate rename = %v, want ErrDuplicate", err)
 	}
-}
-
-func TestDiscardDraft(t *testing.T) {
-	yes, no := true, false
-	name := "Other"
-	invalidFlag := UpdateInput{Revision: 1, DiscardDraft: &no}
-	mixed := UpdateInput{Revision: 1, DiscardDraft: &yes, Name: &name}
-	for _, input := range []UpdateInput{invalidFlag, mixed} {
-		m, _ := testModule(t)
-		if _, err := m.Update(t.Context(), 1, input); !errors.Is(err, ErrInvalid) {
-			t.Fatal(err)
-		}
-	}
-	for _, test := range []struct {
-		name               string
-		revision, version  int64
-		failure, errorWant error
-	}{
-		{"restore", 2, 1, nil, nil},
-		{"unpublished", 2, 0, nil, ErrInvalid},
-		{"conflict", 3, 1, nil, ErrConflict},
-		{"version failure", 2, 1, pgconn.ErrConnClosed, pgconn.ErrConnClosed},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			m, mock := testModule(t)
-			mock.ExpectBegin()
-			mock.ExpectQuery("SELECT .* FOR UPDATE").WithArgs(int64(1)).WillReturnRows(recordRow(true, test.revision, test.version, true))
-			if test.revision == 2 && test.version > 0 {
-				query := mock.ExpectQuery("SELECT id,created_at,version").WithArgs(int64(1), int64(1))
-				if test.failure != nil {
-					query.WillReturnError(test.failure)
-				} else {
-					raw, _ := json.Marshal(sampleContent())
-					query.WillReturnRows(pgxmock.NewRows([]string{"id", "created_at", "version", "name", "category", "published_by", "content"}).AddRow(10, 200, 1, "Published", "security", 0, raw))
-					mock.ExpectQuery("UPDATE t_mail_template SET name=.*has_draft=FALSE").WithArgs(int64(1), "Published", "security", pgxmock.AnyArg()).WillReturnRows(recordRow(true, 3, 1, false))
-				}
-			}
-			if test.errorWant == nil {
-				mock.ExpectCommit()
-			} else {
-				mock.ExpectRollback()
-			}
-			result, err := m.Update(t.Context(), 1, UpdateInput{Revision: 2, DiscardDraft: &yes})
-			if !errors.Is(err, test.errorWant) {
-				t.Fatal(err)
-			}
-			if err == nil && (result.HasDraft || result.PublishedVersion != 1 || result.Revision != 3) {
-				t.Fatal(result)
-			}
-		})
-	}
-}
-
-type anySQLArgs struct{}
-
-func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
-	maxIndex := 0
-	inQuote := false
-	for index := 0; index < len(sql); index++ {
-		if sql[index] == '\'' {
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote || sql[index] != '$' {
-			continue
-		}
-		value := 0
-		digits := 0
-		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
-			index++
-			digits++
-			value = value*10 + int(sql[index]-'0')
-		}
-		if digits > 0 && value > maxIndex {
-			maxIndex = value
-		}
-	}
-	args := make([]any, maxIndex)
-	for index := range args {
-		args[index] = pgxmock.AnyArg()
-	}
-	return sql, args, nil
 }
 
 func TestContentSizeLimits(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name  string
 		limit int
@@ -403,7 +447,7 @@ func TestContentSizeLimits(t *testing.T) {
 				value := content["en-US"]
 				c.set(&value, n)
 				content["en-US"] = value
-				err := validate("Test", "notification", content, false)
+				err := validate(sampleNames(), "notification", content, []string{"zh-CN", "en-US"}, false)
 				if n <= c.limit && err != nil {
 					t.Errorf("size %d should be accepted: %v", n, err)
 				}
@@ -412,5 +456,110 @@ func TestContentSizeLimits(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+type stubPublishGuard struct {
+	permErr      error
+	checkErr     error
+	verifyErr    error
+	verifyCalled bool
+}
+
+func (s *stubPublishGuard) RequirePermissionEndpoint(context.Context, string, string) error {
+	return s.permErr
+}
+
+func (s *stubPublishGuard) CheckSensitiveTarget(context.Context, string, string) error {
+	return s.checkErr
+}
+
+func (s *stubPublishGuard) VerifySensitiveTarget(context.Context, string, string, []string, []string, []string) error {
+	s.verifyCalled = true
+	return s.verifyErr
+}
+
+func TestRenamingPublishedTemplateIDRequiresPublishGuard(t *testing.T) {
+	t.Parallel()
+	m, _ := testModule(t)
+	ctx := t.Context()
+
+	pubDraft, err := m.Create(ctx, CreateInput{TemplateID: "guard.published", Names: sampleNames(), Category: "notification", Content: sampleContent()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published, err := m.Publish(ctx, pubDraft.ID, PublishInput{Revision: pubDraft.Revision})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unpublished, err := m.Create(ctx, CreateInput{TemplateID: "guard.draft", Names: sampleNames(), Category: "notification", Content: sampleContent()})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	guard := &stubPublishGuard{verifyErr: errors.New("step-up verification failed")}
+	m.SetPublishGuard(guard)
+	newID := "renamed_template"
+
+	// Stale revision fails before checking or consuming step-up credentials.
+	if _, err := m.Update(ctx, published.ID, UpdateInput{Revision: published.Revision - 1, TemplateID: &newID}); !errors.Is(err, ErrConflict) || guard.verifyCalled {
+		t.Fatalf("stale revision rename = %v (verifyCalled=%v), want ErrConflict without verify", err, guard.verifyCalled)
+	}
+
+	// Missing publish permission fails BEFORE step-up verification so credentials are never consumed.
+	guard.permErr = errors.New("publish permission denied")
+	if _, err := m.Update(ctx, published.ID, UpdateInput{Revision: published.Revision, TemplateID: &newID}); !errors.Is(err, guard.permErr) || guard.verifyCalled {
+		t.Fatalf("published rename without publish permission = %v (verifyCalled=%v)", err, guard.verifyCalled)
+	}
+
+	// Published template rename denied before write transaction when step-up verification fails.
+	guard.permErr = nil
+	if _, err := m.Update(ctx, published.ID, UpdateInput{Revision: published.Revision, TemplateID: &newID}); !errors.Is(err, guard.verifyErr) || !guard.verifyCalled {
+		t.Fatalf("published rename without step-up verification = %v (called=%v)", err, guard.verifyCalled)
+	}
+
+	// Published template rename denied when in-tx sensitive check fails.
+	guard.verifyErr = nil
+	guard.verifyCalled = false
+	guard.checkErr = errors.New("step-up required")
+	if _, err := m.Update(ctx, published.ID, UpdateInput{Revision: published.Revision, TemplateID: &newID}); !errors.Is(err, guard.checkErr) || !guard.verifyCalled {
+		t.Fatalf("published rename without step-up check = %v (verifyCalled=%v)", err, guard.verifyCalled)
+	}
+
+	// Published template rename succeeds when both permission and sensitive check pass.
+	guard.checkErr = nil
+	guard.verifyCalled = false
+	renamed, err := m.Update(ctx, published.ID, UpdateInput{Revision: published.Revision, TemplateID: &newID})
+	if err != nil || renamed.TemplateID != newID || !guard.verifyCalled {
+		t.Fatalf("published rename with guard = %+v %v (verifyCalled=%v)", renamed, err, guard.verifyCalled)
+	}
+
+	// Unpublished draft rename does NOT trigger publish guard.
+	guard.verifyCalled = false
+	guard.permErr = errors.New("should not be called for draft")
+	draftNewID := "renamed_draft"
+	if _, err := m.Update(ctx, unpublished.ID, UpdateInput{Revision: unpublished.Revision, TemplateID: &draftNewID}); err != nil || guard.verifyCalled {
+		t.Fatalf("unpublished draft rename failed: %v (verifyCalled=%v)", err, guard.verifyCalled)
+	}
+}
+
+func TestDatabaseFailurePropagation(t *testing.T) {
+	t.Parallel()
+	m := rawTestModule(t)
+	ctx := t.Context()
+	if _, err := m.Get(ctx, 1); err == nil {
+		t.Fatal("expected Get error on raw schema")
+	}
+	if _, err := m.List(ctx, ListInput{}); err == nil {
+		t.Fatal("expected List error on raw schema")
+	}
+	if _, err := m.Versions(ctx, 1); err == nil {
+		t.Fatal("expected Versions error on raw schema")
+	}
+	if _, err := m.GetVersion(ctx, 1, 1); err == nil {
+		t.Fatal("expected GetVersion error on raw schema")
+	}
+	if err := m.Delete(ctx, 1); err == nil {
+		t.Fatal("expected Delete error on raw schema")
 	}
 }

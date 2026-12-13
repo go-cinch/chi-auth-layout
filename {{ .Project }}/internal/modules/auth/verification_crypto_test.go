@@ -6,6 +6,7 @@ import (
 )
 
 func TestTOTPEncryption(t *testing.T) {
+	t.Parallel()
 	if _, err := verificationCipher([]byte("short")); err == nil {
 		t.Fatal("short key accepted")
 	}

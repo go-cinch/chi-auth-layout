@@ -2,59 +2,79 @@ package usergroup
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
-	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
-func newSummaryTestModule(t *testing.T) (*Module, pgxmock.PgxPoolIface) {
-	t.Helper()
-	mock, err := pgxmock.NewPool()
+func TestManagementSummary(t *testing.T) {
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	ctx := t.Context()
+
+	if _, err := m.Create(ctx, CreateUserGroupInput{
+		Name:        "Ops",
+		Word:        "ops",
+		ActionCodes: []string{dbtest.ActionCode(t, store, testWordAdminDefault)},
+		UserIDs:     []int64{2, 3},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateUserGroupInput{
+		Name:        "Support",
+		Word:        "support",
+		ActionCodes: []string{dbtest.ActionCode(t, store, testWordH5Default)},
+		UserIDs:     []int64{2},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateUserGroupInput{Name: "Empty", Word: "empty"}); err != nil {
+		t.Fatal(err)
+	}
+
+	value, err := m.Summary(ctx)
+	if err != nil || value.Total != 3 || len(value.Counts) != 5 ||
+		value.Counts["with_permissions"] != 2 ||
+		value.Counts["without_permissions"] != 1 ||
+		value.Counts["memberships"] != 3 ||
+		value.Counts["unique_members"] != 2 ||
+		value.Counts["empty_groups"] != 1 ||
+		value.Trend == nil || len(value.Groups) != 3 {
+		t.Fatalf("summary: %#v %v", value, err)
+	}
+	if value.Groups[0].Name != "Ops" || value.Groups[0].Count != 2 || value.Groups[1].Name != "Support" || value.Groups[1].Count != 1 {
+		t.Fatalf("groups order: %#v", value.Groups)
+	}
+
+	// Selected field projections.
+	totalOnly, err := m.Summary(ctx, "total")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
-	return &Module{store: &db.Store{DB: mock}}, mock
-}
-
-func TestManagementSummary(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "memberships", "unique_members", "empty_groups", "groups", "with_permissions", "without_permissions"}).AddRow(int64(3), int64(1), int64(1), int64(1), `[{"id":2,"name":"group","count":2}]`, int64(2), int64(1)))
-	value, err := m.Summary(t.Context())
-	if err != nil || value.Total != 3 || len(value.Counts) != 5 || value.Counts["with_permissions"] != 2 || value.Counts["without_permissions"] != 1 || value.Counts["memberships"] != 1 || value.Trend == nil || value.Groups == nil {
-		t.Fatalf("summary: %#v %v", value, err)
+	data, err := json.Marshal(totalOnly)
+	if err != nil || string(data) != `{"total":3}` {
+		t.Fatalf("total only: %s %v", data, err)
 	}
-	if len(value.Groups) != 1 || value.Groups[0].Name != "group" || value.Groups[0].Count != 2 {
-		t.Fatalf("groups: %#v", value.Groups)
+	groupsOnly, err := m.Summary(ctx, "groups")
+	if err != nil || len(groupsOnly.Groups) != 3 {
+		t.Fatalf("groups only: %#v %v", groupsOnly, err)
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Summary(t.Context()); !errors.Is(err, pgconn.ErrConnClosed) {
-		t.Fatalf("query error: %v", err)
+	if _, err := m.Summary(ctx, "unknown"); err == nil {
+		t.Fatal("accepted unknown field")
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow("invalid"))
-	if _, err := m.Summary(t.Context()); err == nil {
-		t.Fatal("accepted malformed SQL result")
-	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "memberships", "unique_members", "empty_groups", "groups", "with_permissions", "without_permissions"}).AddRow(int64(3), int64(1), int64(1), int64(1), `invalid`, int64(2), int64(1)))
-	if _, err := m.Summary(t.Context()); err == nil {
-		t.Fatal("accepted invalid group JSON")
+	if _, err := newRawTestModule(t).Summary(ctx); err == nil {
+		t.Fatal("expected summary error on empty schema")
 	}
 }
 
 func TestManagementSummaryHTTP(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
 	handler := m.HTTP()
 	request := func(target string, want int) string {
 		t.Helper()
@@ -65,58 +85,73 @@ func TestManagementSummaryHTTP(t *testing.T) {
 		}
 		return w.Body.String()
 	}
+
 	request("/summary?q=x", http.StatusBadRequest)
 	for _, q := range []string{"f=", "f=total&f=counts", "f=unknown", "f=total,total"} {
 		request("/summary?"+q, http.StatusBadRequest)
 	}
 	request("/summary?q=%zz", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "memberships", "unique_members", "empty_groups", "groups", "with_permissions", "without_permissions"}).AddRow(int64(0), int64(0), int64(0), int64(0), `[]`, int64(0), int64(0)))
+
 	body := request("/summary", http.StatusOK)
 	if !strings.Contains(body, `"total":0`) || !strings.Contains(body, `"groups":[]`) || !strings.Contains(body, `"trend":[]`) {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	request("/summary", http.StatusInternalServerError)
+	totalBody := request("/summary?f=total", http.StatusOK)
+	if strings.TrimSpace(totalBody) != `{"total":0}` {
+		t.Fatalf("totalBody: %s", totalBody)
+	}
+
+	w := httptest.NewRecorder()
+	newRawTestModule(t).HTTP().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/summary", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("summary 500: %d %s", w.Code, w.Body.String())
+	}
 }
 
 func TestGroupRelationFilters(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	ctx := t.Context()
+
+	adminDefault := dbtest.ActionCode(t, store, testWordAdminDefault)
+	if _, err := m.Create(ctx, CreateUserGroupInput{Name: "PermOnly", Word: "perm-only", ActionCodes: []string{adminDefault}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateUserGroupInput{Name: "MemberOnly", Word: "member-only", UserIDs: []int64{2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateUserGroupInput{Name: "Both", Word: "both", ActionCodes: []string{adminDefault}, UserIDs: []int64{2}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateUserGroupInput{Name: "Neither", Word: "neither"}); err != nil {
+		t.Fatal(err)
+	}
+
 	handler := m.HTTP()
 	for _, field := range []string{"has_permissions", "has_members"} {
 		for _, q := range []string{field + "=", field + "=1", field + "=False", field + "=true&" + field + "=false"} {
 			w := httptest.NewRecorder()
-			handler.ServeHTTP(w, httptest.NewRequest("GET", "/?"+q, nil))
-			if w.Code != 400 {
+			handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/?"+q, nil))
+			if w.Code != http.StatusBadRequest {
 				t.Fatal(q, w.Code)
 			}
 		}
 	}
-	for _, value := range []bool{true, false} {
-		mock.ExpectQuery("SELECT COUNT.*EXISTS.*t_action.*EXISTS.*t_user_user_group_relation").WithArgs(value, value).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-		if _, err := m.List(t.Context(), ListUserGroupsInput{HasPermissions: &value, HasMembers: &value}); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mock.ExpectQuery("SELECT COUNT.*EXISTS.*t_action.*EXISTS.*t_user_user_group_relation").WithArgs(true, false).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest("GET", "/?has_permissions=true&has_members=false", nil))
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-}
 
-func TestSelectedSummaryTotalOnly(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
-	mock.ExpectQuery("^" + regexp.QuoteMeta("SELECT COUNT(*) FROM t_user_group") + "$").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	value, err := m.Summary(t.Context(), "total")
-	if err != nil {
-		t.Fatal(err)
+	tVal, fVal := true, false
+	both, err := m.List(ctx, ListUserGroupsInput{HasPermissions: &tVal, HasMembers: &tVal})
+	if err != nil || both.Total != 1 || both.Items[0].Word != "both" {
+		t.Fatalf("both: %+v %v", both, err)
 	}
-	data, err := json.Marshal(value)
-	if err != nil || string(data) != `{"total":0}` {
-		t.Fatal(string(data), err)
+	neither, err := m.List(ctx, ListUserGroupsInput{HasPermissions: &fVal, HasMembers: &fVal})
+	if err != nil || neither.Total != 1 || neither.Items[0].Word != "neither" {
+		t.Fatalf("neither: %+v %v", neither, err)
 	}
-	if _, err := m.Summary(t.Context(), "unknown"); err == nil {
-		t.Fatal("accepted unknown field")
+
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/?has_permissions=true&has_members=false", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"word":"perm-only"`) {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

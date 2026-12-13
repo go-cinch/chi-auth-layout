@@ -6,6 +6,7 @@ import (
 )
 
 func TestSparseMergeUIPreferencesAndReset(t *testing.T) {
+	t.Parallel()
 	defaults := seedUIPreferences(t)
 	original := values(`{"theme":{"radius":"0.5","mode":"light"},"custom":{"report_title":"mine"}}`)
 	patch := values(`{"theme":{"mode":"auto","font_size":18},"custom":{"report_title":"","enable_form_fullscreen":false},"tabbar":{"max_count":0}}`)

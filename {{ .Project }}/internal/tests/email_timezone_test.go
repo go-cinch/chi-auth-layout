@@ -11,12 +11,14 @@ import (
 type timezoneEmailSink struct{ messages chan string }
 
 func (*timezoneEmailSink) Ready() bool { return true }
+
 func (s *timezoneEmailSink) SendHTML(_ context.Context, _, _ string, plain, _ string) error {
 	s.messages <- plain
 	return nil
 }
 
 func TestQueuedEmailReadsCurrentUserTimezone(t *testing.T) {
+	t.Parallel()
 	for _, zone := range []string{"", "Asia/Tokyo", "America/New_York"} {
 		t.Run(zone, func(t *testing.T) {
 			store := permissionDatabase(t)
@@ -25,7 +27,11 @@ func TestQueuedEmailReadsCurrentUserTimezone(t *testing.T) {
 			if _, err := store.DB.Exec(ctx, `UPDATE t_user SET metadata='{"language":"en-US","timezone":"UTC"}'::jsonb WHERE id=1`); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := store.DB.Exec(ctx, `INSERT INTO t_auth_email_code(verification_id,client_ip,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at,delivery_attempts) VALUES ('template-timezone','','login','',1,'timezone@example.test',1,'',$1,0)`, expires.UnixMilli()); err != nil {
+			var challengeID int64
+			if err := store.DB.QueryRow(ctx, `INSERT INTO t_auth_email_challenge(verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at) VALUES ('template-timezone','836be6df-8db4-4890-a888-a6c02b371b2c',1,'timezone@example.test',1,'timezone@example.test',1,decode(repeat('ab',32),'hex'),$1) RETURNING id`, expires.UnixMilli()).Scan(&challengeID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.DB.Exec(ctx, `INSERT INTO t_auth_email_outbox(ticket_id,user_id,challenge_id,purpose,recipient,credential_version,expired_at,delivery_mac) VALUES ('template-timezone',1,$1,1,'timezone@example.test',1,$2,decode(repeat('00',32),'hex'))`, challengeID, expires.UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 			sealFixtureEmails(t, store)

@@ -35,7 +35,10 @@ func validSliderVerification(challengeID, purpose, username string) SliderCaptch
 }
 
 func TestSliderCaptchaProofIsBoundAndSingleUse(t *testing.T) {
+	t.Parallel()
 	manager := newSliderCaptchaTestManager(t, false)
+	now := time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)
+	manager.now = func() time.Time { return now }
 	challenge, err := manager.IssueSliderChallenge(t.Context(), sliderCaptchaPurposeLogin, "readonly")
 	if err != nil {
 		t.Fatal(err)
@@ -43,6 +46,14 @@ func TestSliderCaptchaProofIsBoundAndSingleUse(t *testing.T) {
 	if !strings.HasPrefix(challenge.CaptchaID, "slider-challenge:") || strings.Count(challenge.CaptchaID, ":") != 1 || strings.Contains(challenge.CaptchaID, ".") {
 		t.Fatalf("slider challenge id = %q", challenge.CaptchaID)
 	}
+	if _, err := manager.VerifySlider(t.Context(), validSliderVerification(challenge.CaptchaID, sliderCaptchaPurposeLogin, "readonly")); !errors.Is(err, ErrSliderCaptchaRequired) {
+		t.Fatalf("instant server-side verify should fail: %v", err)
+	}
+	challenge, err = manager.IssueSliderChallenge(t.Context(), sliderCaptchaPurposeLogin, "readonly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(100 * time.Millisecond)
 	result, err := manager.VerifySlider(t.Context(), validSliderVerification(challenge.CaptchaID, sliderCaptchaPurposeLogin, "readonly"))
 	if err != nil || result.Proof == "" {
 		t.Fatalf("verify = %#v, %v", result, err)
@@ -58,6 +69,7 @@ func TestSliderCaptchaProofIsBoundAndSingleUse(t *testing.T) {
 	}
 
 	challenge, _ = manager.IssueSliderChallenge(t.Context(), sliderCaptchaPurposeRegister, "new-user")
+	now = now.Add(100 * time.Millisecond)
 	result, err = manager.VerifySlider(t.Context(), validSliderVerification(challenge.CaptchaID, sliderCaptchaPurposeRegister, "new-user"))
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +80,7 @@ func TestSliderCaptchaProofIsBoundAndSingleUse(t *testing.T) {
 }
 
 func TestSliderCaptchaRejectsSyntheticOrReplayedChallenges(t *testing.T) {
+	t.Parallel()
 	manager := newSliderCaptchaTestManager(t, false)
 	challenge, _ := manager.IssueSliderChallenge(t.Context(), sliderCaptchaPurposeLogin, "readonly")
 	invalid := validSliderVerification(challenge.CaptchaID, sliderCaptchaPurposeLogin, "readonly")
@@ -84,6 +97,7 @@ func TestSliderCaptchaRejectsSyntheticOrReplayedChallenges(t *testing.T) {
 }
 
 func TestSliderCaptchaSkipDuration(t *testing.T) {
+	t.Parallel()
 	manager := newSliderCaptchaTestManager(t, true)
 	issue := func(t *testing.T) SliderCaptchaVerification {
 		t.Helper()
@@ -143,6 +157,7 @@ func TestSliderCaptchaSkipDuration(t *testing.T) {
 }
 
 func TestNewSliderCaptchaValidatesConfiguration(t *testing.T) {
+	t.Parallel()
 	valid := SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: time.Second}
 	for _, item := range []struct {
 		store PointCaptchaStore

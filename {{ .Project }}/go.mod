@@ -20,7 +20,6 @@ require (
 	github.com/twpayne/go-jsonstruct/v3 v3.3.0
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/go-jose/go-jose/v4 v4.1.5
-	github.com/pashagolub/pgxmock/v5 v5.2.0
 	github.com/jackc/pgx/v5 v5.11.0
 {{- if .Computed.enable_trace_final }}
 	github.com/exaring/otelpgx v0.14.0

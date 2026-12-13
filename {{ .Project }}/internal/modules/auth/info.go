@@ -12,11 +12,14 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
 )
 
 var infoFields = []string{"id", "username", "code", "created_at", "role", "scope", "permission", "email", "email_verified_at", "email_binding_required", "metadata", "totp", "ui_preferences"}
+
+var defaultInfoFields = report.Fields{"id", "username", "code", "role", "scope", "permission"}
 
 func (value UserInfo) MarshalJSON() ([]byte, error) {
 	type plain UserInfo
@@ -35,7 +38,7 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 		return nil, ErrInvalid
 	}
 	if fields == nil {
-		return m.Info(ctx, scope)
+		fields = defaultInfoFields
 	}
 	scope = strings.TrimSpace(scope)
 	if scope == "" {
@@ -67,9 +70,10 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 		value.Metadata = &SelfMetadata{}
 		projection.Require("COALESCE(u.metadata->>'language', '')", &value.Metadata.Language)
 		projection.Require("COALESCE(u.metadata->>'timezone', '')", &value.Metadata.Timezone)
-		projection.Require(`u.metadata @> '{"email_binding_skipped":true}'::jsonb`, &value.Metadata.EmailBindingSkipped)
-		projection.Require(`u.metadata @> '{"totp_enrollment_skipped":true}'::jsonb`, &value.Metadata.TOTPEnrollmentSkipped)
-		projection.Require(`u.metadata @> '{"password_reset_skipped":true}'::jsonb`, &value.Metadata.PasswordResetSkipped)
+		projection.Require(`COALESCE(s.metadata @> '{"email_binding_skipped":true}'::jsonb, FALSE)`, &value.Metadata.EmailBindingSkipped)
+		projection.Require(`COALESCE(s.metadata @> '{"totp_enrollment_skipped":true}'::jsonb, FALSE)`, &value.Metadata.TOTPEnrollmentSkipped)
+		projection.Require(`COALESCE(s.metadata @> '{"password_reset_skipped":true}'::jsonb, FALSE)`, &value.Metadata.PasswordResetSkipped)
+		projection.Require("COALESCE(s.frozen_until, 0)", &value.Metadata.SecurityFrozenUntil)
 	}
 	args := []any{identity.UserID, identity.Code}
 	if fields.Has("ui_preferences") {
@@ -81,6 +85,9 @@ func (m *Module) InfoSelected(ctx context.Context, scope string, fields report.F
 		projection.Require("EXISTS (SELECT 1 FROM t_user_totp f WHERE f.user_id = u.id)", &value.TOTP.Bound)
 	}
 	from := "t_user AS u"
+	if fields.Has("metadata") {
+		from += " JOIN t_user_security AS s ON s.user_id = u.id"
+	}
 	var roleID pgtype.Int8
 	var roleName, roleWord pgtype.Text
 	if fields.Has("role") {
@@ -130,6 +137,9 @@ func (m *Module) userInfoPermission(ctx context.Context, id int64, scope string)
 	}
 	p.projectNavigation(catalog.ResourceCatalog, scope)
 	if scope == "admin" || scope == "h5" {
+		get := func(path string) bool {
+			return m.allowsTarget(p, PermissionTarget{Method: "GET", Path: path}, scope, catalog.ResourceCatalog)
+		}
 		post := func(path string) bool {
 			return m.allowsTarget(p, PermissionTarget{Method: "POST", Path: m.httpPath + path}, scope, catalog.ResourceCatalog)
 		}
@@ -141,6 +151,7 @@ func (m *Module) userInfoPermission(ctx context.Context, id int64, scope string)
 		challenge := post("/challenge")
 		add("change_password", challenge && m.allowsTarget(p, PermissionTarget{Method: "PATCH", Path: m.httpPath + "/change/pwd"}, scope, catalog.ResourceCatalog))
 		add("bind_email", challenge && post("/email/code") && post("/email/bind"))
+		add("change_email", challenge && post("/email/change/verify") && post("/email/change/code") && post("/email/change"))
 		add("unlink_by_email", post("/email/unbind/request"))
 		add("unlink_by_factor", post("/email/unbind"))
 		add("unlink_by_password", challenge && post("/email/unbind"))
@@ -150,6 +161,8 @@ func (m *Module) userInfoPermission(ctx context.Context, id int64, scope string)
 		recover := enroll && post("/totp/recovery/confirm")
 		add("recover_totp", recover)
 		add("recover_totp_by_email", recover && post("/totp/recovery/email-code"))
+		add("self_login_audit", get("/audit/self/login"))
+		add("self_operation_audit", get("/audit/self/operation"))
 	}
 	return p, nil
 }
@@ -162,9 +175,10 @@ func (m *Module) SkipEmailBinding(ctx context.Context) error {
 	if m.requiresEmailBinding() {
 		return ErrEmailBindingRequired
 	}
-	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user
-		SET metadata = jsonb_set(metadata, '{email_binding_skipped}', 'true'::jsonb), updated_at = $1
-		WHERE id = $2 AND code = $3`, time.Now().UnixMilli(), identity.UserID, identity.Code)
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user_security AS s
+		SET metadata = jsonb_set(COALESCE(s.metadata, '{}'::jsonb), '{email_binding_skipped}', 'true'::jsonb), updated_at = `+db.NowMSExpr+`
+		FROM t_user AS u
+		WHERE s.user_id = u.id AND u.id = $1 AND u.code = $2`, identity.UserID, identity.Code)
 	if err != nil {
 		return err
 	}
@@ -200,10 +214,11 @@ func (m *Module) UpdateLanguage(ctx context.Context, language string) error {
 	if !enabled {
 		return ErrInvalid
 	}
-	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user
-        SET metadata = jsonb_set(metadata, '{language}', to_jsonb($1::text)), updated_at = $2
-        WHERE id = $3 AND code = $4 AND credential_version = $5 AND status = $6`,
-		language, time.Now().UnixMilli(), identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive)
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user AS u
+        SET metadata = jsonb_set(u.metadata, '{language}', to_jsonb($1::text)), updated_at = `+db.NowMSExpr+`
+        FROM t_user_security AS s
+        WHERE u.id = $2 AND u.code = $3 AND s.user_id = u.id AND s.credential_version = $4 AND u.status = $5`,
+		language, identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive)
 	if err != nil {
 		return err
 	}
@@ -235,10 +250,11 @@ func (m *Module) UpdateTimezone(ctx context.Context, timezone string) error {
 	if _, err := time.LoadLocation(timezone); err != nil {
 		return ErrInvalid
 	}
-	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user
-        SET metadata = jsonb_set(metadata, '{timezone}', to_jsonb($1::text)), updated_at = $2
-        WHERE id = $3 AND code = $4 AND credential_version = $5 AND status = $6`,
-		timezone, time.Now().UnixMilli(), identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive)
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user AS u
+        SET metadata = jsonb_set(u.metadata, '{timezone}', to_jsonb($1::text)), updated_at = `+db.NowMSExpr+`
+        FROM t_user_security AS s
+        WHERE u.id = $2 AND u.code = $3 AND s.user_id = u.id AND s.credential_version = $4 AND u.status = $5`,
+		timezone, identity.UserID, identity.Code, identity.CredentialVersion, userStatusActive)
 	if err != nil {
 		return err
 	}

@@ -8,41 +8,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/server"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
-func TestLoginVerificationHTTP(t *testing.T) {
-	_, _, mock, _, request := newAuthHTTPTest(t)
-
-	request(http.MethodGet, "/pub/login/verification", "", "", http.StatusBadRequest)
-	request(http.MethodGet, "/pub/login/verification?username=one&username=two", "", "", http.StatusBadRequest)
-	request(http.MethodGet, "/pub/login/verification?broken=%zz", "", "", http.StatusBadRequest)
-	request(http.MethodGet, "/pub/login/verification?username=", "", "", http.StatusBadRequest)
-
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("missing").WillReturnError(pgx.ErrNoRows)
-	verificationResponse := request(http.MethodGet, "/pub/login/verification?username=missing", "", "", http.StatusOK)
-	var verification LoginVerificationResult
-	if err := json.Unmarshal(verificationResponse.Body.Bytes(), &verification); err != nil || verification.CaptchaRequired || verification.Captcha != nil {
-		t.Fatalf("missing login verification response: %s %v", verificationResponse.Body.String(), err)
-	}
-
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("readonly").WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(5)))
-	verificationResponse = request(http.MethodGet, "/pub/login/verification?username=readonly", "", "", http.StatusOK)
-	if err := json.Unmarshal(verificationResponse.Body.Bytes(), &verification); err != nil || !verification.CaptchaRequired || verification.Captcha == nil {
-		t.Fatalf("point login verification response: %s %v", verificationResponse.Body.String(), err)
-	}
-	if verificationResponse.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("verification cache control = %q", verificationResponse.Header().Get("Cache-Control"))
-	}
-}
-
 func TestLoginRefreshAndLogoutHTTP(t *testing.T) {
-	m, _, mock, _, request := newAuthHTTPTest(t)
+	t.Parallel()
+	m, _, store, _, request := newAuthHTTPTest(t)
 
 	request(http.MethodPost, "/pub/refresh", `{`, "", http.StatusBadRequest)
 	request(http.MethodPost, "/pub/refresh", `{}`, "", http.StatusBadRequest)
@@ -67,22 +41,17 @@ func TestLoginRefreshAndLogoutHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
 	request(http.MethodPost, "/pub/login", string(missingLoginProof), "", http.StatusBadRequest)
 
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET wrong").WithArgs(pgxmock.AnyArg(), int64(3)).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(1)))
 	request(http.MethodPost, "/pub/login", loginBody("readonly", "wrong"), "", http.StatusUnauthorized)
 
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive, 4))
-	mock.ExpectQuery("UPDATE t_user SET wrong").WithArgs(pgxmock.AnyArg(), int64(3)).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(5)))
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=4 WHERE user_id=3`)
 	captchaRecorder := request(http.MethodPost, "/pub/login", loginBody("readonly", "wrong"), "", http.StatusUnauthorized)
 	var captchaFailure LoginFailureResponse
 	if err := json.Unmarshal(captchaRecorder.Body.Bytes(), &captchaFailure); err != nil || !captchaFailure.CaptchaRequired || captchaFailure.Captcha == nil || captchaFailure.Captcha.CaptchaID == "" || captchaFailure.Msg != ErrLoginFailed.Error() {
 		t.Fatalf("captcha login failure: %s %v", captchaRecorder.Body.String(), err)
 	}
 
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive, 5))
 	invalidCaptchaBody, err := json.Marshal(encryptedLoginInput(t, m.credentials, "readonly", authTestPassword))
 	if err != nil {
 		t.Fatal(err)
@@ -93,17 +62,13 @@ func TestLoginRefreshAndLogoutHTTP(t *testing.T) {
 		t.Fatalf("invalid captcha failure: %s %v", invalidCaptchaRecorder.Body.String(), err)
 	}
 
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusPending))
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=0 WHERE user_id=3`)
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1 WHERE id=3`, userStatusPending)
 	request(http.MethodPost, "/pub/login", loginBody("readonly", authTestPassword), "", http.StatusForbidden)
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusLocked))
-	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, pgxmock.AnyArg(), int64(3), userStatusLocked, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 0))
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=$2 WHERE id=3`, userStatusLocked, time.Now().Add(time.Hour).UnixMilli())
 	request(http.MethodPost, "/pub/login", loginBody("readonly", authTestPassword), "", http.StatusForbidden)
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnError(pgconn.ErrConnClosed)
-	request(http.MethodPost, "/pub/login", loginBody("readonly", authTestPassword), "", http.StatusInternalServerError)
 
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=NULL WHERE id=3`, userStatusActive)
 	recorder := request(http.MethodPost, "/pub/login", loginBody("readonly", authTestPassword, true), "", http.StatusOK)
 	if recorder.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("login cache control = %q", recorder.Header().Get("Cache-Control"))
@@ -117,8 +82,6 @@ func TestLoginRefreshAndLogoutHTTP(t *testing.T) {
 	}
 	oldRefreshToken := login.RefreshToken
 
-	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count FROM t_user").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
 	sessionRefreshBody, err := json.Marshal(RefreshTokenInput{RefreshToken: oldRefreshToken})
 	if err != nil {
 		t.Fatal(err)
@@ -131,8 +94,6 @@ func TestLoginRefreshAndLogoutHTTP(t *testing.T) {
 	if cookies := refreshRecorder.Result().Cookies(); len(cookies) != 0 {
 		t.Fatalf("refresh unexpectedly set cookies: %#v", cookies)
 	}
-	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count FROM t_user").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
 	retryRecorder := request(http.MethodPost, "/pub/refresh", string(sessionRefreshBody), "", http.StatusOK)
 	var retried LoginResult
 	if err := json.Unmarshal(retryRecorder.Body.Bytes(), &retried); err != nil || retried.RefreshToken != refreshed.RefreshToken {
@@ -153,15 +114,16 @@ func TestLoginRefreshAndLogoutHTTP(t *testing.T) {
 
 // Localizing errors must preserve the captcha challenge and the machine-readable code.
 func TestLocalizedAuthFailures(t *testing.T) {
-	m, authenticator, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, authenticator, store := newAuthTestModule(t)
 	handler, err := server.NewRouter(&config.Config{}, authenticator, nil, m)
 	if err != nil {
 		t.Fatal(err)
 	}
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=5 WHERE user_id=3`)
 	for _, tc := range []struct{ locale, message string }{
 		{"en-US", "invalid captcha"}, {"zh-CN", "验证码无效，请重新验证"},
 	} {
-		mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive, 5))
 		body, err := json.Marshal(encryptedLoginInputWithProof(t, m.credentials, "readonly", authTestPassword, validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")))
 		if err != nil {
 			t.Fatal(err)
@@ -192,12 +154,16 @@ func TestLocalizedAuthFailures(t *testing.T) {
 }
 
 func TestLoginMFAUsesOriginalEndpointAndHeaders(t *testing.T) {
-	m, mock, _, _, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, _, _, _ := newVerificationTest(t)
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, -1)
 	handler := totpTestHTTP(m)
 	input := encryptedLoginInputWithProof(t, m.credentials, "readonly", authTestPassword, validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"))
 	body, _ := json.Marshal(input)
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs(anySQLArgs{}).WillReturnRows(loginRows(t, userStatusActive))
-	expectTOTPBound(mock, true)
 	out := httptest.NewRecorder()
 	handler.ServeHTTP(out, httptest.NewRequest("POST", "/pub/login", strings.NewReader(string(body))))
 	ticket := out.Header().Get(authn.MFATicketHeader)
@@ -219,13 +185,7 @@ func TestLoginMFAUsesOriginalEndpointAndHeaders(t *testing.T) {
 	if w := retry(""); w.Code != 403 || w.Header().Get(authn.VerificationRequiredHeader) != "true" {
 		t.Fatal("missing code bypass", w.Code)
 	}
-	secret, _ := newTOTPSecret()
 	code, _ := totpCode(secret, time.Now().Unix()/30)
-	expectVerificationLock(mock, 1)
-	expectTOTPFactor(t, m, mock, secret, -1)
-	mock.ExpectExec("UPDATE t_user_totp SET last_used_step").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(2))
 	out = retry(code)
 	if out.Code != 200 || out.Header().Get(authn.VerificationRequiredHeader) != "" {
 		t.Fatal("same-endpoint verification failed", out.Code)
@@ -245,6 +205,7 @@ func TestLoginMFAUsesOriginalEndpointAndHeaders(t *testing.T) {
 }
 
 func TestLoginRestrictionHeaders(t *testing.T) {
+	t.Parallel()
 	response := httptest.NewRecorder()
 	writeLoginHeaders(response)
 	if response.Header().Get("Cache-Control") != "no-store" {
@@ -256,21 +217,19 @@ func TestLoginRestrictionHeaders(t *testing.T) {
 }
 
 func TestLoginAndRefreshPasswordResetHeaders(t *testing.T) {
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
+	handler, err := server.NewRouter(&config.Config{}, manager, nil, m)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, loginCount := range []int64{0, 2} {
-		m, manager, mock := newAuthTestModule(t)
-		handler, err := server.NewRouter(&config.Config{}, manager, nil, m)
-		if err != nil {
-			t.Fatal(err)
-		}
+		dbtest.Exec(t, store, `UPDATE t_user_security SET login_count=$1 WHERE user_id=3`, loginCount)
 		input := encryptedLoginInputWithProof(t, m.credentials, "readonly", authTestPassword, validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"))
-		mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs(anySQLArgs{}).WillReturnRows(loginRows(t, userStatusActive))
-		mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(loginCount))
 		body, _ := json.Marshal(input)
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/pub/login", strings.NewReader(string(body))))
-		want := ""
-
-		if response.Code != http.StatusOK || response.Header().Get("X-Password-Reset-Required") != want {
+		if response.Code != http.StatusOK || response.Header().Get("X-Password-Reset-Required") != "" {
 			t.Fatal("login restriction header mismatch", response.Code)
 		}
 		var result LoginResult
@@ -278,11 +237,10 @@ func TestLoginAndRefreshPasswordResetHeaders(t *testing.T) {
 			t.Fatal(err)
 		}
 		assertNoPasswordResetPayload(t, response.Body.Bytes())
-		mock.ExpectQuery("SELECT username, code, status, credential_version, login_count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), loginCount))
 		body, _ = json.Marshal(RefreshTokenInput{RefreshToken: result.RefreshToken})
 		response = httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/pub/refresh", strings.NewReader(string(body))))
-		if response.Code != http.StatusOK || response.Header().Get("X-Password-Reset-Required") != want {
+		if response.Code != http.StatusOK || response.Header().Get("X-Password-Reset-Required") != "" {
 			t.Fatal("refresh restriction header mismatch", response.Code)
 		}
 		if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
@@ -304,11 +262,12 @@ func assertNoPasswordResetPayload(t *testing.T, body []byte) {
 }
 
 func TestEnrollmentMetadataDoesNotChangeLoginJSON(t *testing.T) {
-	result := &LoginResult{TOTPEnrollmentRequired: true, PasswordResetRequired: true}
+	t.Parallel()
+	result := &LoginResult{AccessToken: "token", RefreshToken: "refresh"}
 	out := httptest.NewRecorder()
 	writeLoginHeaders(out)
 	if out.Header().Get(authn.VerificationRequiredHeader) != "" || out.Header().Get("X-MFA-Enrollment-Required") != "" || out.Header().Get("X-Password-Reset-Required") != "" {
-		t.Fatal("enrollment headers missing")
+		t.Fatal("enrollment headers present")
 	}
 	raw, err := json.Marshal(result)
 	if err != nil || strings.Contains(string(raw), "mfa_") {

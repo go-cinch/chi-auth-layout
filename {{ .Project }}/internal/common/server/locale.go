@@ -12,9 +12,11 @@ func Locale(translators ...i18n.Translator) func(http.Handler) http.Handler {
 			if len(translators) > 0 {
 				ctx = i18n.WithTranslator(ctx, translators[0])
 			}
-			locale := i18n.Locale(ctx, r.Header.Get("Accept-Language"))
+			accept := r.Header.Get("Accept-Language")
+			locale := i18n.Locale(ctx, accept)
 			w.Header().Set("Content-Language", locale)
 			w.Header().Add("Vary", "Accept-Language")
+			ctx = i18n.WithAcceptLanguage(ctx, accept)
 			next.ServeHTTP(w, r.WithContext(i18n.WithLocale(ctx, locale)))
 		})
 	}

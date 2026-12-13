@@ -1,6 +1,5 @@
 redact:
   keys:
-    - customerNumber
     - auth.session.jwt.key
     - auth.testing.emailQueueToken
     - secret
@@ -9,6 +8,7 @@ redact:
     - recovery_codes
     - verification_code
     - mfa_ticket
-    - x-totp-code
-    - x-recovery-code
-    - x-mfa-ticket
+    - token
+    - recovery_token
+    - new_password
+    - old_password

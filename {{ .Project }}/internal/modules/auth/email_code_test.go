@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
 	"errors"
 	"fmt"
 	"net/http/httptest"
@@ -9,8 +11,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
+	"github.com/riverqueue/river"
 )
 
 const emailTestUUID = "836be6df-8db4-4890-a888-a6c02b371b2c"
@@ -22,6 +25,7 @@ type testEmailSender struct {
 }
 
 func (s *testEmailSender) Ready() bool { return !s.disabled }
+
 func (s *testEmailSender) SendHTML(_ context.Context, recipient, _ string, body, _ string) error {
 	s.recipient, s.body = recipient, body
 	return s.err
@@ -31,30 +35,32 @@ func emailTestConfig() EmailConfig {
 	return EmailConfig{CodeTTL: time.Minute, ResendInterval: time.Minute, SendLimit: 3, MaxAttempts: 3}
 }
 
-func newEmailCodeTest(t *testing.T) (*EmailCodes, pgxmock.PgxPoolIface, *testEmailSender) {
+func newEmailCodeTest(t *testing.T) (*EmailCodes, *db.Store, *testEmailSender) {
 	t.Helper()
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatal(err)
-	}
+	store := dbtest.Open(t)
+	dbtest.SeedParticipants(t, store)
 	sender := &testEmailSender{}
-	codes, err := NewEmailCodes(&db.Store{DB: mock}, sender, emailTestConfig(), authTestKey)
+	codes, err := NewEmailCodes(store, sender, emailTestConfig(), authTestKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
+	codes.enqueueJob = func(context.Context, river.JobArgs, *river.InsertOpts) error { return nil }
 	codes.config.Templates = testEmailTemplateIDs()
-	codes.config.AuditURL = "https://example.test/audit/operation"
 	codes.SetEmailTemplates(testEmailTemplates{})
-	return codes, mock, sender
+	block, err := aes.NewCipher([]byte("0123456789abcdef0123456789abcdef"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes.SetRecoveryCipher(aead)
+	return codes, store, sender
 }
 
 func TestEmailAddressAndContext(t *testing.T) {
+	t.Parallel()
 	for _, input := range []string{"not-email", "", "a@example", "a@.com", "a@example.", "a@@example.com", "a b@example.com", "Name <name@example.com>", "a@example.com\r\nBcc:x@example.com"} {
 		if _, err := normalizeEmail(input); err == nil {
 			t.Fatal("invalid address accepted", input)
@@ -73,71 +79,88 @@ func TestEmailAddressAndContext(t *testing.T) {
 	if _, err := NewEmailCodes(nil, &testEmailSender{}, emailTestConfig(), authTestKey); err == nil {
 		t.Fatal("missing database accepted")
 	}
+	subMS := emailTestConfig()
+	subMS.CodeTTL = 500 * time.Microsecond
+	if _, err := NewEmailCodes(codes.store, &testEmailSender{}, subMS, authTestKey); err == nil {
+		t.Fatal("sub-millisecond CodeTTL accepted")
+	}
 	request := httptest.NewRequest("GET", "/", nil)
 	request.RemoteAddr = "192.0.2.10:1024"
 	request.Header.Set("X-Verified-Client-IP", "198.51.100.1")
 	if codes.clientIP(request) != "192.0.2.10" {
 		t.Fatal("unresolved header must not bypass router policy")
 	}
-
 }
 
 func TestEmailCooldownRestoreAndAtomicRejection(t *testing.T) {
-	codes, mock, _ := newEmailCodeTest(t)
-	deadline := time.Now().Add(time.Minute).UnixMilli()
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(deadline))
-	mock.ExpectQuery("SELECT verification_id, expired_at").WithArgs(emailTestUUID, "login", "eric", int64(0), pgxmock.AnyArg()).WillReturnRows(pgxmock.NewRows([]string{"id", "expired_at"}).AddRow("ticket", deadline+60000))
-	state, err := codes.Status(context.Background(), emailTestUUID, "192.0.2.1", "login", "eric", 0)
-	if err != nil || state.RetryAt != deadline || state.VerificationID != "ticket" {
-		t.Fatal(state, err)
+	t.Parallel()
+	codes, _, _ := newEmailCodeTest(t)
+	sent, err := codes.Send(t.Context(), emailTestUUID, "192.0.2.1", "login", "eric", "eric@example.com", 1, 1)
+	if err != nil || sent.VerificationID == "" || sent.RetryAt <= sent.ServerTime {
+		t.Fatal("initial send failed", sent, err)
 	}
-	mock.ExpectBegin()
-	for range 3 {
-		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	state, err := codes.Status(t.Context(), emailTestUUID, "192.0.2.1", "login", "eric", 0)
+	if err != nil || state.RetryAt != sent.RetryAt || state.VerificationID != sent.VerificationID {
+		t.Fatal("status mismatch", state, sent, err)
 	}
-	mock.ExpectQuery("SELECT COALESCE\\(MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"retry_at"}).AddRow(deadline))
-	mock.ExpectRollback()
-	state, err = codes.Send(context.Background(), emailTestUUID, "192.0.2.1", "login", "eric", "eric@example.com", 1, 1)
-	if !errors.Is(err, ErrEmailCooldown) || state.RetryAt != deadline {
+	state, err = codes.Send(t.Context(), emailTestUUID, "192.0.2.1", "login", "eric", "eric@example.com", 1, 1)
+	if !errors.Is(err, ErrEmailCooldown) || state.RetryAt != sent.RetryAt {
 		t.Fatal("cooldown not enforced", state, err)
 	}
 }
 
 func TestEmailCodeAtomicConsumption(t *testing.T) {
+	t.Parallel()
+	codes, store, _ := newEmailCodeTest(t)
+	now := time.Now().UnixMilli()
 	for index, scenario := range []struct {
 		code                string
 		attempts            int
 		delivered, consumed bool
 		expired             bool
-		valid, update       bool
+		valid               bool
 	}{
-		{"123456", 0, true, false, false, true, true},
-		{"000000", 0, true, false, false, false, true},
-		{"000000", 2, true, false, false, false, true},
-		{"123456", 3, true, false, false, false, false},
-		{"123456", 0, true, true, false, false, false},
-		{"123456", 0, false, false, false, false, false},
-		{"123456", 0, true, false, true, false, false},
+		{"123456", 0, true, false, false, true},
+		{"000000", 0, true, false, false, false},
+		{"000000", 2, true, false, false, false},
+		{"123456", 3, true, false, false, false},
+		{"123456", 0, true, true, false, false},
+		{"123456", 0, false, false, false, false},
+		{"123456", 0, true, false, true, false},
 	} {
 		t.Run(fmt.Sprintf("case-%d", index), func(t *testing.T) {
-			codes, mock, _ := newEmailCodeTest(t)
-			expires := time.Now().Add(time.Minute).UnixMilli()
+			vid := fmt.Sprintf("vid-case-%d", index)
+			exp := now + time.Minute.Milliseconds()
 			if scenario.expired {
-				expires = 1
+				exp = now - time.Minute.Milliseconds()
 			}
-			mock.ExpectQuery("SELECT code_hash, attempts").WithArgs("id", emailTestUUID, "login", "eric", "eric@example.com", int64(1), int64(2)).WillReturnRows(pgxmock.NewRows([]string{"hash", "attempts", "expires", "delivered", "consumed"}).AddRow(codes.digest("id", "123456"), scenario.attempts, expires, scenario.delivered, scenario.consumed))
-			if scenario.update {
-				mock.ExpectExec("UPDATE t_auth_email_code").WithArgs(scenario.valid || scenario.attempts == 2, pgxmock.AnyArg(), "id").WillReturnResult(pgxmock.NewResult("EXEC", 1))
+			var challengeID int64
+			if err := store.DB.QueryRow(t.Context(), `
+				INSERT INTO t_auth_email_challenge (created_at, verification_id, browser_uuid, purpose, identifier, recipient, user_id, credential_version, code_hash, attempts, consumed, expired_at)
+				VALUES ($1, $2, $3, $4, 'eric', 'eric@example.com', 1, 2, $5, $6, $7, $8)
+				RETURNING id
+			`, exp-60000, vid, emailTestUUID, emailPurposeLogin, codes.mac(vid, "123456"), scenario.attempts, scenario.consumed, exp).Scan(&challengeID); err != nil {
+				t.Fatal(err)
 			}
-			valid, err := codes.Consume(context.Background(), "id", emailTestUUID, "login", "eric", "eric@example.com", scenario.code, 1, 2)
+			outboxStatus := emailOutboxStatusPending
+			if scenario.delivered {
+				outboxStatus = emailOutboxStatusDelivered
+			}
+			dbtest.Exec(t, store, `
+				INSERT INTO t_auth_email_outbox (ticket_id, created_at, user_id, challenge_id, expired_at, credential_version, purpose, status, recipient, delivery_account, delivery_language, delivery_mac)
+				VALUES ($1, $2, 1, $3, $4, 2, $5, $6, 'eric@example.com', 'eric', 'en-US', $7)
+			`, vid, exp-60000, challengeID, exp, emailPurposeLogin, outboxStatus, codes.mac(vid, "123456"))
+
+			valid, err := codes.Consume(t.Context(), vid, emailTestUUID, "login", "eric", "eric@example.com", scenario.code, 1, 2)
 			if err != nil || valid != scenario.valid {
-				t.Fatal(valid, err)
+				t.Fatalf("valid=%v want=%v err=%v", valid, scenario.valid, err)
 			}
 		})
 	}
 }
 
 func TestEmailSliderSupportsLongValidAddresses(t *testing.T) {
+	t.Parallel()
 	m, _, _ := newAuthTestModule(t)
 	address := strings.Repeat("a", 60) + "@" + strings.Repeat("b", 60) + ".example.com"
 	if _, err := normalizeEmail(address); err != nil {
@@ -153,6 +176,7 @@ func TestEmailSliderSupportsLongValidAddresses(t *testing.T) {
 }
 
 func TestEmailSendLimitValidation(t *testing.T) {
+	t.Parallel()
 	codes, _, _ := newEmailCodeTest(t)
 	for _, limit := range []int{-1, 0, 1, 3, 5} {
 		cfg := emailTestConfig()
@@ -165,16 +189,28 @@ func TestEmailSendLimitValidation(t *testing.T) {
 }
 
 func TestHistoryRetentionValidation(t *testing.T) {
+	t.Parallel()
 	codes, _, _ := newEmailCodeTest(t)
-	for _, days := range []int{-1, 0, 1, 30, 106751, 106752} {
+	for _, days := range []int{-1, 0, 1, 7, 106751, 106752} {
 		cfg := emailTestConfig()
-		cfg.HistoryRetentionDays = days
+		cfg.TicketRetentionDays = days
 		got, err := NewEmailCodes(codes.store, codes.sender, cfg, authTestKey)
 		if (err != nil) != (days < 0 || days > 106751) {
-			t.Fatalf("days %d: %v", days, err)
+			t.Fatalf("ticket days %d: %v", days, err)
 		}
-		if days == 0 && got.config.HistoryRetentionDays != 30 {
-			t.Fatal("missing default retention")
+		if days == 0 && (got.config.TicketRetentionDays != 7 || got.config.RecoveryRetentionDays != 30) {
+			t.Fatalf("missing default retention: ticket=%d recovery=%d", got.config.TicketRetentionDays, got.config.RecoveryRetentionDays)
+		}
+	}
+	for _, days := range []int{-1, 0, 1, 30, 106751, 106752} {
+		cfg := emailTestConfig()
+		cfg.RecoveryRetentionDays = days
+		got, err := NewEmailCodes(codes.store, codes.sender, cfg, authTestKey)
+		if (err != nil) != (days < 0 || days > 106751) {
+			t.Fatalf("recovery days %d: %v", days, err)
+		}
+		if days == 0 && (got.config.TicketRetentionDays != 7 || got.config.RecoveryRetentionDays != 30) {
+			t.Fatalf("missing default retention: ticket=%d recovery=%d", got.config.TicketRetentionDays, got.config.RecoveryRetentionDays)
 		}
 	}
 }

@@ -32,7 +32,7 @@ SERVICE_EMAIL_SKIPDELIVERY=true make run
 
 This completes queued deliveries without SMTP. Set `SERVICE_EMAIL_ENABLED=false`
 instead to disable email. Configure `auth.email.unlinkURL` and
-`auth.email.auditURL` with the actual frontend URLs for email action links.
+`auth.email.recoveryURL` with the actual frontend URLs for email action links.
 
 ### Sent email for end-to-end tests
 

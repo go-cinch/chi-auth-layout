@@ -12,6 +12,7 @@ import (
 )
 
 func TestConfiguredAuditLimitsPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	limits, _ := pagination.New(100, 100)
 	settings := config.DefaultAudit()
@@ -20,7 +21,7 @@ func TestConfiguredAuditLimitsPostgres(t *testing.T) {
 	settings.ExportMaxRows = 2
 	m := audit.New(store, limits, settings)
 	for i := 0; i < 3; i++ {
-		if err := m.RecordHTTP(t.Context(), auditctx.Event{Kind: "login", Status: 200, OccurredAt: time.Now().Add(-time.Minute).UnixMilli(), Username: "config-test"}); err != nil {
+		if err := m.RecordHTTP(t.Context(), auditctx.Event{Kind: "login", Module: "auth", Path: "/pub/login", Status: 200, OccurredAt: time.Now().Add(-time.Minute).UnixMilli(), Username: "config-test"}); err != nil {
 			t.Fatal(err)
 		}
 	}

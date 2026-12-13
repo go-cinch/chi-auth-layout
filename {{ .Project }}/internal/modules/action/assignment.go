@@ -8,7 +8,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/code"
@@ -16,9 +15,17 @@ import (
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
 
-const permissionMutationLockSQL = `SELECT pg_advisory_xact_lock(73482301991337)`
+const PermissionMutationLockSQL = `SELECT pg_advisory_xact_lock(hashtextextended(COALESCE(current_schema(), ''), 73482301991337))`
 
 func (m *Module) checkNewDefinition(ctx context.Context, catalog localization.Catalog, word string, config Config) error {
+	return m.checkDefinition(ctx, catalog, 0, word, config)
+}
+
+func (m *Module) checkUpdatedDefinition(ctx context.Context, catalog localization.Catalog, id int64, word string, config Config) error {
+	return m.checkDefinition(ctx, catalog, id, word, config)
+}
+
+func (m *Module) checkDefinition(ctx context.Context, catalog localization.Catalog, excludeID int64, word string, config Config) error {
 	selected, err := assignmentBindings(catalog, word, config)
 	if err != nil {
 		return err
@@ -30,6 +37,9 @@ func (m *Module) checkNewDefinition(ctx context.Context, catalog localization.Ca
 	}
 	duplicate := false
 	for _, candidate := range candidates {
+		if excludeID > 0 && candidate.ID == excludeID {
+			continue
+		}
 		if candidate.Word == word {
 			return ErrConflict
 		}
@@ -42,7 +52,7 @@ func (m *Module) checkNewDefinition(ctx context.Context, catalog localization.Ca
 		}) {
 			duplicate = true
 		}
-		if slices.EqualFunc(selected, known, func(a, b ResourceBinding) bool {
+		if len(selected) > 0 && slices.EqualFunc(selected, known, func(a, b ResourceBinding) bool {
 			return a.ResourceKey == b.ResourceKey && a.Operation == b.Operation && slices.Equal(a.FeatureKeys, b.FeatureKeys)
 		}) {
 			duplicate = true
@@ -76,7 +86,7 @@ func (m *Module) ResolveAssignment(ctx context.Context, resource, operation stri
 		return nil, err
 	}
 	executor := m.store.SQL(ctx)
-	if _, err := executor.Exec(ctx, permissionMutationLockSQL); err != nil {
+	if _, err := executor.Exec(ctx, PermissionMutationLockSQL); err != nil {
 		return nil, err
 	}
 	if m.definitions == nil {
@@ -94,6 +104,9 @@ func (m *Module) ResolveAssignment(ctx context.Context, resource, operation stri
 	}
 	selected, err := normalizedAssignment(catalog, bindings)
 	if err != nil {
+		return nil, err
+	}
+	if err := m.requireAssignmentAllowed(ctx, selected, catalog); err != nil {
 		return nil, err
 	}
 	codes := []string{}
@@ -170,21 +183,6 @@ func assignmentBindings(catalog localization.Catalog, word string, config Config
 	if bindings, explicit := configBindings(config); explicit {
 		return normalizedAssignment(catalog, bindings)
 	}
-	scope := strings.Split(word, ":")[0]
-	if config.Builtin == "all" {
-		keys := []string{}
-		for key, node := range catalog.ResourceCatalog.Resources {
-			if strings.HasPrefix(key, scope+":") && node.Kind == "resource" && node.PermissionScope == "*" {
-				keys = append(keys, key)
-			}
-		}
-		sort.Strings(keys)
-		if len(keys) > 0 {
-			return normalizedAssignment(catalog, []ResourceBinding{
-				{ResourceKey: keys[0], Operation: "*", FeatureKeys: []string{}},
-			})
-		}
-	}
 	if config.Builtin == "default" && config.ResourceKeys != nil {
 		bindings := []ResourceBinding{}
 		for _, key := range *config.ResourceKeys {
@@ -207,7 +205,7 @@ func assignmentBindings(catalog localization.Catalog, word string, config Config
 }
 
 func assignmentCandidates(ctx context.Context, executor db.SQLExecutor, scopes []string) ([]Action, error) {
-	rows, err := executor.Query(ctx, `SELECT code, word, config - 'ui' - 'endpoints' FROM t_action WHERE scope = ANY($1) ORDER BY id`, scopes)
+	rows, err := executor.Query(ctx, `SELECT id, code, word, config FROM t_action WHERE scope = ANY($1) ORDER BY id`, scopes)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +213,7 @@ func assignmentCandidates(ctx context.Context, executor db.SQLExecutor, scopes [
 	result := []Action{}
 	for rows.Next() {
 		var action Action
-		if err := rows.Scan(&action.Code, &action.Word, &action.Config); err != nil {
+		if err := rows.Scan(&action.ID, &action.Code, &action.Word, &action.Config); err != nil {
 			return nil, err
 		}
 		result = append(result, action)
@@ -264,16 +262,15 @@ func (m *Module) createAssignmentAction(ctx context.Context, catalog localizatio
 		}
 		word := scope + ":" + operation + ":assigned:p" + strings.ToLower(actionCode)
 		bindings := []ResourceBinding{binding}
-		config := Config{Bindings: &bindings, UI: []UIBinding{}, Endpoints: []Endpoint{}}
+		config := Config{Bindings: &bindings}
 		if err := resolveStoredConfig(catalog, word, &config); err != nil {
 			return "", err
 		}
-		encoded, err := json.Marshal(config)
+		encoded, err := marshalStoredConfig(config)
 		if err != nil {
 			return "", err
 		}
-		now := time.Now().UnixMilli()
-		result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_action (created_at, updated_at, code, action_group, word, config) VALUES ($1,$1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`, now, actionCode, group, word, string(encoded))
+		result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_action (code, action_group, word, config) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`, actionCode, group, word, string(encoded))
 		if err != nil {
 			return "", fmt.Errorf("create assignment action: %w", err)
 		}
@@ -283,4 +280,19 @@ func (m *Module) createAssignmentAction(ctx context.Context, catalog localizatio
 		}
 	}
 	return "", errors.New("generate unique assignment action")
+}
+
+type actionAssignmentPolicy interface {
+	RequireActionAssignmentAllowed(context.Context, []ResourceBinding, localization.Catalog) error
+}
+
+func (m *Module) requireAssignmentAllowed(ctx context.Context, bindings []ResourceBinding, catalog localization.Catalog) error {
+	if len(bindings) == 0 || m.administration == nil {
+		return nil
+	}
+	policy, ok := m.administration.(actionAssignmentPolicy)
+	if !ok {
+		return authn.ErrPermissionAdministrationRequired
+	}
+	return policy.RequireActionAssignmentAllowed(ctx, bindings, catalog)
 }

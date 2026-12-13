@@ -6,6 +6,7 @@ import (
 )
 
 func TestConfiguredMFALoginTicketLifetime(t *testing.T) {
+	t.Parallel()
 	m, _, ctx, identity, state := newVerificationTest(t)
 	m.verification.config.LoginTicketTTL = 37500 * time.Millisecond
 	started := time.Now()

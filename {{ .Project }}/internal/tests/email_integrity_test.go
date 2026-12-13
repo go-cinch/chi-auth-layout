@@ -13,6 +13,7 @@ type asyncTestSink struct{ emailSink }
 func (*asyncTestSink) TestReady() bool { return true }
 
 func TestEmailQueuesRejectDatabaseTampering(t *testing.T) {
+	t.Parallel()
 	for _, kind := range []string{"auth", "test"} {
 		for _, mutation := range []string{"valid", "recipient", "parameters", "signature"} {
 			t.Run(kind+"/"+mutation, func(t *testing.T) {
@@ -46,11 +47,11 @@ func TestEmailQueuesRejectDatabaseTampering(t *testing.T) {
 				if kind == "auth" {
 					switch mutation {
 					case "recipient":
-						query = `UPDATE t_auth_email_code SET recipient='attacker@example.test'`
+						query = `UPDATE t_auth_email_outbox SET recipient='attacker@example.test'`
 					case "parameters":
-						query = `UPDATE t_auth_email_code SET delivery_account='forged'`
+						query = `UPDATE t_auth_email_outbox SET delivery_account='forged'`
 					case "signature":
-						query = `UPDATE t_auth_email_code SET delivery_mac=''`
+						query = `UPDATE t_auth_email_outbox SET delivery_mac=decode(repeat('00', 32), 'hex')`
 					}
 				} else {
 					switch mutation {
@@ -75,7 +76,7 @@ func TestEmailQueuesRejectDatabaseTampering(t *testing.T) {
 				done := false
 				for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 					if kind == "auth" {
-						err = store.DB.QueryRow(ctx, `SELECT delivered OR consumed FROM t_auth_email_code WHERE verification_id=$1`, ticket).Scan(&done)
+						err = store.DB.QueryRow(ctx, `SELECT status IN (2, 3) FROM t_auth_email_outbox WHERE ticket_id=$1`, ticket).Scan(&done)
 					} else {
 						err = store.DB.QueryRow(ctx, `SELECT state IN ('completed','cancelled','discarded') FROM river_job WHERE kind='mail_template_test_deliver'`).Scan(&done)
 					}

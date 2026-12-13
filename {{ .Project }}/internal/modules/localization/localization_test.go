@@ -3,10 +3,12 @@ package localization
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 )
 
 func TestDynamicLanguageRegistrationAndReplacement(t *testing.T) {
+	t.Parallel()
 	localizer := New()
 	_ = localizer
 	t.Cleanup(localizer.Reset)
@@ -16,6 +18,14 @@ func TestDynamicLanguageRegistrationAndReplacement(t *testing.T) {
 	}
 	if localizer.Match("fr-CA") != "fr-FR" || localizer.Match("") != "fr-FR" || localizer.Match("zh-CN") != Chinese {
 		t.Fatal("dynamic locale negotiation failed")
+	}
+	if localizer.DefaultLocale() != "fr-FR" || !reflect.DeepEqual(localizer.EnabledLocales(), []string{"fr-FR", Chinese}) {
+		t.Fatalf("configured locales = %q %v", localizer.DefaultLocale(), localizer.EnabledLocales())
+	}
+	enabledCopy := localizer.EnabledLocales()
+	enabledCopy[0] = "changed"
+	if localizer.EnabledLocales()[0] != "fr-FR" {
+		t.Fatal("caller mutated enabled locales")
 	}
 	if localizer.Translate("fr-FR", "USER_NOT_FOUND", "fallback") != "Utilisateur introuvable" || localizer.Translate(Chinese, "CUSTOM", "") != "你好" {
 		t.Fatal("dictionary messages not used")
@@ -48,6 +58,7 @@ func TestDynamicLanguageRegistrationAndReplacement(t *testing.T) {
 }
 
 func TestCatalogValidation(t *testing.T) {
+	t.Parallel()
 	localizer := New()
 	_ = localizer
 	for _, raw := range []string{
@@ -56,14 +67,30 @@ func TestCatalogValidation(t *testing.T) {
 		`{"schema_version":2,"default_locale":"bad_!","locales":[{"tag":"bad_!","name":"Invalid","enabled":true}],"messages":{"bad_!":{}}}`,
 		`{"schema_version":2,"default_locale":"en-US","locales":[{"tag":"en-US","name":"English","enabled":true},{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{}}}`,
 		`{"schema_version":2,"default_locale":"en-US","locales":[{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{},"fr-FR":{}}}`,
+		`{"schema_version":2,"default_locale":"x-custom","locales":[{"tag":"x-custom","name":"Private","enabled":true}],"messages":{"x-custom":{}}}`,
+		`{"schema_version":2,"default_locale":"en-US-u-ca-buddhist-nu-thai-tz-usnyc","locales":[{"tag":"en-US-u-ca-buddhist-nu-thai-tz-usnyc","name":"Too Long Tag","enabled":true}],"messages":{"en-US-u-ca-buddhist-nu-thai-tz-usnyc":{}}}`,
+		`{"schema_version":2,"default_locale":"en-US","locales":[{"tag":"en-US","name":"` + strings.Repeat("a", 101) + `","enabled":true}],"messages":{"en-US":{}}}`,
+		`{"schema_version":2,"default_locale":"en-US","scopes":["` + strings.Repeat("a", 33) + `"],"locales":[{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{}}}`,
+		`{"schema_version":2,"default_locale":"en-US","locales":[{"tag":"en-US","name":"Eng\u0000lish","enabled":true}],"messages":{"en-US":{}}}`,
+		`{"schema_version":2,"default_locale":"en-US","locales":[{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{"backend":{"KEY":"bad\u0000val"}}}}`,
 	} {
 		if _, err := Parse([]byte(raw)); err == nil {
 			t.Errorf("accepted invalid catalog: %s", raw)
 		}
 	}
+	// Leading/trailing whitespace around a 100-rune locale name trims cleanly to fit VARCHAR(100).
+	name100 := strings.Repeat("语", 100)
+	parsed, err := Parse([]byte(`{"schema_version":2,"default_locale":"en-US","scopes":["` + strings.Repeat("s", 32) + `"],"locales":[{"tag":"en-US","name":" ` + name100 + ` ","enabled":true}],"messages":{"en-US":{}}}`))
+	if err != nil {
+		t.Fatalf("expected trimmed 100-rune name and 32-char scope to pass: %v", err)
+	}
+	if parsed.Locales[0].Name != name100 {
+		t.Fatalf("locale name was not trimmed: got len %d", len(parsed.Locales[0].Name))
+	}
 }
 
 func TestLabelSnapshotUsesDefaultAndIsDetached(t *testing.T) {
+	t.Parallel()
 	localizer := New()
 	_ = localizer
 	t.Cleanup(localizer.Reset)
@@ -89,6 +116,7 @@ func TestLabelSnapshotUsesDefaultAndIsDetached(t *testing.T) {
 }
 
 func TestCatalogInstancesAndDetachedSnapshots(t *testing.T) {
+	t.Parallel()
 	first, second := New(), New()
 	catalog := first.Current()
 	catalog.DefaultLocale = "fr-FR"
@@ -109,12 +137,6 @@ func TestCatalogInstancesAndDetachedSnapshots(t *testing.T) {
 	if first.Translate("fr-FR", "CUSTOM", "") != "Bonjour" {
 		t.Fatal("snapshot mutation escaped")
 	}
-	scopes, operations := first.ScopeMetadata()
-	scopes[0] = "changed"
-	operations[0] = "changed"
-	if reflect.DeepEqual(scopes, first.Current().Scopes) || reflect.DeepEqual(operations, first.Current().Operations) {
-		t.Fatal("metadata mutation escaped")
-	}
 	if first.Match("invalid_!") != "fr-FR" {
 		t.Fatal("invalid header lost configured default")
 	}
@@ -126,6 +148,7 @@ type countedMessage struct{ calls *int }
 func (m countedMessage) MarshalJSON() ([]byte, error) { *m.calls++; return []byte(`"label"`), nil }
 
 func TestSelectedCatalogSkipsUnrequestedSerialization(t *testing.T) {
+	t.Parallel()
 	m := New()
 	calls := 0
 	c := m.active.Load()
@@ -157,5 +180,93 @@ func TestSelectedCatalogSkipsUnrequestedSerialization(t *testing.T) {
 	frontend.Messages[English].Frontend["label"] = "mutated"
 	if m.Translate(English, "label", "fallback") != "fallback" {
 		t.Fatal("public mutation escaped")
+	}
+}
+
+func TestDisabledScopes(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{
+		"schema_version":2,
+		"default_locale":"en-US",
+		"scopes":["admin","h5","mini"],
+		"disabled_scopes":["h5","mini"],
+		"locales":[{"tag":"en-US","name":"English","enabled":true}],
+		"messages":{"en-US":{"backend":{},"frontend":{}}}
+	}`)
+	catalog, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("parse disabled scopes failed: %v", err)
+	}
+	if got := catalog.EnabledScopes(); len(got) != 1 || got[0] != "admin" {
+		t.Fatalf("enabled scopes = %v, want [admin]", got)
+	}
+	for _, invalid := range []string{
+		`{"schema_version":2,"default_locale":"en-US","scopes":["admin"],"disabled_scopes":["admin"],"locales":[{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{"backend":{},"frontend":{}}}}`,
+		`{"schema_version":2,"default_locale":"en-US","scopes":["admin","h5"],"disabled_scopes":["unknown"],"locales":[{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{"backend":{},"frontend":{}}}}`,
+		`{"schema_version":2,"default_locale":"en-US","scopes":["admin","h5"],"disabled_scopes":["h5","h5"],"locales":[{"tag":"en-US","name":"English","enabled":true}],"messages":{"en-US":{"backend":{},"frontend":{}}}}`,
+	} {
+		if _, err := Parse([]byte(invalid)); err == nil {
+			t.Fatalf("expected invalid disabled_scopes error for %s", invalid)
+		}
+	}
+	m := New()
+	if err := m.Install(raw); err != nil {
+		t.Fatal(err)
+	}
+	public := m.PublicCatalog("scopes", "enabled_scopes")
+	encoded, err := json.Marshal(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(encoded, &payload); err != nil {
+		t.Fatal(err)
+	}
+	enabled, _ := payload["enabled_scopes"].([]any)
+	if len(enabled) != 1 || enabled[0] != "admin" {
+		t.Fatalf("public enabled_scopes = %s", encoded)
+	}
+}
+
+func TestMatchEnabledDoesNotFallBackToDefault(t *testing.T) {
+	t.Parallel()
+	raw := []byte(`{
+		"schema_version":2,
+		"default_locale":"ja-JP",
+		"locales":[
+			{"tag":"ja-JP","name":"日本語","enabled":true},
+			{"tag":"en-US","name":"English","enabled":true},
+			{"tag":"zh-CN","name":"简体中文","enabled":false}
+		],
+		"messages":{
+			"ja-JP":{"backend":{},"frontend":{}},
+			"en-US":{"backend":{},"frontend":{}},
+			"zh-CN":{"backend":{},"frontend":{}}
+		}
+	}`)
+	m := New()
+	if err := m.Install(raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		header string
+		want   string
+		ok     bool
+	}{
+		{"", "", false},
+		{"*", "", false},
+		{"invalid_!", "", false},
+		{"fr-FR", "", false},
+		{"zh-CN", "", false},
+		{"en-US;q=0,ja-JP;q=0", "", false},
+		{"ja", "ja-JP", true},
+		{"ja-JP", "ja-JP", true},
+		{"en", "en-US", true},
+		{"fr-FR,en-GB;q=0.7", "en-US", true},
+	} {
+		got, ok := m.MatchEnabled(tc.header)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("MatchEnabled(%q) = (%q, %v), want (%q, %v)", tc.header, got, ok, tc.want, tc.ok)
+		}
 	}
 }

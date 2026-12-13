@@ -11,6 +11,7 @@ import (
 	"unicode"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
+	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/common/server"
@@ -38,12 +39,14 @@ func (m *Module) HTTP() http.Handler {
 	r.Get("/operation/option", m.options)
 	r.Get("/operation/export", m.export)
 	r.Get("/operation/detail/{id}", m.get)
+	r.Get("/self/login", m.listSelf)
+	r.Get("/self/operation", m.listSelf)
 	return r
 
 }
 
 func kind(r *http.Request) string {
-	if strings.HasPrefix(r.URL.Path, "/audit/login") {
+	if strings.HasPrefix(r.URL.Path, "/audit/login") || strings.HasPrefix(r.URL.Path, "/audit/self/login") {
 		return "login"
 	}
 	return "operation"
@@ -57,14 +60,13 @@ func parse(r *http.Request, settings config.AuditConfig) (Filter, error) {
 	return parseQuery(r, query, settings)
 }
 
-func parseQuery(r *http.Request, q url.Values, settings config.AuditConfig) (Filter, error) {
+func parseCommonQuery(r *http.Request, q url.Values, keys []string) (Filter, error) {
 	f := Filter{Kind: kind(r)}
-	for _, key := range []string{"q", "module", "result", "from", "to", "time_zone", "p", "s", "weekday", "hour", "username", "user_id", "ip", "path", "sort"} {
+	for _, key := range keys {
 		if v, ok := q[key]; ok && (len(v) != 1 || v[0] == "") {
 			return f, ErrFilter
 		}
 	}
-	f.Username = q.Get("username")
 	f.IP = q.Get("ip")
 	f.Path = q.Get("path")
 	f.Sort = q.Get("sort")
@@ -72,7 +74,7 @@ func parseQuery(r *http.Request, q url.Values, settings config.AuditConfig) (Fil
 	f.Module = q.Get("module")
 	f.Result = q.Get("result")
 	f.Timezone = q.Get("time_zone")
-	for key, target := range map[string]**int64{"from": &f.From, "to": &f.To, "user_id": &f.UserID} {
+	for key, target := range map[string]**int64{"from": &f.From, "to": &f.To} {
 		if v, ok := q[key]; ok {
 			n, e := strconv.ParseInt(v[0], 10, 64)
 			if e != nil || n < 0 {
@@ -90,6 +92,35 @@ func parseQuery(r *http.Request, q url.Values, settings config.AuditConfig) (Fil
 			i := int32(n)
 			*target = &i
 		}
+	}
+	return f, nil
+}
+
+func parseQuery(r *http.Request, q url.Values, settings config.AuditConfig) (Filter, error) {
+	f, err := parseCommonQuery(r, q, []string{"q", "module", "result", "from", "to", "time_zone", "p", "s", "weekday", "hour", "username", "user_id", "ip", "path", "sort"})
+	if err != nil {
+		return f, err
+	}
+	f.Username = q.Get("username")
+	if v, ok := q["user_id"]; ok {
+		n, e := strconv.ParseInt(v[0], 10, 64)
+		if e != nil || n < 0 {
+			return f, ErrFilter
+		}
+		f.UserID = &n
+	}
+	return normalize(f, settings)
+}
+
+func parseSelfQuery(r *http.Request, q url.Values, settings config.AuditConfig) (Filter, error) {
+	for key := range q {
+		if key == "username" || key == "user_id" {
+			return Filter{}, ErrFilter
+		}
+	}
+	f, err := parseCommonQuery(r, q, []string{"q", "module", "result", "from", "to", "time_zone", "p", "s", "weekday", "hour", "ip", "path", "sort"})
+	if err != nil {
+		return f, err
 	}
 	return normalize(f, settings)
 }
@@ -127,6 +158,35 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := m.List(r.Context(), f)
+	if err != nil {
+		replyError(w, r, err)
+		return
+	}
+	server.WriteOK(w, result)
+}
+
+func (m *Module) listSelf(w http.ResponseWriter, r *http.Request) {
+	identity, ok := authn.FromContext(r.Context())
+	if !ok || identity.UserID <= 0 {
+		server.WriteError(w, r, http.StatusUnauthorized, apperror.Unauthorized)
+		return
+	}
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		replyError(w, r, ErrFilter)
+		return
+	}
+	f, err := parseSelfQuery(r, query, m.settings)
+	if err != nil {
+		replyError(w, r, err)
+		return
+	}
+	f.Fields, err = report.ParseFields(query, listFields...)
+	if err != nil {
+		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
+		return
+	}
+	result, err := m.ListSelf(r.Context(), identity.UserID, f)
 	if err != nil {
 		replyError(w, r, err)
 		return
@@ -247,7 +307,7 @@ func (m *Module) AuditTarget(method, path string) auditctx.Target {
 	}
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	switch parts[0] {
-	case "user", "role", "action", "user-group", "dictionary", "msg":
+	case "user", "role", "action", "user-group", "dictionary", "metadata", "msg", "mail-template":
 		target = auditctx.Target{Kind: "operation", Module: parts[0], ResourceType: parts[0]}
 	case "auth":
 		if !authEndpoint {
@@ -266,7 +326,27 @@ func (m *Module) AuditTarget(method, path string) auditctx.Target {
 				}
 				return auditctx.Target{Kind: "operation", Module: "auth", Operation: operation, ResourceType: "user", OmitPayload: true}
 			}
-		case "/auth/email/bind", "/auth/email/unbind/request", "/auth/email/unbind", "/auth/pub/email/unbind":
+		case "/auth/pub/login/email-code", "/auth/email/code", "/auth/email/change/code", "/auth/email/sensitive-code", "/auth/totp/recovery/email-code", "/auth/pub/totp/reset/email-code":
+			if method != http.MethodPost {
+				return target
+			}
+			var operation string
+			switch relative {
+			case "/pub/login/email-code":
+				operation = "send_login_email_code"
+			case "/email/code":
+				operation = "send_bind_email_code"
+			case "/email/change/code":
+				operation = "send_change_email_code"
+			case "/email/sensitive-code":
+				operation = "send_sensitive_email_code"
+			case "/totp/recovery/email-code":
+				operation = "send_totp_recovery_code"
+			case "/pub/totp/reset/email-code":
+				operation = "send_totp_reset_code"
+			}
+			return auditctx.Target{Kind: "operation", Module: "auth", Operation: operation, ResourceType: "user", OmitPayload: true}
+		case "/auth/email/bind", "/auth/email/change", "/auth/email/unbind/request", "/auth/email/unbind", "/auth/pub/email/unbind", "/auth/pub/email/recovery/confirm":
 			if method != http.MethodPost {
 				return target
 			}
@@ -274,12 +354,20 @@ func (m *Module) AuditTarget(method, path string) auditctx.Target {
 			switch relative {
 			case "/email/bind":
 				operation = "bind_email"
+			case "/email/change":
+				operation = "change_email"
 			case "/email/unbind/request":
 				operation = "request_email_unlink"
 			case "/pub/email/unbind":
 				operation = "confirm_email_unlink"
+			case "/pub/email/recovery/confirm":
+				operation = "confirm_email_recovery"
 			}
 			return auditctx.Target{Kind: "operation", Module: "auth", Operation: operation, ResourceType: "user", OmitPayload: true}
+		case "/auth/info":
+			if method == http.MethodPatch {
+				target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "update_profile", ResourceType: "user"}
+			}
 		case "/auth/pub/register":
 			target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "register", ResourceType: "user"}
 		case "/auth/change/pwd":
@@ -288,7 +376,7 @@ func (m *Module) AuditTarget(method, path string) auditctx.Target {
 			target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "reset_password", ResourceType: "user"}
 		case "/auth/totp/confirm":
 			target = auditctx.Target{Kind: "operation", Module: "auth", Operation: "bind_totp", ResourceType: "user"}
-		case "/auth/logout", "/auth/pub/logout":
+		case "/auth/pub/logout":
 			if method != http.MethodPost {
 				return target
 			}
@@ -307,6 +395,13 @@ func (m *Module) AuditTarget(method, path string) auditctx.Target {
 			target.ResourceID = parts[1]
 			target.Operation = strings.ReplaceAll(parts[2], "-", "_")
 			target.OmitPayload = parts[2] == "reset-password"
+		}
+	}
+	if method == http.MethodPost && len(parts) == 3 && parts[0] == "mail-template" {
+		switch parts[2] {
+		case "publish", "test-send":
+			target.ResourceID = parts[1]
+			target.Operation = strings.ReplaceAll(parts[2], "-", "_")
 		}
 	}
 	if target.Operation == "" {

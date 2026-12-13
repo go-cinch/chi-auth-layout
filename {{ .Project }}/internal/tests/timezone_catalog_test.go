@@ -6,6 +6,7 @@ import (
 )
 
 func TestTimezoneCatalogMigration(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	var raw []byte

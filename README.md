@@ -4,8 +4,8 @@ A Go authentication service scaffold with PostgreSQL, built on `net/http` and
 [`go-chi/chi`](https://github.com/go-chi/chi).
 
 Every generated project includes authentication, PostgreSQL support, embedded
-migrations and the auth, user, role, action, usergroup, dictionary and msg
-modules. These are required capabilities and cannot be excluded at generation
+migrations and the auth, user, role, action, usergroup, dictionary, metadata,
+audit, mailtemplate and msg modules. These are required capabilities and cannot be excluded at generation
 time. `database.migrate` in `conf/database.yml` controls whether migrations run
 at startup; setting it to `false` retains the migration files and every module.
 
@@ -137,7 +137,8 @@ The command does not reset PostgreSQL or Redis. With `DELETE_OLD_SQL=true`, an
 existing database may need migration reconciliation before the service starts.
 
 The **Sync Auth to Demos** workflow calls this same `make local` target.
-Push-triggered runs use the Makefile defaults. Manual runs can override
+Push-triggered runs use the Makefile defaults except `ONLY_SUPER=false` (so the
+demo keeps its sample accounts). Manual runs can override
 `DELETE_OLD_SQL`, `ENABLE_GRPC` and `ONLY_SUPER`; selecting `default` leaves
 the corresponding Makefile setting in control.
 
@@ -210,15 +211,15 @@ HTML/text branding. Set `EMAIL_LOGO_URL` (Scaffold: `email_logo_url`) to replace
 the mail-template logo URL with any `http(s)://` URL or `data:image/*;base64,...`
 URI (defaults to `https://vben-antd-vue3-admin.go-cinch.top/logo.png`,
 independent of `BRAND_DOMAIN`). The trusted email
-unlink/audit URLs remain explicit `email_unlink_url`/`email_audit_url` inputs
+unlink/recovery URLs remain explicit `email_unlink_url`/`email_recovery_url` inputs
 because their frontend origin, route and hash mode depend on the deployment.
 `make local` keeps its explicit local frontend URL defaults.
 
-The generated dictionary seed SQL uses the same brand as the frontend's bundled
-Chinese and English messages. `Project`, `service_name`, and `module_name` remain
-independent service identifiers. This changes new projects, not an initialized
-database; `make local` with its default `DELETE_OLD_SQL=false` preserves existing
-SQL and dictionary data.
+The generated metadata and dictionary seed SQL uses the same brand as the
+frontend's bundled Chinese and English messages. `Project`, `service_name`, and
+`module_name` remain independent service identifiers. This changes new projects,
+not an initialized database; `make local` with its default `DELETE_OLD_SQL=false`
+preserves existing SQL and seed data.
 
 Run `make test-branding` to check names, domains, email defaults, valid JSON in
 SQL, and invalid input rejection using temporary output directories.
@@ -290,9 +291,10 @@ The Swagger target URL and the HTTP listening address are configured separately.
 ## Captcha font assets
 
 Chinese captchas use Noto Sans CJK SC Medium (Noto Sans Medium), version 2.004,
-with embedded 64x64 grayscale glyphs and antialiased scaling/rotation. Generated
-auth projects include `POINT_CAPTCHA_FONT_LICENSE.txt` at their root, and their
-Docker images include it in `/app`.
+with embedded 64x64 1-bit monochrome glyphs (64-glyph zlib chunks) and
+antialiased scaling/rotation. Generated auth projects include
+`POINT_CAPTCHA_FONT_LICENSE.txt` at their root, and their Docker images include
+it in `/app`.
 
 To reproduce the glyph data, install Pillow for Python, download
 [NotoSansCJKsc-Medium.otf](https://github.com/notofonts/noto-cjk/blob/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Medium.otf),

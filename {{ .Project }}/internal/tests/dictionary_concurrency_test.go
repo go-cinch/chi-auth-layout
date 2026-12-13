@@ -11,14 +11,13 @@ import (
 )
 
 func TestDictionaryConditionalUpdatePostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, err := pagination.New(100, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	module, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	module, err := dictionary.New(store, dictionary.NewMemoryValueCache(), testDictionaryCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -27,10 +26,9 @@ func TestDictionaryConditionalUpdatePostgres(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// JSONB comparison must ignore key ordering and numeric formatting.
-	reordered := json.RawMessage("{\"b\":2, \"a\":1.0}")
 	next := json.RawMessage("{\"a\":2,\"b\":2}")
-	if _, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: next, ExpectedValue: reordered}); err != nil {
+	updatedFirst, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: next, ExpectedRevision: &value.Revision})
+	if err != nil {
 		t.Fatal(err)
 	}
 
@@ -40,7 +38,8 @@ func TestDictionaryConditionalUpdatePostgres(t *testing.T) {
 		go func() {
 			<-start
 			candidate := json.RawMessage(fmt.Sprintf("{\"winner\":%d}", i))
-			_, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: candidate, ExpectedValue: next})
+			rev := updatedFirst.Revision
+			_, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: candidate, ExpectedRevision: &rev})
 			results <- err
 		}()
 	}
@@ -60,10 +59,11 @@ func TestDictionaryConditionalUpdatePostgres(t *testing.T) {
 	if successes != 1 || conflicts != 1 {
 		t.Fatalf("successes=%d conflicts=%d; expected exactly one writer", successes, conflicts)
 	}
-	saved, err := module.Get(t.Context(), value.ID)
-	if err != nil {
-		t.Fatal(err)
+	listed, err := module.List(t.Context(), dictionary.ListDictionariesInput{Key: value.Key})
+	if err != nil || len(listed.Items) != 1 {
+		t.Fatalf("list dictionary = %+v, %v", listed, err)
 	}
+	saved := listed.Items[0]
 	var winner map[string]int
 	if err := json.Unmarshal(saved.Value, &winner); err != nil {
 		t.Fatal(err)
@@ -73,17 +73,18 @@ func TestDictionaryConditionalUpdatePostgres(t *testing.T) {
 	}
 
 	nullValue := json.RawMessage("null")
-	if _, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: nullValue, ExpectedValue: nullValue}); !errors.Is(err, dictionary.ErrVersionConflict) {
-		t.Fatalf("comparing against JSON null: got %v, want version conflict", err)
+	staleRev := updatedFirst.Revision
+	if _, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: nullValue, ExpectedRevision: &staleRev}); !errors.Is(err, dictionary.ErrVersionConflict) {
+		t.Fatalf("stale expected_revision: got %v, want version conflict", err)
 	}
-	updated, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: nullValue, ExpectedValue: saved.Value})
+	updated, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: nullValue, ExpectedRevision: &saved.Revision})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if string(updated.Value) != "null" {
 		t.Fatalf("stored value = %s, want JSON null", updated.Value)
 	}
-	if _, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: next, ExpectedValue: nullValue}); err != nil {
+	if _, err := module.Update(t.Context(), value.ID, dictionary.UpdateDictionaryInput{Value: next, ExpectedRevision: &updated.Revision}); err != nil {
 		t.Fatalf("conditional update from JSON null: %v", err)
 	}
 }

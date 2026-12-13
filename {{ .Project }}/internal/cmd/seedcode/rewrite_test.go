@@ -11,7 +11,7 @@ import (
 func TestRewriteSeedCodesPreservesReferences(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "default-data.sql")
 	original := `INSERT INTO t_action (code) VALUES ('OLDCODEA'), ('OLDCODEB');
-INSERT INTO t_role (action) VALUES ('OLDCODEA,OLDCODEB');
+INSERT INTO t_role (action) VALUES ('{OLDCODEA,OLDCODEB}');
 INSERT INTO t_user (code) VALUES ('USERCODE');
 `
 	if err := os.WriteFile(path, []byte(original), 0o640); err != nil {
@@ -24,7 +24,7 @@ INSERT INTO t_user (code) VALUES ('USERCODE');
 		values = values[1:]
 		return value, nil
 	}
-	count, err := rewriteSeedCodes(path, generate)
+	count, err := rewriteSeedFiles([]string{path}, generate)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,11 +56,11 @@ func TestRewriteSeedFilesPreservesCrossFileReferences(t *testing.T) {
 	dir := t.TempDir()
 	paths := []string{filepath.Join(dir, "accounts.sql"), filepath.Join(dir, "actions.sql")}
 	inputs := []string{
-		"INSERT INTO t_role (action) VALUES ('OLDCODEB,OLDCODEA');\nINSERT INTO t_user (code) VALUES ('USERCODE');\n",
+		"INSERT INTO t_role (action) VALUES ('{OLDCODEB,OLDCODEA}');\nINSERT INTO t_user (code) VALUES ('USERCODE');\n",
 		"INSERT INTO t_action (code) VALUES ('OLDCODEA'), ('OLDCODEB');\n",
 	}
 	want := []string{
-		"INSERT INTO t_role (action) VALUES ('AAAAAAAA,BBBBBBBB');\nINSERT INTO t_user (code) VALUES ('23456789');\n",
+		"INSERT INTO t_role (action) VALUES ('{AAAAAAAA,BBBBBBBB}');\nINSERT INTO t_user (code) VALUES ('23456789');\n",
 		"INSERT INTO t_action (code) VALUES ('BBBBBBBB'), ('AAAAAAAA');\n",
 	}
 	for i, path := range paths {
@@ -114,7 +114,7 @@ func TestRewriteSeedFilesDoesNotWriteWhenAnotherFileIsMissing(t *testing.T) {
 
 func TestRewriteSeedCodesErrors(t *testing.T) {
 	t.Run("missing file", func(t *testing.T) {
-		if _, err := rewriteSeedCodes(filepath.Join(t.TempDir(), "missing.sql"), func() (string, error) { return "AAAAAAAA", nil }); err == nil {
+		if _, err := rewriteSeedFiles([]string{filepath.Join(t.TempDir(), "missing.sql")}, func() (string, error) { return "AAAAAAAA", nil }); err == nil {
 			t.Fatal("expected read error")
 		}
 	})
@@ -125,7 +125,7 @@ func TestRewriteSeedCodesErrors(t *testing.T) {
 		if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := rewriteSeedCodes(path, func() (string, error) {
+		if _, err := rewriteSeedFiles([]string{path}, func() (string, error) {
 			t.Fatal("generator called for SQL keywords")
 			return "", nil
 		}); err == nil {
@@ -143,7 +143,7 @@ func TestRewriteSeedCodesErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 		want := errors.New("random source failed")
-		if _, err := rewriteSeedCodes(path, func() (string, error) { return "", want }); !errors.Is(err, want) {
+		if _, err := rewriteSeedFiles([]string{path}, func() (string, error) { return "", want }); !errors.Is(err, want) {
 			t.Fatalf("error = %v, want wrapped generator failure", err)
 		}
 	})
@@ -153,7 +153,7 @@ func TestRewriteSeedCodesErrors(t *testing.T) {
 		if err := os.WriteFile(path, []byte("'OLD00001'\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := rewriteSeedCodes(path, func() (string, error) { return "ABC12345", nil }); err == nil {
+		if _, err := rewriteSeedFiles([]string{path}, func() (string, error) { return "ABC12345", nil }); err == nil {
 			t.Fatal("expected invalid-code error")
 		}
 	})
@@ -163,14 +163,14 @@ func TestRewriteSeedCodesPreservesSQLAndOtherValues(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "default-data.sql")
 	original := `-- +migrate Up
 INSERT INTO t_action (code) VALUES ('TRUNCATE'), ('IDENTITY');
-INSERT INTO t_role (action) VALUES ('TRUNCATE,IDENTITY');
+INSERT INTO t_role (action) VALUES ('{TRUNCATE,IDENTITY}');
 INSERT INTO t_dictionary (description) VALUES ('Keep TRUNCATE and IDENTITY'), ('Keep ''TRUNCATE''');
 -- +migrate Down
 TRUNCATE TABLE t_action RESTART IDENTITY;
 `
 	want := `-- +migrate Up
 INSERT INTO t_action (code) VALUES ('AAAAAAAA'), ('BBBBBBBB');
-INSERT INTO t_role (action) VALUES ('AAAAAAAA,BBBBBBBB');
+INSERT INTO t_role (action) VALUES ('{AAAAAAAA,BBBBBBBB}');
 INSERT INTO t_dictionary (description) VALUES ('Keep TRUNCATE and IDENTITY'), ('Keep ''TRUNCATE''');
 -- +migrate Down
 TRUNCATE TABLE t_action RESTART IDENTITY;
@@ -179,7 +179,7 @@ TRUNCATE TABLE t_action RESTART IDENTITY;
 		t.Fatal(err)
 	}
 	values := []string{"AAAAAAAA", "BBBBBBBB"}
-	count, err := rewriteSeedCodes(path, func() (string, error) {
+	count, err := rewriteSeedFiles([]string{path}, func() (string, error) {
 		if len(values) == 0 {
 			t.Fatal("generator called for a non-code value")
 		}

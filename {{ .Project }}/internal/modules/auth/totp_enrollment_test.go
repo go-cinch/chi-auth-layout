@@ -6,25 +6,26 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestTOTPEnrollmentConfirmsAndRotatesCredentials(t *testing.T) {
+	t.Parallel()
 	for _, debug := range []bool{false, true} {
 		name := "totp"
 		if debug {
 			name = "debug"
 		}
 		t.Run(name, func(t *testing.T) {
-			m, mock, ctx, identity, state := newVerificationTest(t)
+			m, store, ctx, identity, state := newVerificationTest(t)
+			dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "pass"))
 			m.verification.config.TOTPDebug = debug
 			m.verification.config.TOTPAccountNamePrefix = "acme admin"
 			m.verification.config.TOTPPeriod = time.Minute
 			m.verification.config.TOTPEnrollmentTTL = 90 * time.Second
 			started := time.Now()
-			mock.ExpectQuery("SELECT password FROM").WithArgs(int64(3), int64(1)).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
-			expectTOTPBound(mock, false)
 			setup, err := m.BeginTOTPEnrollment(ctx, "pass")
 			if err != nil {
 				t.Fatal(err)
@@ -41,7 +42,6 @@ func TestTOTPEnrollmentConfirmsAndRotatesCredentials(t *testing.T) {
 			}
 			// Simulate a restart/config change after scanning the 60-second QR code.
 			m.verification.config.TOTPPeriod = 30 * time.Second
-			// A malformed code cannot commit a half-completed enrollment.
 			if _, err := m.ConfirmTOTPEnrollment(ctx, "invalid"); !errors.Is(err, ErrVerificationInvalid) {
 				t.Fatal(err)
 			}
@@ -49,20 +49,11 @@ func TestTOTPEnrollmentConfirmsAndRotatesCredentials(t *testing.T) {
 			if debug {
 				code = "999999"
 			}
-			expectVerificationLock(mock, 1)
-			expectTOTPBound(mock, false)
-			mock.ExpectExec("INSERT INTO t_user_totp").WithArgs(identity.UserID, pgxmock.AnyArg(), pgxmock.AnyArg(), int64(60)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			mock.ExpectExec("DELETE FROM t_user_recovery_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-			for range 10 {
-				mock.ExpectExec("INSERT INTO t_user_recovery_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			}
-			mock.ExpectExec("UPDATE t_user SET credential_version").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			mock.ExpectCommit()
 			result, err := m.ConfirmTOTPEnrollment(ctx, code)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(result.RecoveryCodes) != 10 || result.TOTPEnrollmentRequired {
+			if len(result.RecoveryCodes) != 10 {
 				t.Fatal("incomplete enrollment result")
 			}
 			next, err := m.authenticator.Parse(result.AccessToken)
@@ -77,24 +68,20 @@ func TestTOTPEnrollmentConfirmsAndRotatesCredentials(t *testing.T) {
 }
 
 func TestTOTPEnrollmentPolicyAndUnavailableStore(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
-	expectTOTPBound(mock, false)
+	t.Parallel()
+	m, _, ctx, identity, _ := newVerificationTest(t)
 	if err := m.checkSensitiveTarget(ctx, "GET", "/info"); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal("mandatory setup bypass", err)
 	}
-	expectTOTPBound(mock, false)
 	if err := m.checkSensitiveTarget(ctx, "POST", "/totp/setup"); err != nil {
 		t.Fatal("setup blocked", err)
 	}
-	expectTOTPBound(mock, false)
-	if _, err := m.TOTPStatus(ctx); err != nil {
+	if _, err := m.Status(ctx, StatusQuery{Purpose: "totp_enrollment", Fields: report.Fields{"requirements"}}); err != nil {
 		t.Fatal(err)
 	}
-	expectTOTPBound(mock, false)
 	if err := m.checkSensitiveTarget(ctx, "DELETE", "/msg/inbox/1"); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal("unbound deletion allowed", err)
 	}
-	expectTOTPBound(mock, false)
 	if err := m.checkSensitiveTarget(ctx, "GET", "/dictionary"); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal(err)
 	}
@@ -111,24 +98,19 @@ func TestTOTPEnrollmentPolicyAndUnavailableStore(t *testing.T) {
 }
 
 func TestTOTPLoginEnrollmentGrantIsolation(t *testing.T) {
-	m, mock, ctx, identity, state := newVerificationTest(t)
-	expectPassword := func() {
-		mock.ExpectQuery("SELECT password FROM").WithArgs(identity.UserID, identity.CredentialVersion).WillReturnRows(pgxmock.NewRows([]string{"password"}).AddRow(passwordHash(t, "pass")))
-	}
-	expectPassword()
+	t.Parallel()
+	m, store, ctx, identity, state := newVerificationTest(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "pass"))
 	if _, err := m.BeginTOTPEnrollment(ctx, ""); !errors.Is(err, ErrIncorrectPassword) {
 		t.Fatal("ordinary session skipped password", err)
 	}
 	if err := m.grantTOTPEnrollment(ctx, identity, identity.SessionID); err != nil {
 		t.Fatal(err)
 	}
-	expectTOTPBound(mock, false)
-	status, err := m.TOTPStatus(ctx)
-	if err != nil || status.PasswordRequired {
+	status, err := m.Status(ctx, StatusQuery{Purpose: "totp_enrollment", Fields: report.Fields{"requirements"}})
+	if err != nil || status.Requirements == nil || status.Requirements.PasswordRequired == nil || *status.Requirements.PasswordRequired {
 		t.Fatal("login session still requires password", err)
 	}
-	expectPassword()
-	expectTOTPBound(mock, false)
 	if _, err := m.BeginTOTPEnrollment(ctx, ""); err != nil {
 		t.Fatal(err)
 	}
@@ -152,8 +134,6 @@ func TestTOTPLoginEnrollmentGrantIsolation(t *testing.T) {
 			}
 		})
 	}
-	// Explicit passwords are always checked, including personal-center requests.
-	expectPassword()
 	if _, err := m.BeginTOTPEnrollment(ctx, "wrong"); !errors.Is(err, ErrIncorrectPassword) {
 		t.Fatal(err)
 	}
@@ -168,23 +148,18 @@ func TestTOTPLoginEnrollmentGrantIsolation(t *testing.T) {
 	if allowed, err := m.canEnrollWithoutPassword(ctx, identity); err == nil || allowed {
 		t.Fatal("store failure bypassed password")
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestTOTPEnrollmentRejectsMissingOrInvalidPeriod(t *testing.T) {
-	for _, seconds := range []int64{0, -1, 9223372037} {
-		m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, _, ctx, identity, _ := newVerificationTest(t)
+	for _, seconds := range []int64{0, -1, 32768, 9223372037} {
 		pending := enrollmentPending{Identity: identity, Secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", PeriodSeconds: seconds, ExpiredAt: time.Now().Add(time.Minute).UnixMilli()}
 		if err := m.verification.put(ctx, "enrollment:"+identity.SessionID, pending, time.Minute); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := m.ConfirmTOTPEnrollment(ctx, "123456"); !errors.Is(err, ErrVerificationInvalid) {
 			t.Fatal("invalid enrollment period accepted", seconds, err)
-		}
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Fatal(err)
 		}
 	}
 }

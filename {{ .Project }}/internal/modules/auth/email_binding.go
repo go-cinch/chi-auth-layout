@@ -3,10 +3,10 @@ package auth
 import (
 	"context"
 	"errors"
-	"time"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 func (m *Module) requiresEmailBinding() bool {
@@ -35,9 +35,16 @@ func (m *Module) checkEmailTarget(ctx context.Context, method, target string) er
 	relative, owned := RelativeAuthHTTPPath(target, m.httpPath)
 	if owned && ownsAuthHTTPMethod(relative, method) {
 		switch relative {
-		case "/status", "/info", "/email/unbind/status", "/email/code/status", "/email/code", "/email/bind", "/challenge", "/logout", "/pub/logout", "/pub/refresh", "/totp", "/totp/challenge", "/totp/setup", "/totp/confirm", "/totp/test", "/reset/pwd":
+		case "/status", "/info", "/email/code", "/email/bind", "/email/change/verify", "/email/change/code", "/email/change", "/challenge", "/pub/logout", "/pub/refresh", "/totp/setup", "/totp/confirm", "/totp/test", "/reset/pwd":
 			return nil
 		}
+	}
+	return m.checkEmailBindingRequired(ctx)
+}
+
+func (m *Module) checkEmailBindingRequired(ctx context.Context) error {
+	if !m.requiresEmailBinding() {
+		return nil
 	}
 	var info UserInfo
 	if err := m.populateEmailInfo(ctx, &info); err != nil {
@@ -81,7 +88,7 @@ func (m *Module) BindEmail(ctx context.Context, input EmailBindInput) (*LoginRes
 		var current string
 		var version, count int64
 		var status int16
-		err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT COALESCE(email, ''), credential_version, login_count, status FROM t_user WHERE id = $1 AND code = $2 FOR NO KEY UPDATE`, identity.UserID, identity.Code).Scan(&current, &version, &count, &status)
+		err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT COALESCE(u.email, ''), s.credential_version, s.login_count, u.status FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1 AND u.code = $2 FOR NO KEY UPDATE OF u, s`, identity.UserID, identity.Code).Scan(&current, &version, &count, &status)
 		if err != nil {
 			return err
 		}
@@ -103,8 +110,15 @@ func (m *Module) BindEmail(ctx context.Context, input EmailBindInput) (*LoginRes
 		if err != nil || !valid {
 			return err
 		}
-		now := time.Now().UnixMilli()
-		_, err = m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET email = $1, email_verified_at = $2, updated_at = $2, credential_version = credential_version + 1 WHERE id = $3`, email, now, identity.UserID)
+		_, err = m.store.SQL(txCtx).Exec(txCtx, `WITH updated_user AS (
+			UPDATE t_user SET email = $1, email_verified_at = `+db.NowMSExpr+`, updated_at = `+db.NowMSExpr+` WHERE id = $2 RETURNING id
+		)
+		UPDATE t_user_security AS s
+		SET credential_version = s.credential_version + 1,
+		    metadata = NULLIF(COALESCE(s.metadata, '{}'::jsonb) - 'email_binding_skipped', '{}'::jsonb),
+		    updated_at = `+db.NowMSExpr+`
+		FROM updated_user AS u
+		WHERE s.user_id = u.id`, email, identity.UserID)
 		if err != nil {
 			var constraint *pgconn.PgError
 			if errors.As(err, &constraint) && constraint.Code == "23505" {
@@ -112,8 +126,16 @@ func (m *Module) BindEmail(ctx context.Context, input EmailBindInput) (*LoginRes
 			}
 			return err
 		}
+		if _, err = m.resolveCircularEmailReturn(txCtx, identity.UserID, email); err != nil {
+			return err
+		}
 		if err = m.emailCodes.emailLinkedNotice(txCtx, identity.UserID); err != nil {
 			return err
+		}
+		if m.sensitiveEmailEnabled() {
+			if err = m.emailCodes.recordSensitiveOperation(txCtx, identity.UserID, "POST /auth/email/bind"); err != nil {
+				return err
+			}
 		}
 		identity.CredentialVersion++
 		result, sessionID, err = m.issueLoginResult(txCtx, identity, session.RememberMe)
@@ -144,7 +166,7 @@ func (m *Module) SendBindEmailCode(ctx context.Context, input EmailCodeInput, ip
 		return nil, err
 	}
 	var unavailable bool
-	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM t_user WHERE (id = $1 AND email IS NOT NULL) OR email = $2 OR (id <> $1 AND LOWER(TRIM(username)) = $2))`, identity.UserID, email).Scan(&unavailable)
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM t_user WHERE (id = $1 AND email IS NOT NULL) OR email = $2 OR (id <> $1 AND username = $2)) OR EXISTS (SELECT 1 FROM t_auth_email_recovery WHERE user_id <> $1 AND old_email = $2 AND status = 1 AND expired_at > `+db.NowMSExpr+`)`, identity.UserID, email).Scan(&unavailable)
 	if err != nil {
 		return nil, err
 	}

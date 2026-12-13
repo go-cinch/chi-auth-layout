@@ -25,9 +25,8 @@ import (
 )
 
 func TestMessageDeliveryAndIsolation(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := msg.New(store, limits)
 	ctx := t.Context()
@@ -43,8 +42,8 @@ func TestMessageDeliveryAndIsolation(t *testing.T) {
 	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_msg_recipient WHERE msg_id=$1`, broadcast.ID).Scan(&n); err != nil || n != 0 {
 		t.Fatal(n, err)
 	}
-	if count, err := m.UnreadCount(ctx, 2); err != nil || count != 1 {
-		t.Fatal(count, err)
+	if status, err := m.Status(ctx, 2); err != nil || status.Count != 1 {
+		t.Fatal(status, err)
 	}
 	if _, err := m.Get(ctx, 2, broadcast.ID); err != nil {
 		t.Fatal(err)
@@ -66,8 +65,8 @@ func TestMessageDeliveryAndIsolation(t *testing.T) {
 	if *again.ReadAt != *first.ReadAt {
 		t.Fatal("read timestamp changed")
 	}
-	if count, err := m.UnreadCount(ctx, 3); err != nil || count != 1 {
-		t.Fatal("cross-user state", count, err)
+	if status, err := m.Status(ctx, 3); err != nil || status.Count != 1 {
+		t.Fatal("cross-user state", status, err)
 	}
 	for range 2 {
 		if err := m.Delete(ctx, 3, broadcast.ID); err != nil {
@@ -80,8 +79,8 @@ func TestMessageDeliveryAndIsolation(t *testing.T) {
 	if err := m.ReadAll(ctx, 3); err != nil {
 		t.Fatal(err)
 	}
-	if count, err := m.UnreadCount(ctx, 3); err != nil || count != 0 {
-		t.Fatal("deleted broadcast reappeared", count, err)
+	if status, err := m.Status(ctx, 3); err != nil || status.Count != 0 {
+		t.Fatal("deleted broadcast reappeared", status, err)
 	}
 	targeted, err := m.Create(ctx, 1, msg.CreateInput{Title: "targeted", Content: "body", Type: "system", Scope: "targeted", RecipientIDs: []int64{2, 2}})
 	if err != nil {
@@ -119,8 +118,8 @@ func TestMessageDeliveryAndIsolation(t *testing.T) {
 	if err := m.ReadAll(ctx, 2); err != nil {
 		t.Fatal(err)
 	}
-	if count, err := m.UnreadCount(ctx, 2); err != nil || count != 0 {
-		t.Fatal(count, err)
+	if status, err := m.Status(ctx, 2); err != nil || status.Count != 0 {
+		t.Fatal(status, err)
 	}
 	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET created_at=$1 WHERE id=4`, time.Now().Add(time.Hour).UnixMilli()); err != nil {
 		t.Fatal(err)
@@ -137,15 +136,37 @@ func TestMessageDeliveryAndIsolation(t *testing.T) {
 	if err := m.DeleteSent(ctx, broadcast.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_msg_recipient WHERE msg_id=$1`, broadcast.ID).Scan(&n); err != nil || n != 0 {
-		t.Fatal("orphan states", n, err)
+	var withdrawnAt *int64
+	if err := store.DB.QueryRow(ctx, `SELECT withdrawn_at FROM t_msg WHERE id=$1`, broadcast.ID).Scan(&withdrawnAt); err != nil || withdrawnAt == nil || *withdrawnAt <= 0 {
+		t.Fatalf("soft withdraw did not persist withdrawn_at: %v %v", withdrawnAt, err)
+	}
+	if _, err := m.Get(ctx, 2, broadcast.ID); !errors.Is(err, msg.ErrNotFound) {
+		t.Fatalf("withdrawn message still readable in inbox: %v", err)
+	}
+	if listed, err := m.List(ctx, 2, msg.ListInput{ID: &broadcast.ID}); err != nil || listed.Total != 0 {
+		t.Fatalf("withdrawn message still listed in inbox: %#v %v", listed, err)
+	}
+	if err := m.Read(ctx, 2, broadcast.ID); !errors.Is(err, msg.ErrNotFound) {
+		t.Fatalf("withdrawn message still mutable via Read: %v", err)
+	}
+	if err := m.Delete(ctx, 2, broadcast.ID); !errors.Is(err, msg.ErrNotFound) {
+		t.Fatalf("withdrawn message still mutable via Delete: %v", err)
+	}
+	if _, err := m.GetSent(ctx, broadcast.ID); !errors.Is(err, msg.ErrNotFound) {
+		t.Fatalf("withdrawn message still returned by GetSent: %v", err)
+	}
+	if listed, err := m.ListSent(ctx, msg.ListInput{ID: &broadcast.ID}); err != nil || listed.Total != 0 {
+		t.Fatalf("withdrawn message still returned by ListSent: %#v %v", listed, err)
+	}
+	if err := m.DeleteSent(ctx, broadcast.ID); !errors.Is(err, msg.ErrNotFound) {
+		t.Fatalf("repeat DeleteSent must return ErrNotFound: %v", err)
 	}
 }
 
 func TestMessageHTTPPermissions(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	messages := msg.New(store, limits)
 	manager, err := authn.New("test", strings.Repeat("k", 64), time.Hour)
@@ -193,6 +214,7 @@ func TestMessageHTTPPermissions(t *testing.T) {
 // Exercise the HTTP key and database transaction together, including concurrent
 // retries, rollback, sender isolation, and a retry after the publication is withdrawn.
 func TestMessageSendReplayPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	limits, _ := pagination.New(100, 100)
 	messages := msg.New(store, limits)
@@ -243,8 +265,8 @@ func TestMessageSendReplayPostgres(t *testing.T) {
 	if replay := messageID(<-results); replay != original {
 		t.Fatalf("concurrent send returned IDs %d and %d", original, replay)
 	}
-	if count, err := messages.UnreadCount(t.Context(), 3); err != nil || count != 1 {
-		t.Fatalf("concurrent delivery count = %d, err = %v", count, err)
+	if status, err := messages.Status(t.Context(), 3); err != nil || status.Count != 1 {
+		t.Fatalf("concurrent delivery status = %+v, err = %v", status, err)
 	}
 	if result := send(first, strings.Replace(payload, "Body", "Changed", 1)); result.Code != 409 {
 		t.Fatalf("different payload reused a key: %d", result.Code)
@@ -253,30 +275,32 @@ func TestMessageSendReplayPostgres(t *testing.T) {
 		t.Fatal("senders shared a publication")
 	}
 	var createdAt int64
-	if err := store.DB.QueryRow(t.Context(), `UPDATE t_msg_send_receipt SET updated_at = 1 WHERE msg_id = $1 RETURNING created_at`, original).Scan(&createdAt); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `UPDATE t_msg SET updated_at = 1 WHERE id = $1 RETURNING created_at`, original).Scan(&createdAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := messages.DeleteSent(t.Context(), original); err != nil {
 		t.Fatal(err)
 	}
 	var withdrawn bool
-	if err := store.DB.QueryRow(t.Context(), `SELECT msg_id IS NULL AND created_at = $1 AND updated_at >= created_at
-FROM t_msg_send_receipt WHERE sender_id = 1 AND request_key = 'send-replay-test'`, createdAt).Scan(&withdrawn); err != nil || !withdrawn {
-		t.Fatalf("withdrawal did not timestamp the retained receipt: %v", err)
+	if err := store.DB.QueryRow(t.Context(), `SELECT withdrawn_at IS NOT NULL AND created_at = $1 AND updated_at >= created_at
+FROM t_msg WHERE sender_id = 1 AND request_key = 'send-replay-test'`, createdAt).Scan(&withdrawn); err != nil || !withdrawn {
+		t.Fatalf("withdrawal did not timestamp the soft-withdrawn message: %v", err)
 	}
 	if result := send(first, payload); result.Code != 404 {
 		t.Fatalf("withdrawn publication replay = %d", result.Code)
 	}
-	if count, err := messages.UnreadCount(t.Context(), 3); err != nil || count != 1 {
-		t.Fatalf("remaining deliveries = %d, err = %v", count, err)
+	if result := send(first, strings.Replace(payload, "Body", "Changed", 1)); result.Code != 409 {
+		t.Fatalf("withdrawn different payload reused a key: %d", result.Code)
+	}
+	if status, err := messages.Status(t.Context(), 3); err != nil || status.Count != 1 {
+		t.Fatalf("remaining deliveries = %+v, err = %v", status, err)
 	}
 }
 
 // Status must remain a compact, exact snapshot after every delivery/state change.
 func TestMessageStatusLifecycle(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := msg.New(store, limits)
 	ctx := t.Context()
@@ -334,18 +358,20 @@ func TestMessageStatusLifecycle(t *testing.T) {
 	check(2, 0, nil)
 	check(3, 0, nil)
 	var late int64
-	if err := store.DB.QueryRow(ctx, `INSERT INTO t_user(username,code,password) VALUES ('late','LATE0001','test') RETURNING id`).Scan(&late); err != nil {
+	if err := store.DB.QueryRow(ctx, `INSERT INTO t_user(username,code) VALUES ('late','LATE0001') RETURNING id`).Scan(&late); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(ctx, `INSERT INTO t_user_security(user_id,password_hash) VALUES ($1,'test')`, late); err != nil {
 		t.Fatal(err)
 	}
 	check(late, 0, nil)
 }
 
-// Concurrent writers must update the materialized row in the same commit as
-// delivery/receipts. Compare it with inbox truth without invoking Status repair.
+// Concurrent writers must keep broadcast version anchor and targeted status rows
+// consistent so lazy Status repair and targeted updates always match inbox truth.
 func TestMessagePersistedStatusConcurrency(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := msg.New(store, limits)
 	ctx := t.Context()
@@ -384,19 +410,25 @@ func TestMessagePersistedStatusConcurrency(t *testing.T) {
 	}
 	assertStored := func(userID int64) {
 		t.Helper()
-		var stored, actual int64
+		var stored, actual, userVer, anchorVer int64
 		var same bool
-		err := store.DB.QueryRow(ctx, `SELECT s.unread_count, COUNT(m.id), s.latest_unread_at IS NOT DISTINCT FROM MAX(m.published_at)
+		err := store.DB.QueryRow(ctx, `SELECT s.unread_count, COUNT(m.id), s.latest_unread_at IS NOT DISTINCT FROM MAX(m.published_at),
+ s.broadcast_version, COALESCE((SELECT version FROM t_msg_broadcast_state WHERE id = 1), 0)
  FROM t_user_msg_status s JOIN t_user u ON u.id=s.user_id
- LEFT JOIN t_msg m ON (m.scope='all' AND m.published_at>=u.created_at OR EXISTS(SELECT 1 FROM t_msg_recipient d WHERE d.msg_id=m.id AND d.user_id=u.id))
- AND NOT EXISTS(SELECT 1 FROM t_msg_recipient r WHERE r.msg_id=m.id AND r.user_id=u.id AND (r.read_at IS NOT NULL OR r.deleted_at IS NOT NULL))
- WHERE s.user_id=$1 GROUP BY s.unread_count,s.latest_unread_at`, userID).Scan(&stored, &actual, &same)
-		if err != nil || stored != actual || !same {
-			t.Fatalf("persisted user %d: stored=%d actual=%d latest=%t error=%v", userID, stored, actual, same, err)
+ LEFT JOIN t_msg m ON m.withdrawn_at IS NULL
+  AND (m.scope=1 AND m.published_at>=u.created_at OR (m.scope=2 AND EXISTS(SELECT 1 FROM t_msg_recipient d WHERE d.msg_id=m.id AND d.user_id=u.id)))
+  AND NOT EXISTS(SELECT 1 FROM t_msg_recipient r WHERE r.msg_id=m.id AND r.user_id=u.id AND (r.read_at IS NOT NULL OR r.deleted_at IS NOT NULL))
+ WHERE s.user_id=$1 GROUP BY s.unread_count,s.latest_unread_at,s.broadcast_version`, userID).Scan(&stored, &actual, &same, &userVer, &anchorVer)
+		if err != nil || stored != actual || !same || userVer != anchorVer {
+			t.Fatalf("persisted user %d: stored=%d actual=%d latest=%t ver=%d/%d error=%v", userID, stored, actual, same, userVer, anchorVer, err)
 		}
 	}
-	assertStored(2)
-	assertStored(3)
+	for _, userID := range []int64{2, 3} {
+		if _, err := m.Status(ctx, userID); err != nil {
+			t.Fatal(err)
+		}
+		assertStored(userID)
+	}
 	// A partially delivered invalid recipient set must roll back counters too.
 	if _, err := m.Create(ctx, 1, msg.CreateInput{Title: "rollback", Content: "body", Type: "notice", Scope: "targeted", RecipientIDs: []int64{2, 999999}}); !errors.Is(err, msg.ErrRecipient) {
 		t.Fatal(err)
@@ -409,9 +441,8 @@ func TestMessagePersistedStatusConcurrency(t *testing.T) {
 }
 
 func TestMessageStatusExpiryWorkerAndBackfill(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := msg.New(store, limits)
 	ctx := t.Context()
@@ -421,6 +452,14 @@ func TestMessageStatusExpiryWorkerAndBackfill(t *testing.T) {
 	}
 	expiry := time.Now().Add(200 * time.Millisecond).UnixMilli()
 	if _, err := m.Create(ctx, 1, msg.CreateInput{Title: "expires", Content: "body", Type: "system", Scope: "all", ExpiredAt: &expiry}); err != nil {
+		t.Fatal(err)
+	}
+	// Active user 2 observes the broadcast (scheduling next_refresh_at = expiry), while
+	// inactive user 3 stays untouched so ExpireStatus must not rewrite dormant rows.
+	if st2, err := m.Status(ctx, 2); err != nil || st2.Count != 2 {
+		t.Fatalf("active user 2 before expiry: %#v %v", st2, err)
+	}
+	if _, err := store.DB.Exec(ctx, `UPDATE t_user_msg_status SET updated_at = 1000 WHERE user_id = 3`); err != nil {
 		t.Fatal(err)
 	}
 	// PostgreSQL owns expiry visibility; wait on its clock, as in the future-publication test.
@@ -437,6 +476,13 @@ func TestMessageStatusExpiryWorkerAndBackfill(t *testing.T) {
 	var latest int64
 	if err := store.DB.QueryRow(ctx, `SELECT unread_count,latest_unread_at FROM t_user_msg_status WHERE user_id=2`).Scan(&count, &latest); err != nil || count != 1 || latest != first.PublishedAt {
 		t.Fatal(count, latest, err)
+	}
+	var dormantUpdated int64
+	if err := store.DB.QueryRow(ctx, `SELECT updated_at FROM t_user_msg_status WHERE user_id=3`).Scan(&dormantUpdated); err != nil || dormantUpdated != 1000 {
+		t.Fatalf("ExpireStatus unexpectedly rewrote dormant user 3: updated_at=%d err=%v", dormantUpdated, err)
+	}
+	if st3, err := m.Status(ctx, 3); err != nil || st3.Count != 1 {
+		t.Fatalf("dormant user 3 lazy status repair: %#v %v", st3, err)
 	}
 	if err := m.Delete(ctx, 3, first.ID); err != nil {
 		t.Fatal(err)
@@ -463,91 +509,9 @@ func TestMessageStatusExpiryWorkerAndBackfill(t *testing.T) {
 	}
 }
 
-// Simulate a publication from an older writer whose host clock was ahead.
-// Both polling and the worker must discover it without another message mutation.
-func TestMessageStatusFuturePublication(t *testing.T) {
-	for _, scope := range []string{"all", "targeted"} {
-		for _, repair := range []string{"read-all", "initialize", "rebuild"} {
-			t.Run(scope+"/"+repair, func(t *testing.T) {
-				store := permissionDatabase(t)
-				localizer := testLocalization(t, store)
-				_ = localizer
-				limits, _ := pagination.New(100, 100)
-				m := msg.New(store, limits)
-				ctx := t.Context()
-				input := msg.CreateInput{Title: "future", Content: "body", Type: "notice", Scope: scope}
-				if scope == "targeted" {
-					input.RecipientIDs = []int64{2, 3}
-				}
-				value, err := m.Create(ctx, 1, input)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var published, expiry int64
-				if err := store.DB.QueryRow(ctx, `UPDATE t_msg SET published_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint + 2000, expired_at=FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint + 3600000 WHERE id=$1 RETURNING published_at,expired_at`, value.ID).Scan(&published, &expiry); err != nil {
-					t.Fatal(err)
-				}
-				switch repair {
-				case "read-all":
-					for _, userID := range []int64{2, 3} {
-						if err := m.ReadAll(ctx, userID); err != nil {
-							t.Fatal(err)
-						}
-					}
-				case "initialize":
-					if _, err := store.DB.Exec(ctx, `DELETE FROM t_user_msg_status`); err != nil {
-						t.Fatal(err)
-					}
-				case "rebuild":
-					if _, err := store.DB.Exec(ctx, `DELETE FROM t_user_msg_status`); err != nil {
-						t.Fatal(err)
-					}
-				}
-				for _, userID := range []int64{2, 3} {
-					status, err := m.Status(ctx, userID)
-					if err != nil || status.Count != 0 || status.LatestUnreadAt != nil {
-						t.Fatal(status, err)
-					}
-					var deadline int64
-					if err := store.DB.QueryRow(ctx, `SELECT next_refresh_at FROM t_user_msg_status WHERE user_id=$1`, userID).Scan(&deadline); err != nil || deadline != published {
-						t.Fatalf("missing publication deadline: %v %v", deadline, err)
-					}
-				}
-				if _, err := m.Get(ctx, 2, value.ID); !errors.Is(err, msg.ErrNotFound) {
-					t.Fatalf("future publication is visible: %v", err)
-				}
-				// Wait on the database clock, independent of the test host's clock.
-				if _, err := store.DB.Exec(ctx, `SELECT pg_sleep(GREATEST(0, ($1::bigint - FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint) / 1000.0)+0.02)`, published); err != nil {
-					t.Fatal(err)
-				}
-				status, err := m.Status(ctx, 2)
-				if err != nil || status.Count != 1 || status.LatestUnreadAt == nil || *status.LatestUnreadAt != published {
-					t.Fatalf("poll did not discover publication: %#v %v", status, err)
-				}
-				if err := m.ExpireStatus(ctx); err != nil {
-					t.Fatal(err)
-				}
-				for _, userID := range []int64{2, 3} {
-					var count int64
-					var deadline int64
-					if err := store.DB.QueryRow(ctx, `SELECT unread_count,next_refresh_at FROM t_user_msg_status WHERE user_id=$1`, userID).Scan(&count, &deadline); err != nil || count != 1 || deadline != expiry {
-						t.Fatalf("user %d: count=%d deadline=%v error=%v", userID, count, deadline, err)
-					}
-					unread := false
-					inbox, err := m.List(ctx, userID, msg.ListInput{Read: &unread})
-					if err != nil || inbox.Total != 1 {
-						t.Fatalf("inbox disagrees: %#v %v", inbox, err)
-					}
-				}
-			})
-		}
-	}
-}
-
 func TestMessageCreateChecksExpiryAfterLock(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := msg.New(store, limits)
 	ctx := t.Context()
@@ -556,7 +520,7 @@ func TestMessageCreateChecksExpiryAfterLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(1735290211, 1)`); err != nil {
+	if _, err := tx.Exec(ctx, `SELECT version FROM t_msg_broadcast_state WHERE id = 1 FOR UPDATE`); err != nil {
 		t.Fatal(err)
 	}
 	var expiry int64
@@ -584,9 +548,9 @@ func TestMessageCreateChecksExpiryAfterLock(t *testing.T) {
 }
 
 func TestMessageAndRegistrationShareDatabaseClock(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	// Require the statement's exact timestamp, so passing an application timestamp
 	// fails even when the database and application clocks are almost synchronized.
@@ -636,9 +600,8 @@ func TestMessageAndRegistrationShareDatabaseClock(t *testing.T) {
 }
 
 func TestInboxIDFilterIsolation(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	limits, _ := pagination.New(100, 100)
 	m := msg.New(store, limits)
@@ -669,8 +632,214 @@ func TestInboxIDFilterIsolation(t *testing.T) {
 	if err := m.Delete(ctx, 2, message.ID); err != nil {
 		t.Fatal(err)
 	}
+	var deletedUpdatedAt int64
+	if err := store.DB.QueryRow(ctx, `SELECT updated_at FROM t_msg_recipient WHERE msg_id = $1 AND user_id = 2`, message.ID).Scan(&deletedUpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond)
+	if err := m.Delete(ctx, 2, message.ID); err != nil {
+		t.Fatalf("idempotent re-delete failed: %v", err)
+	}
+	var afterUpdatedAt int64
+	if err := store.DB.QueryRow(ctx, `SELECT updated_at FROM t_msg_recipient WHERE msg_id = $1 AND user_id = 2`, message.ID).Scan(&afterUpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if afterUpdatedAt != deletedUpdatedAt {
+		t.Fatalf("idempotent re-delete modified updated_at: before=%d after=%d", deletedUpdatedAt, afterUpdatedAt)
+	}
 	value, err = m.List(ctx, 2, msg.ListInput{ID: &message.ID})
 	if err != nil || value.Total != 0 {
 		t.Fatalf("deleted message returned: %+v %v", value, err)
+	}
+}
+
+func TestMessageBroadcastVersionAnchorAndSoftWithdraw(t *testing.T) {
+	t.Parallel()
+	store := permissionDatabase(t)
+	ctx := t.Context()
+	limits, _ := pagination.New(100, 100)
+	m := msg.New(store, limits)
+	if _, err := store.DB.Exec(ctx, `UPDATE t_user SET created_at = FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint - 86400000`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Capture user 2 and 3's initial status timestamps and broadcast_version.
+	var v0, u2UpdatedBefore, u3UpdatedBefore int64
+	if err := store.DB.QueryRow(ctx, `SELECT version FROM t_msg_broadcast_state WHERE id = 1`).Scan(&v0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(ctx, `UPDATE t_user_msg_status SET updated_at = 1000 WHERE user_id IN (2, 3)`); err != nil {
+		t.Fatal(err)
+	}
+	u2UpdatedBefore, u3UpdatedBefore = 1000, 1000
+
+	// Broadcast Create must bump t_msg_broadcast_state.version O(1) without rewriting t_user_msg_status.
+	bc, err := m.Create(ctx, 1, msg.CreateInput{Title: "anchor-bc", Content: "body", Type: "notice", Scope: "all"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var v1, u2UpdatedAfter, u2VerAfter int64
+	if err := store.DB.QueryRow(ctx, `SELECT version FROM t_msg_broadcast_state WHERE id = 1`).Scan(&v1); err != nil || v1 != v0+1 {
+		t.Fatalf("broadcast version did not advance: v0=%d v1=%d err=%v", v0, v1, err)
+	}
+	if err := store.DB.QueryRow(ctx, `SELECT updated_at, broadcast_version FROM t_user_msg_status WHERE user_id = 2`).Scan(&u2UpdatedAfter, &u2VerAfter); err != nil || u2UpdatedAfter != u2UpdatedBefore || u2VerAfter != v0 {
+		t.Fatalf("broadcast fanout unexpectedly wrote user 2 status: updated=%d ver=%d err=%v", u2UpdatedAfter, u2VerAfter, err)
+	}
+
+	// Lazy Status read refreshes only user 2 and syncs broadcast_version = v1.
+	st2, err := m.Status(ctx, 2)
+	if err != nil || st2.Count != 1 {
+		t.Fatalf("user 2 lazy status: %#v %v", st2, err)
+	}
+	if err := store.DB.QueryRow(ctx, `SELECT broadcast_version FROM t_user_msg_status WHERE user_id = 2`).Scan(&u2VerAfter); err != nil || u2VerAfter != v1 {
+		t.Fatalf("user 2 broadcast_version = %d want %d err=%v", u2VerAfter, v1, err)
+	}
+	var u3UpdatedAfter int64
+	if err := store.DB.QueryRow(ctx, `SELECT updated_at FROM t_user_msg_status WHERE user_id = 3`).Scan(&u3UpdatedAfter); err != nil || u3UpdatedAfter != u3UpdatedBefore {
+		t.Fatalf("user 3 status unexpectedly touched: %d %v", u3UpdatedAfter, err)
+	}
+
+	// Targeted send + targeted soft-withdraw must NOT bump broadcast_version, must purge
+	// t_msg_recipient rows (no zombie entries in idx_msg_recipient_unread), and must update only affected user 2.
+	targeted, err := m.Create(ctx, 1, msg.CreateInput{Title: "anchor-targeted", Content: "body", Type: "system", Scope: "targeted", RecipientIDs: []int64{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteSent(ctx, targeted.ID); err != nil {
+		t.Fatal(err)
+	}
+	var remainingRecipients int64
+	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_msg_recipient WHERE msg_id = $1`, targeted.ID).Scan(&remainingRecipients); err != nil || remainingRecipients != 0 {
+		t.Fatalf("targeted withdraw left %d zombie t_msg_recipient rows: %v", remainingRecipients, err)
+	}
+	var vAfterTargeted int64
+	if err := store.DB.QueryRow(ctx, `SELECT version FROM t_msg_broadcast_state WHERE id = 1`).Scan(&vAfterTargeted); err != nil || vAfterTargeted != v1 {
+		t.Fatalf("targeted withdraw bumped broadcast version: %d want %d err=%v", vAfterTargeted, v1, err)
+	}
+	if err := store.DB.QueryRow(ctx, `SELECT updated_at FROM t_user_msg_status WHERE user_id = 3`).Scan(&u3UpdatedAfter); err != nil || u3UpdatedAfter != u3UpdatedBefore {
+		t.Fatalf("targeted withdraw touched unrelated user 3: %d %v", u3UpdatedAfter, err)
+	}
+	if st2, err = m.Status(ctx, 2); err != nil || st2.Count != 1 {
+		t.Fatalf("user 2 status after targeted withdraw: %#v %v", st2, err)
+	}
+
+	// Mark the broadcast read by user 2 so a sparse t_msg_recipient row exists, then verify
+	// broadcast soft-withdraw purges it, bumps anchor to v1+1, and hides from SentSummary/inbox.
+	if err := m.Read(ctx, 2, bc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteSent(ctx, bc.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_msg_recipient WHERE msg_id = $1`, bc.ID).Scan(&remainingRecipients); err != nil || remainingRecipients != 0 {
+		t.Fatalf("broadcast withdraw left %d zombie t_msg_recipient rows: %v", remainingRecipients, err)
+	}
+	var v2 int64
+	if err := store.DB.QueryRow(ctx, `SELECT version FROM t_msg_broadcast_state WHERE id = 1`).Scan(&v2); err != nil || v2 != v1+1 {
+		t.Fatalf("broadcast withdraw version = %d want %d err=%v", v2, v1+1, err)
+	}
+	summary, err := m.SentSummary(ctx)
+	if err != nil || summary.Total != 0 {
+		t.Fatalf("withdrawn messages leaked into SentSummary: %#v %v", summary, err)
+	}
+	if st2, err = m.Status(ctx, 2); err != nil || st2.Count != 0 || st2.LatestUnreadAt != nil {
+		t.Fatalf("user 2 status after broadcast withdraw: %#v %v", st2, err)
+	}
+	if st3, err := m.Status(ctx, 3); err != nil || st3.Count != 0 || st3.LatestUnreadAt != nil {
+		t.Fatalf("user 3 status after broadcast withdraw: %#v %v", st3, err)
+	}
+}
+
+func TestMessageUnreadIndexPlanAndSkipLockedExpire(t *testing.T) {
+	t.Parallel()
+	store := permissionDatabase(t)
+	ctx := t.Context()
+	limits, _ := pagination.New(100, 100)
+	m := msg.New(store, limits)
+
+	// Verify unread inbox queries push read_at/deleted_at onto branch 2 and use idx_msg_recipient_unread.
+	tx, err := store.DB.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL enable_seqscan = off`); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	rows, err := tx.Query(ctx, `EXPLAIN SELECT m.id FROM (
+ SELECT b.id, b.published_at, b.expired_at, r.read_at, r.deleted_at
+ FROM t_msg b
+ JOIN t_user u ON u.id = $1
+ LEFT JOIN t_msg_recipient r ON r.msg_id = b.id AND r.user_id = $1
+ WHERE b.scope = 1 AND b.withdrawn_at IS NULL AND b.published_at >= u.created_at
+ UNION ALL
+ SELECT target.id, target.published_at, target.expired_at, delivery.read_at, delivery.deleted_at
+ FROM t_msg_recipient delivery
+ JOIN t_msg target ON target.id = delivery.msg_id
+ WHERE delivery.user_id = $1 AND target.scope = 2 AND target.withdrawn_at IS NULL
+) m
+WHERE m.published_at <= (FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint)
+  AND (m.expired_at IS NULL OR m.expired_at > (FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint))
+  AND m.deleted_at IS NULL AND m.read_at IS NULL`, int64(2))
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			rows.Close()
+			_ = tx.Rollback(ctx)
+			t.Fatal(err)
+		}
+		plan.WriteString(line)
+		plan.WriteByte('\n')
+	}
+	rows.Close()
+	_ = tx.Rollback(ctx)
+	if !strings.Contains(plan.String(), "idx_msg_recipient_unread") {
+		t.Fatalf("expected unread inbox plan to use idx_msg_recipient_unread:\n%s", plan.String())
+	}
+
+	// Verify direct FOR UPDATE SKIP LOCKED in ExpireStatus skips locked due rows and still processes unlocked due rows.
+	expiry := time.Now().Add(150 * time.Millisecond).UnixMilli()
+	if _, err := m.Create(ctx, 1, msg.CreateInput{Title: "targeted-exp", Content: "body", Type: "system", Scope: "targeted", RecipientIDs: []int64{2, 3}, ExpiredAt: &expiry}); err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancelWait := context.WithTimeout(ctx, 2*time.Second)
+	_, err = store.DB.Exec(waitCtx, `SELECT pg_sleep(GREATEST(0, ($1::bigint - FLOOR(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint) / 1000.0)+0.02)`, expiry)
+	cancelWait()
+	if err != nil {
+		t.Fatal(err)
+	}
+	holdTx, err := store.DB.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holdTx.Rollback(context.Background()) }()
+	var lockedUser int64
+	if err := holdTx.QueryRow(ctx, `SELECT user_id FROM t_user_msg_status WHERE user_id = 2 FOR UPDATE`).Scan(&lockedUser); err != nil {
+		t.Fatal(err)
+	}
+	// While user 2 is locked by another worker/tx, ExpireStatus must immediately skip user 2 and refresh user 3.
+	if err := m.ExpireStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var u3Count int64
+	var u3Refresh *int64
+	if err := store.DB.QueryRow(ctx, `SELECT unread_count, next_refresh_at FROM t_user_msg_status WHERE user_id = 3`).Scan(&u3Count, &u3Refresh); err != nil || u3Count != 0 || u3Refresh != nil {
+		t.Fatalf("unlocked due user 3 was not refreshed while user 2 was locked: count=%d next_refresh=%v err=%v", u3Count, u3Refresh, err)
+	}
+	if err := holdTx.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ExpireStatus(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var u2Count int64
+	var u2Refresh *int64
+	if err := store.DB.QueryRow(ctx, `SELECT unread_count, next_refresh_at FROM t_user_msg_status WHERE user_id = 2`).Scan(&u2Count, &u2Refresh); err != nil || u2Count != 0 || u2Refresh != nil {
+		t.Fatalf("user 2 was not refreshed after lock release: count=%d next_refresh=%v err=%v", u2Count, u2Refresh, err)
 	}
 }

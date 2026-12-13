@@ -28,23 +28,33 @@ func (m *Module) permissionSources(ctx context.Context, userID int64) ([]Permiss
 	// Read assignments and definitions in one statement snapshot. Keep every
 	// owner when codes overlap; effective permissions are their union.
 	const query = `WITH owners AS (
-		SELECT 'direct' AS kind, u.id, u.username AS name, u.action, 1 AS source_order
+		SELECT 'direct' AS kind, u.id, u.username AS name, 1 AS source_order
 		FROM t_user u WHERE u.id = $1
 		UNION ALL
-		SELECT 'role', r.id, r.name, r.action, 2
+		SELECT 'role', r.id, r.name, 2
 		FROM t_user u JOIN t_role r ON r.id = u.role_id WHERE u.id = $1
 		UNION ALL
-		SELECT 'group', g.id, g.name, g.action, 3
+		SELECT 'group', g.id, g.name, 3
 		FROM t_user_user_group_relation relation
 		JOIN t_user_group g ON g.id = relation.user_group_id WHERE relation.user_id = $1
+	), assigned AS (
+		SELECT 'direct' AS kind, ua.user_id AS owner_id, ua.action_id
+		FROM t_user_action_relation ua WHERE ua.user_id = $1
+		UNION ALL
+		SELECT 'role', ra.role_id, ra.action_id
+		FROM t_user u JOIN t_role_action_relation ra ON ra.role_id = u.role_id WHERE u.id = $1
+		UNION ALL
+		SELECT 'group', ga.user_group_id, ga.action_id
+		FROM t_user_user_group_relation relation
+		JOIN t_user_group_action_relation ga ON ga.user_group_id = relation.user_group_id
+		WHERE relation.user_id = $1
 	)
-	SELECT owners.kind, owners.id, owners.name, COALESCE(BTRIM(assigned.code), ''),
-		COALESCE(a.word, ''), COALESCE(a.config - 'ui' - 'endpoints', '{}'::jsonb)
+	SELECT owners.kind, owners.id, owners.name, COALESCE(a.code, ''),
+		COALESCE(a.word, ''), COALESCE(a.config, '{}'::jsonb)
 	FROM owners
-	LEFT JOIN LATERAL UNNEST(STRING_TO_ARRAY(owners.action, ',')) WITH ORDINALITY AS assigned(code, position)
-		ON BTRIM(assigned.code) <> ''
-	LEFT JOIN t_action a ON a.code = BTRIM(assigned.code)
-	ORDER BY owners.source_order, owners.id, assigned.position`
+	LEFT JOIN assigned ON assigned.kind = owners.kind AND assigned.owner_id = owners.id
+	LEFT JOIN t_action a ON a.id = assigned.action_id
+	ORDER BY owners.source_order, owners.id, a.id`
 	rows, err := m.store.SQL(ctx).Query(ctx, query, userID)
 	if err != nil {
 		return nil, fmt.Errorf("query user permission sources: %w", err)

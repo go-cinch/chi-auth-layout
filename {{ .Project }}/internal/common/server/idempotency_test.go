@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/idempotency"
 )
 
@@ -90,6 +91,49 @@ func TestValidIdempotencyKey(t *testing.T) {
 	}
 }
 
-func (s failingIdempotencyStore) AllowTransactional(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	return s.Claim(ctx, key, ttl)
+func TestIdempotencyScopedByUserAndPath(t *testing.T) {
+	store := idempotency.NewMemoryStore()
+	manager, err := authn.New("test", "0123456789abcdef0123456789abcdef", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := Idempotency(store, time.Hour)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		WriteOK(w)
+	}))
+	send := func(userID int64, targetPath, key string) int {
+		t.Helper()
+		token, _, err := manager.Issue(authn.Identity{
+			Methods:           authn.Methods{Primary: authn.Password},
+			UserID:            userID,
+			Username:          "user",
+			Code:              "code",
+			CredentialVersion: 1,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, targetPath, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req, err = manager.AuthenticateRequest(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set(IdempotencyHeader, key)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := send(1, "/user", "same-key"); code != http.StatusOK {
+		t.Fatalf("user 1 /user first = %d", code)
+	}
+	if code := send(1, "/user/", "same-key"); code != http.StatusConflict {
+		t.Fatalf("user 1 /user/ duplicate = %d, want 409", code)
+	}
+	if code := send(2, "/user", "same-key"); code != http.StatusOK {
+		t.Fatalf("user 2 /user same key = %d, want 200", code)
+	}
+	if code := send(1, "/role", "same-key"); code != http.StatusOK {
+		t.Fatalf("user 1 /role same key = %d, want 200", code)
+	}
 }

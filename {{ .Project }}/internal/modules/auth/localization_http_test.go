@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -8,6 +9,7 @@ import (
 )
 
 func TestPublicLocalizationHTTP(t *testing.T) {
+	t.Parallel()
 	m, _, _ := newAuthTestModule(t)
 	handler := m.HTTP()
 	request := func(method, target, body string, want int) string {
@@ -37,8 +39,16 @@ func TestPublicLocalizationHTTP(t *testing.T) {
 		t.Fatal(localizationBody)
 	}
 	localizationBody = request(http.MethodGet, "/pub/i18n?f=frontend_messages", "", http.StatusOK)
-	if !strings.Contains(localizationBody, `"messages"`) || strings.Contains(localizationBody, `"backend"`) {
-		t.Fatal(localizationBody)
+	var payload struct {
+		Messages map[string]map[string]any `json:"messages"`
+	}
+	if err := json.Unmarshal([]byte(localizationBody), &payload); err != nil || len(payload.Messages) == 0 {
+		t.Fatal(localizationBody, err)
+	}
+	for locale, bundle := range payload.Messages {
+		if _, hasBackend := bundle["backend"]; hasBackend {
+			t.Fatalf("locale %s exposed backend messages", locale)
+		}
 	}
 	request(http.MethodGet, "/pub/i18n?bad=%zz", "", http.StatusBadRequest)
 }

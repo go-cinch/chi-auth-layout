@@ -7,37 +7,27 @@ import (
 	"time"
 )
 
+const defaultMemoryStoreCapacity = 10000
+
+var ErrCapacityExceeded = errors.New("idempotency memory store capacity exceeded")
+
 type Store interface {
 	Claim(context.Context, string, time.Duration) (bool, error)
-	// AllowTransactional admits repeat transactional writers and rejects live legacy claims.
-	AllowTransactional(context.Context, string, time.Duration) (bool, error)
-}
-
-type claim struct {
-	expires       time.Time
-	transactional bool
 }
 
 type MemoryStore struct {
 	mu          sync.Mutex
-	claims      map[string]claim
+	claims      map[string]time.Time
+	capacity    int
 	nextCleanup time.Time
 	now         func() time.Time
 }
 
 func NewMemoryStore() *MemoryStore {
-	return &MemoryStore{claims: make(map[string]claim), now: time.Now}
+	return &MemoryStore{claims: make(map[string]time.Time), capacity: defaultMemoryStoreCapacity, now: time.Now}
 }
 
 func (s *MemoryStore) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	return s.claim(ctx, key, ttl, false)
-}
-
-func (s *MemoryStore) AllowTransactional(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	return s.claim(ctx, key, ttl, true)
-}
-
-func (s *MemoryStore) claim(ctx context.Context, key string, ttl time.Duration, transactional bool) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -52,17 +42,31 @@ func (s *MemoryStore) claim(ctx context.Context, key string, ttl time.Duration, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.nextCleanup.IsZero() || !now.Before(s.nextCleanup) {
-		for storedKey, entry := range s.claims {
-			if !now.Before(entry.expires) {
-				delete(s.claims, storedKey)
-			}
+		s.sweepExpiredLocked(now, ttl)
+	}
+	if expires, exists := s.claims[key]; exists && now.Before(expires) {
+		return false, nil
+	}
+	capacity := s.capacity
+	if capacity <= 0 {
+		capacity = defaultMemoryStoreCapacity
+	}
+	if _, exists := s.claims[key]; !exists && len(s.claims) >= capacity {
+		s.sweepExpiredLocked(now, ttl)
+		if len(s.claims) >= capacity {
+			return false, ErrCapacityExceeded
 		}
-		cleanupInterval := min(ttl, time.Minute)
-		s.nextCleanup = now.Add(cleanupInterval)
 	}
-	if entry, exists := s.claims[key]; exists && now.Before(entry.expires) {
-		return transactional && entry.transactional, nil
-	}
-	s.claims[key] = claim{expires: now.Add(ttl), transactional: transactional}
+	s.claims[key] = now.Add(ttl)
 	return true, nil
+}
+
+func (s *MemoryStore) sweepExpiredLocked(now time.Time, ttl time.Duration) {
+	for storedKey, expires := range s.claims {
+		if !now.Before(expires) {
+			delete(s.claims, storedKey)
+		}
+	}
+	cleanupInterval := min(ttl, time.Minute)
+	s.nextCleanup = now.Add(cleanupInterval)
 }

@@ -14,7 +14,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/modules"
 )
 
-func auditRecorder(mounted []modules.Module) modules.HTTPAuditRecorder {
+func auditRecorder(mounted []modules.HTTPModule) modules.HTTPAuditRecorder {
 	for _, m := range mounted {
 		if recorder, ok := m.(modules.HTTPAuditRecorder); ok {
 			return recorder

@@ -61,7 +61,7 @@ lint: codegen
 	@test -z "$$(gofmt -l .)" || (gofmt -l . && exit 1)
 
 test: codegen
-	go test -race -coverprofile=coverage.out ./...
+	go test -race -coverpkg=./... -coverprofile=coverage.out ./...
 	awk -f ./scripts/check-coverage.awk coverage.out
 
 build: codegen

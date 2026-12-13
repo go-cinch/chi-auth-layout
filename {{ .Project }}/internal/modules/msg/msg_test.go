@@ -1,321 +1,433 @@
 package msg
 
 import (
-	"context"
-
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
-func testModule(t *testing.T) (*Module, pgxmock.PgxPoolIface) {
+func testModule(t *testing.T) (*Module, *db.Store) {
 	t.Helper()
-	mock, err := pgxmock.NewPool()
+	store := dbtest.Open(t)
+	dbtest.SeedParticipants(t, store)
+	limits, err := pagination.New(100, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
-	limits, _ := pagination.New(100, 100)
-	return New(&db.Store{DB: mock}, limits), mock
+	return New(store, limits), store
 }
 
-func messageRows(scope string) *pgxmock.Rows {
-	now := time.Now()
-	return pgxmock.NewRows([]string{"id", "created_at", "updated_at", "title", "content", "type", "scope", "sender_id", "published_at", "expired_at", "read_at"}).AddRow(1, now.UnixMilli(), now.UnixMilli(), "title", "body", "notice", scope, new(int64(1)), now.UnixMilli(), now.Add(time.Hour).UnixMilli(), now.UnixMilli())
+func rawTestModule(t *testing.T) *Module {
+	t.Helper()
+	limits, err := pagination.New(100, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return New(dbtest.OpenRaw(t), limits)
+}
+
+func TestEnumsAndAffected(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		code int16
+	}{
+		{"system", msgTypeSystem},
+		{"notice", msgTypeNotice},
+	} {
+		if code, ok := msgTypeCode(tc.name); !ok || code != tc.code {
+			t.Fatalf("msgTypeCode(%q) = %d, %v", tc.name, code, ok)
+		}
+		if got, err := msgTypeName(tc.code); err != nil || got != tc.name {
+			t.Fatalf("msgTypeName(%d) = %q, %v", tc.code, got, err)
+		}
+	}
+	if _, ok := msgTypeCode("other"); ok {
+		t.Fatal("unknown type accepted")
+	}
+	if _, err := msgTypeName(99); err == nil {
+		t.Fatal("unknown type code accepted")
+	}
+	for _, tc := range []struct {
+		name string
+		code int16
+	}{
+		{"all", msgScopeAll},
+		{"targeted", msgScopeTargeted},
+	} {
+		if code, ok := msgScopeCode(tc.name); !ok || code != tc.code {
+			t.Fatalf("msgScopeCode(%q) = %d, %v", tc.name, code, ok)
+		}
+		if got, err := msgScopeName(tc.code); err != nil || got != tc.name {
+			t.Fatalf("msgScopeName(%d) = %q, %v", tc.code, got, err)
+		}
+	}
+	if _, ok := msgScopeCode("other"); ok {
+		t.Fatal("unknown scope accepted")
+	}
+	if _, err := msgScopeName(99); err == nil {
+		t.Fatal("unknown scope code accepted")
+	}
+	var scanned string
+	for _, raw := range []any{int16(1), int32(2), int64(1), int(2)} {
+		if err := scanMsgType(&scanned).Scan(raw); err != nil {
+			t.Fatalf("scan %T: %v", raw, err)
+		}
+	}
+	for _, bad := range []any{"bad", int16(99)} {
+		if err := scanMsgScope(&scanned).Scan(bad); err == nil {
+			t.Fatalf("accepted invalid scan value %#v", bad)
+		}
+	}
+	if !errors.Is(affected(pgconn.NewCommandTag("UPDATE 0"), nil), ErrNotFound) {
+		t.Fatal("missing rows affected did not return ErrNotFound")
+	}
+	sentinel := errors.New("boom")
+	if !errors.Is(affected(pgconn.CommandTag{}, sentinel), sentinel) {
+		t.Fatal("error hidden")
+	}
 }
 
 func TestCreate(t *testing.T) {
-	for _, scope := range []string{"all", "targeted"} {
-		t.Run(scope, func(t *testing.T) {
-			m, mock := testModule(t)
-			input := CreateInput{Title: " title ", Content: " body ", Type: "notice", Scope: scope}
-			if scope == "targeted" {
-				input.RecipientIDs = []int64{2, 2}
-			}
-			expiry := time.Now().Add(time.Hour).UnixMilli()
-			input.ExpiredAt = &expiry
-			expectStatusTx(mock)
-			expectStatusRefresh(mock)
-			mock.ExpectQuery("INSERT INTO t_msg").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "published_at"}).AddRow(1, time.Now().UnixMilli()))
-			if scope == "targeted" {
-				mock.ExpectExec("INSERT INTO t_msg_recipient").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-			}
-			expectStatusRefresh(mock) // Increment after successful delivery.
-			mock.ExpectQuery("SELECT .* FROM t_msg m WHERE").WithArgs(anySQLArgs{}).WillReturnRows(messageRows(scope))
-			if scope == "targeted" {
-				mock.ExpectQuery("SELECT r.user_id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"user_id", "username", "code"}).AddRow(2, "guest", "ABCDEFGH"))
-			}
-			mock.ExpectCommit()
-			value, err := m.Create(t.Context(), 1, input)
-			if err != nil || value.Title != "title" || value.ExpiredAt == nil || value.ReadAt == nil {
-				t.Fatalf("create: %#v %v", value, err)
-			}
-		})
+	t.Parallel()
+	m, store := testModule(t)
+	ctx := t.Context()
+
+	// Broadcast with explicit expiry (also verify lockBroadcastState recreates singleton if absent).
+	dbtest.Exec(t, store, `DELETE FROM t_msg_broadcast_state`)
+	expiry := time.Now().Add(time.Hour).UnixMilli()
+	broadcast, err := m.Create(ctx, 1, CreateInput{
+		Title:     " title ",
+		Content:   " body ",
+		Type:      "notice",
+		Scope:     "all",
+		ExpiredAt: &expiry,
+	})
+	if err != nil || broadcast.Title != "title" || broadcast.Content != "body" || broadcast.ExpiredAt == nil || *broadcast.ExpiredAt != expiry || broadcast.WithdrawnAt != nil || broadcast.Scope != "all" {
+		t.Fatalf("broadcast create: %#v %v", broadcast, err)
 	}
-	m, mock := testModule(t)
+
+	// Broadcast with default configured expiry and upper bound enforcement.
+	m.SetBroadcastExpiryDays(0)
+	broadcastDefault, err := m.Create(ctx, 1, CreateInput{
+		Title:   "default ttl",
+		Content: "broadcast body",
+		Type:    "system",
+		Scope:   "all",
+	})
+	if err != nil || broadcastDefault.ExpiredAt == nil || *broadcastDefault.ExpiredAt-broadcastDefault.PublishedAt != (90*24*time.Hour).Milliseconds() {
+		t.Fatalf("default ttl broadcast: %#v %v", broadcastDefault, err)
+	}
+	m.SetBroadcastExpiryDays(30)
+	customDefault, err := m.Create(ctx, 1, CreateInput{
+		Title:   "custom ttl",
+		Content: "broadcast body",
+		Type:    "system",
+		Scope:   "all",
+	})
+	if err != nil || customDefault.ExpiredAt == nil || *customDefault.ExpiredAt-customDefault.PublishedAt != (30*24*time.Hour).Milliseconds() {
+		t.Fatalf("custom ttl broadcast: %#v %v", customDefault, err)
+	}
+	tooFar := time.Now().Add(31 * 24 * time.Hour).UnixMilli()
+	if _, err := m.Create(ctx, 1, CreateInput{
+		Title:     "too far",
+		Content:   "broadcast body",
+		Type:      "notice",
+		Scope:     "all",
+		ExpiredAt: &tooFar,
+	}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("broadcast expiry beyond limit = %v, want ErrInvalid", err)
+	}
+	m.SetBroadcastExpiryDays(90)
+
+	// Targeted message deduplicates recipients and returns recipient metadata.
+	targeted, err := m.Create(ctx, 1, CreateInput{
+		Title:        " targeted ",
+		Content:      " hello ",
+		Type:         "notice",
+		Scope:        "targeted",
+		RecipientIDs: []int64{3, 2, 2},
+		ExpiredAt:    &expiry,
+	})
+	if err != nil || targeted.Title != "targeted" || len(targeted.RecipientIDs) != 2 || targeted.RecipientIDs[0] != 2 || targeted.RecipientIDs[1] != 3 || len(targeted.Recipients) != 2 || targeted.Recipients[0].Username != "guest" {
+		t.Fatalf("targeted create: %#v %v", targeted, err)
+	}
+
+	// Idempotency key: replay returns same message; different payload returns DuplicateRequest; withdrawn returns ErrNotFound.
+	idemInput := CreateInput{
+		requestKey:   "req-idem-1",
+		Title:        "idem title",
+		Content:      "idem body",
+		Type:         "notice",
+		Scope:        "targeted",
+		RecipientIDs: []int64{2},
+	}
+	firstIdem, err := m.Create(ctx, 1, idemInput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replayIdem, err := m.Create(ctx, 1, idemInput)
+	if err != nil || replayIdem.ID != firstIdem.ID {
+		t.Fatalf("idempotent replay: %#v vs %#v (%v)", replayIdem, firstIdem, err)
+	}
+	differentPayload := idemInput
+	differentPayload.Title = "changed"
+	if _, err := m.Create(ctx, 1, differentPayload); !errors.Is(err, apperror.DuplicateRequest) {
+		t.Fatalf("different payload = %v, want DuplicateRequest", err)
+	}
+	if err := m.DeleteSent(ctx, firstIdem.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, 1, idemInput); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("withdrawn replay = %v, want ErrNotFound", err)
+	}
+
+	// Validation errors.
 	for _, input := range []CreateInput{
-		{}, {Title: "x", Content: "x", Scope: "other", Type: "system"}, {Title: "x", Content: "x", Scope: "targeted", Type: "system"}, {Title: "x", Content: "x", Scope: "all", Type: "system", RecipientIDs: []int64{1}}, {Title: "x", Content: "x", Scope: "targeted", Type: "system", RecipientIDs: []int64{-1}},
+		{},
+		{Title: "x", Content: "x", Scope: "other", Type: "system"},
+		{Title: "x", Content: "x", Scope: "targeted", Type: "system"},
+		{Title: "x", Content: "x", Scope: "all", Type: "system", RecipientIDs: []int64{1}},
+		{Title: "x", Content: "x", Scope: "targeted", Type: "system", RecipientIDs: []int64{-1}},
+		{Title: "bad\x00title", Content: "body", Type: "notice", Scope: "all"},
+		{Title: "title", Content: "bad\x00body", Type: "notice", Scope: "all"},
+		{Title: strings.Repeat("a", 201), Content: "body", Type: "notice", Scope: "all"},
 	} {
-		if _, err := m.Create(t.Context(), 1, input); err == nil {
-			t.Fatal("invalid create accepted")
+		if _, err := m.Create(ctx, 1, input); err == nil {
+			t.Fatalf("invalid create accepted: %+v", input)
 		}
 	}
-	expired := int64(0)
-	if _, err := m.Create(t.Context(), 1, CreateInput{Title: "x", Content: "x", Scope: "all", Type: "system", ExpiredAt: &expired}); err == nil {
-		t.Fatal("expired create accepted")
-	}
-	expectStatusTx(mock)
-	expectStatusRefresh(mock)
-	mock.ExpectQuery("INSERT INTO t_msg").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "published_at"}).AddRow(1, time.Now().UnixMilli()))
-	mock.ExpectExec("INSERT INTO t_msg_recipient").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	mock.ExpectRollback()
-	if _, err := m.Create(t.Context(), 1, CreateInput{Title: "x", Content: "x", Scope: "targeted", Type: "system", RecipientIDs: []int64{999}}); !errors.Is(err, ErrRecipient) {
+	if _, err := m.Create(ctx, 0, CreateInput{Title: "x", Content: "x", Scope: "all", Type: "system"}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
+	}
+	for _, exp := range []int64{0, -1, 253402300800000} {
+		e := exp
+		if _, err := m.Create(ctx, 1, CreateInput{Title: "x", Content: "x", Scope: "all", Type: "system", ExpiredAt: &e}); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("invalid expiry %d = %v", exp, err)
+		}
+	}
+	// Expired at database time (past timestamp > 0) is rejected with ErrInvalid.
+	past := time.Now().Add(-time.Hour).UnixMilli()
+	if _, err := m.Create(ctx, 1, CreateInput{Title: "expired", Content: "body", Type: "notice", Scope: "all", ExpiredAt: &past}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("past expiry = %v, want ErrInvalid", err)
+	}
+	// Nonexistent recipient returns ErrRecipient.
+	if _, err := m.Create(ctx, 1, CreateInput{Title: "x", Content: "x", Scope: "targeted", Type: "system", RecipientIDs: []int64{999999}}); !errors.Is(err, ErrRecipient) {
+		t.Fatalf("missing recipient = %v, want ErrRecipient", err)
+	}
+	// Nonexistent sender triggers FK 23503 -> ErrNotFound.
+	if _, err := m.Create(ctx, 999999, CreateInput{Title: "x", Content: "x", Scope: "targeted", Type: "system", RecipientIDs: []int64{2}}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing sender = %v, want ErrNotFound", err)
 	}
 }
 
 func TestInboxAndManagement(t *testing.T) {
-	m, mock := testModule(t)
-	mock.ExpectQuery("SELECT .* FROM").WithArgs(int64(2), int64(1)).WillReturnRows(messageRows("all"))
-	if _, err := m.Get(t.Context(), 2, 1); err != nil {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT .* FROM").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
-	if _, err := m.Get(t.Context(), 2, 999); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT .* FROM").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Get(t.Context(), 2, 1); err == nil {
-		t.Fatal("query failure hidden")
-	}
-	for _, sent := range []bool{false, true} {
-		mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-		mock.ExpectQuery("SELECT .* FROM").WithArgs(anySQLArgs{}).WillReturnRows(messageRows("all"))
-		read := true
-		input := ListInput{Type: "notice", Scope: "all"}
-		if !sent {
-			input.Read = &read
-		}
-		var result *ListResult
-		var err error
-		if sent {
-			result, err = m.ListSent(t.Context(), input)
-		} else {
-			result, err = m.List(t.Context(), 2, input)
-		}
-		if err != nil || result.Total != 1 || len(result.Items) != 1 {
-			t.Fatalf("list: %#v %v", result, err)
-		}
-	}
-	zero := int32(0)
-	if value, err := m.List(t.Context(), 2, ListInput{Page: &zero}); err != nil || value.Total != 0 {
-		t.Fatal(value, err)
-	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(0))
-	read := false
-	if _, err := m.List(t.Context(), 2, ListInput{Read: &read}); err != nil {
-		t.Fatal(err)
-	}
-	for _, operation := range []func() error{func() error { return m.Read(t.Context(), 2, 1) }, func() error { return m.Delete(t.Context(), 2, 1) }, func() error { return m.ReadAll(t.Context(), 2) }} {
-		expectStatusTx(mock)
-		mock.ExpectExec("INSERT INTO t_msg_recipient").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-		expectStatusRefresh(mock)
-		mock.ExpectCommit()
-		if err := operation(); err != nil {
-			t.Fatal(err)
-		}
-	}
-	expectStatusTx(mock)
-	mock.ExpectExec("DELETE FROM t_msg").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectStatusRefresh(mock)
-	mock.ExpectCommit()
-	if err := m.DeleteSent(t.Context(), 1); err != nil {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT id, username").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "username"}).AddRow(2, "guest"))
-	if values, err := m.RecipientOptions(t.Context(), "guest"); err != nil || len(values) != 1 {
-		t.Fatal(values, err)
-	}
-}
+	t.Parallel()
+	m, store := testModule(t)
+	ctx := t.Context()
 
-func TestFailures(t *testing.T) {
-	m, mock := testModule(t)
-	if _, err := m.Get(t.Context(), 0, 1); err == nil {
-		t.Fatal("invalid get")
-	}
-	if _, err := m.GetSent(t.Context(), 0); err == nil {
-		t.Fatal("invalid sent get")
-	}
-	if _, err := m.List(t.Context(), 0, ListInput{}); err == nil {
-		t.Fatal("invalid user")
-	}
-	if _, err := m.ListSent(t.Context(), ListInput{Type: "invalid"}); err == nil {
-		t.Fatal("invalid type")
-	}
-	for _, err := range []error{m.Read(t.Context(), 0, 1), m.Delete(t.Context(), 1, 0), m.ReadAll(t.Context(), 0), m.DeleteSent(t.Context(), 0)} {
-		if err == nil {
-			t.Fatal("invalid operation")
-		}
-	}
-	if !errors.Is(affected(pgxmock.NewResult("EXEC", 0), nil), ErrNotFound) {
-		t.Fatal("missing result")
-	}
-	if !errors.Is(affected(pgconn.CommandTag{}, pgconn.ErrConnClosed), pgconn.ErrConnClosed) {
-		t.Fatal("result error hidden")
-	}
-	mock.ExpectQuery("SELECT .* FROM").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
-	if _, err := m.GetSent(t.Context(), 999); !errors.Is(err, ErrNotFound) {
-		t.Fatal(err)
-	}
-	mock.ExpectQuery("SELECT .* FROM").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.GetSent(t.Context(), 1); err == nil {
-		t.Fatal("error hidden")
-	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.ListSent(t.Context(), ListInput{}); err == nil {
-		t.Fatal("error hidden")
-	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT .* FROM").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.ListSent(t.Context(), ListInput{}); err == nil {
-		t.Fatal("error hidden")
-	}
-	expectStatusTx(mock)
-	expectStatusRefresh(mock)
-	mock.ExpectQuery("INSERT INTO t_msg").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	mock.ExpectRollback()
-	if _, err := m.Create(t.Context(), 1, CreateInput{Title: "x", Content: "x", Scope: "all", Type: "system"}); err == nil {
-		t.Fatal("insert failure hidden")
-	}
-	mock.ExpectQuery("SELECT id, username").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.RecipientOptions(t.Context(), ""); err == nil {
-		t.Fatal("options failure hidden")
-	}
-}
-
-func TestCreateRejectsExpiredAtDatabaseTime(t *testing.T) {
-	m, mock := testModule(t)
-	expectStatusTx(mock)
-	expectStatusRefresh(mock)
-	mock.ExpectQuery("INSERT INTO t_msg").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "published_at"}))
-	mock.ExpectRollback()
-	expiry := time.Now().Add(time.Hour).UnixMilli()
-	if _, err := m.Create(t.Context(), 1, CreateInput{Title: "expired", Content: "body", Type: "notice", Scope: "all", ExpiredAt: &expiry}); !errors.Is(err, ErrInvalid) {
-		t.Fatal(err)
-	}
-}
-
-func TestGetSentRecipients(t *testing.T) {
-	m, mock := testModule(t)
-	mock.ExpectQuery("SELECT .* FROM t_msg m WHERE").WithArgs(int64(1)).WillReturnRows(messageRows("targeted"))
-	mock.ExpectQuery("SELECT r.user_id, COALESCE.*LEFT JOIN t_user.*ORDER BY r.user_id").WithArgs(int64(1)).WillReturnRows(pgxmock.NewRows([]string{"user_id", "username", "code"}).AddRow(2, "ren.zhi", "ABCDEFGH").AddRow(3, "", ""))
-	value, err := m.GetSent(t.Context(), 1)
+	broadcast, err := m.Create(ctx, 1, CreateInput{
+		Title:   "System 100%_! Notice",
+		Content: "Upgrade details for everyone",
+		Type:    "notice",
+		Scope:   "all",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(value.Recipients) != 2 || value.Recipients[0].Username != "ren.zhi" || value.Recipients[0].Code != "ABCDEFGH" || value.Recipients[1].ID != 3 || len(value.RecipientIDs) != 2 {
-		t.Fatalf("recipients: %#v", value)
-	}
-	// Personal inbox details must not expose other recipients.
-	mock.ExpectQuery("SELECT .* FROM").WithArgs(int64(2), int64(1)).WillReturnRows(messageRows("targeted"))
-	personal, err := m.Get(t.Context(), 2, 1)
-	if err != nil || len(personal.Recipients) != 0 || len(personal.RecipientIDs) != 0 {
-		t.Fatalf("personal recipients: %#v %v", personal, err)
-	}
-}
-
-func TestGetSentRecipientFailures(t *testing.T) {
-	for _, failure := range []string{"query", "scan", "rows"} {
-		t.Run(failure, func(t *testing.T) {
-			m, mock := testModule(t)
-			mock.ExpectQuery("SELECT .* FROM t_msg m WHERE").WithArgs(anySQLArgs{}).WillReturnRows(messageRows("targeted"))
-			query := mock.ExpectQuery("SELECT r.user_id").WithArgs(anySQLArgs{})
-			switch failure {
-			case "query":
-				query.WillReturnError(pgconn.ErrConnClosed)
-			case "scan":
-				query.WillReturnRows(pgxmock.NewRows([]string{"user_id", "username", "code"}).AddRow("invalid", "guest", "ABCDEFGH"))
-			case "rows":
-				query.WillReturnRows(pgxmock.NewRows([]string{"user_id", "username", "code"}).AddRow(2, "guest", "ABCDEFGH").RowError(0, pgconn.ErrConnClosed))
-			}
-			if _, err := m.GetSent(t.Context(), 1); err == nil {
-				t.Fatal("recipient failure hidden")
-			}
-		})
+	targeted, err := m.Create(ctx, 1, CreateInput{
+		Title:        "Direct Alert",
+		Content:      "Hello user two",
+		Type:         "system",
+		Scope:        "targeted",
+		RecipientIDs: []int64{2, 3},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 
-}
+	// Personal inbox Get returns message without exposing other recipients.
+	personal, err := m.Get(ctx, 2, targeted.ID)
+	if err != nil || personal.ID != targeted.ID || len(personal.Recipients) != 0 || len(personal.RecipientIDs) != 0 || personal.ReadAt != nil {
+		t.Fatalf("personal get: %#v %v", personal, err)
+	}
+	// User 4 is not a recipient of targeted message -> ErrNotFound.
+	if _, err := m.Get(ctx, 4, targeted.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("non-recipient get = %v", err)
+	}
+	if _, err := m.Get(ctx, 2, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing get = %v", err)
+	}
 
-func TestInboxKeywordKeepsVisibilityAndPagination(t *testing.T) {
-	m, mock := testModule(t)
-	read := false
+	// GetSent exposes recipients for targeted messages and empty for broadcast.
+	sentTargeted, err := m.GetSent(ctx, targeted.ID)
+	if err != nil || len(sentTargeted.Recipients) != 2 || len(sentTargeted.RecipientIDs) != 2 {
+		t.Fatalf("sent targeted: %#v %v", sentTargeted, err)
+	}
+	sentBroadcast, err := m.GetSent(ctx, broadcast.ID)
+	if err != nil || len(sentBroadcast.Recipients) != 0 {
+		t.Fatalf("sent broadcast: %#v %v", sentBroadcast, err)
+	}
+	if _, err := m.GetSent(ctx, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing sent = %v", err)
+	}
+
+	// Keyword escaping + filters in List and ListSent.
+	unread := false
 	page, size := int32(1), int32(10)
-	// Literal wildcard escaping and the signed-in identity apply to both queries.
-	predicate := "delivery.user_id = .*JOIN t_user u ON u.id = .*r.deleted_at IS NULL.*m.title ILIKE.*OR m.content ILIKE.*r.read_at IS NULL.*m.type ="
-	mock.ExpectQuery("SELECT COUNT.*"+predicate).WithArgs(int64(2), "%100!%!_!!%", "notice").WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT .*"+predicate+".*ORDER BY m.published_at DESC, m.id DESC").WithArgs(int64(2), "%100!%!_!!%", "notice", size, int64(0)).WillReturnRows(messageRows("targeted"))
-	result, err := m.List(t.Context(), 2, ListInput{Query: " 100%_! ", Type: "notice", Read: &read, Page: &page, PageSize: &size})
-	if err != nil || result.Total != 1 || len(result.Items) != 1 {
-		t.Fatalf("inbox search: %#v %v", result, err)
+	escaped, err := m.List(ctx, 2, ListInput{Query: " 100%_! ", Type: "notice", Scope: "all", Read: &unread, Page: &page, PageSize: &size})
+	if err != nil || escaped.Total != 1 || len(escaped.Items) != 1 || escaped.Items[0].ID != broadcast.ID {
+		t.Fatalf("escaped inbox search: %#v %v", escaped, err)
+	}
+	byID, err := m.List(ctx, 2, ListInput{ID: &targeted.ID, Query: "hello"})
+	if err != nil || byID.Total != 1 || byID.Items[0].ID != targeted.ID {
+		t.Fatalf("id+query inbox search: %#v %v", byID, err)
+	}
+	sentList, err := m.ListSent(ctx, ListInput{Query: "100%_!", Type: "notice", Scope: "all"})
+	if err != nil || sentList.Total != 1 || sentList.Items[0].ID != broadcast.ID {
+		t.Fatalf("sent list: %#v %v", sentList, err)
+	}
+	// Out-of-range page and offset >= total return empty slices.
+	zero := int32(0)
+	if value, err := m.List(ctx, 2, ListInput{Page: &zero}); err != nil || value.Total != 0 || len(value.Items) != 0 {
+		t.Fatalf("out of range: %#v %v", value, err)
+	}
+	farPage := int32(5)
+	if value, err := m.List(ctx, 2, ListInput{Page: &farPage, PageSize: &size}); err != nil || value.Total != 2 || len(value.Items) != 0 {
+		t.Fatalf("offset >= total: %#v %v", value, err)
+	}
+
+	// Read single message, verify Read=true filter, then ReadAll.
+	if err := m.Read(ctx, 2, broadcast.ID); err != nil {
+		t.Fatal(err)
+	}
+	readTrue := true
+	readList, err := m.List(ctx, 2, ListInput{Read: &readTrue})
+	if err != nil || readList.Total != 1 || readList.Items[0].ID != broadcast.ID || readList.Items[0].ReadAt == nil {
+		t.Fatalf("read filter: %#v %v", readList, err)
+	}
+	if err := m.ReadAll(ctx, 2); err != nil {
+		t.Fatal(err)
+	}
+	status, err := m.Status(ctx, 2)
+	if err != nil || status.Count != 0 {
+		t.Fatalf("status after ReadAll: %#v %v", status, err)
+	}
+
+	// Personal Delete removes from inbox and is idempotent on repeat delete; missing message returns ErrNotFound.
+	if err := m.Delete(ctx, 2, broadcast.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete(ctx, 2, broadcast.ID); err != nil {
+		t.Fatalf("idempotent delete failed: %v", err)
+	}
+	if _, err := m.Get(ctx, 2, broadcast.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted broadcast still visible: %v", err)
+	}
+	if err := m.Delete(ctx, 2, 999999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("delete missing = %v, want ErrNotFound", err)
+	}
+
+	// DeleteSent soft-withdraws broadcast and targeted messages for everyone.
+	if err := m.DeleteSent(ctx, broadcast.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.DeleteSent(ctx, broadcast.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("double withdraw = %v, want ErrNotFound", err)
+	}
+	if err := m.DeleteSent(ctx, targeted.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Get(ctx, 3, targeted.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("withdrawn targeted still visible: %v", err)
+	}
+	if _, err := m.GetSent(ctx, targeted.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("withdrawn sent still visible: %v", err)
+	}
+	// Withdrawing a targeted message with no remaining recipient rows succeeds cleanly.
+	orphan, err := m.Create(ctx, 1, CreateInput{Title: "orphan", Content: "body", Type: "notice", Scope: "targeted", RecipientIDs: []int64{2}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbtest.Exec(t, store, `DELETE FROM t_msg_recipient WHERE msg_id = $1`, orphan.ID)
+	if err := m.DeleteSent(ctx, orphan.ID); err != nil {
+		t.Fatalf("withdraw targeted without recipients: %v", err)
+	}
+
+	// RecipientOptions filters by username substring.
+	opts, err := m.RecipientOptions(ctx, "guest")
+	if err != nil || len(opts) != 1 || opts[0].Username != "guest" {
+		t.Fatalf("recipient options: %#v %v", opts, err)
+	}
+	allOpts, err := m.RecipientOptions(ctx, "")
+	if err != nil || len(allOpts) < 2 {
+		t.Fatalf("all recipient options: %#v %v", allOpts, err)
 	}
 }
 
-func TestInboxIDFilterKeepsVisibilityAndPagination(t *testing.T) {
-	m, mock := testModule(t)
-	id := int64(1)
-	page, size := int32(1), int32(10)
-	predicate := "delivery.user_id = .*JOIN t_user u ON u.id = .*r.deleted_at IS NULL.*m.id = \\$2.*m.title ILIKE"
-	mock.ExpectQuery("SELECT COUNT.*"+predicate).WithArgs(int64(2), id, "%hello%").WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT .*"+predicate+".*ORDER BY").WithArgs(int64(2), id, "%hello%", size, int64(0)).WillReturnRows(messageRows("targeted"))
-	value, err := m.List(t.Context(), 2, ListInput{ID: &id, Query: "hello", Page: &page, PageSize: &size})
-	if err != nil || value.Total != 1 || len(value.Items) != 1 || value.Items[0].ID != id {
-		t.Fatalf("%+v %v", value, err)
+func TestValidationAndDatabaseFailures(t *testing.T) {
+	t.Parallel()
+	m := rawTestModule(t)
+	ctx := t.Context()
+
+	if _, err := m.Get(ctx, 0, 1); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := m.GetSent(ctx, 0); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := m.List(ctx, 0, ListInput{}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := m.ListSent(ctx, ListInput{Type: "invalid"}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	read := true
+	if _, err := m.ListSent(ctx, ListInput{Read: &read}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
 	}
 	for _, invalid := range []int64{0, -1} {
-		if _, err := m.List(t.Context(), 2, ListInput{ID: &invalid}); !errors.Is(err, ErrInvalid) {
+		v := invalid
+		if _, err := m.List(ctx, 2, ListInput{ID: &v}); !errors.Is(err, ErrInvalid) {
 			t.Fatal(err)
 		}
 	}
-}
-
-type anySQLArgs struct{}
-
-func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
-	maxIndex := 0
-	inQuote := false
-	for index := 0; index < len(sql); index++ {
-		if sql[index] == '\'' {
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote || sql[index] != '$' {
-			continue
-		}
-		value := 0
-		digits := 0
-		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
-			index++
-			digits++
-			value = value*10 + int(sql[index]-'0')
-		}
-		if digits > 0 && value > maxIndex {
-			maxIndex = value
+	if _, err := m.List(ctx, 2, ListInput{Query: "a\x00b"}); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := m.RecipientOptions(ctx, "a\x00b"); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	if _, err := m.RecipientOptions(ctx, strings.Repeat("a", 65)); !errors.Is(err, ErrInvalid) {
+		t.Fatal(err)
+	}
+	for _, err := range []error{m.Read(ctx, 0, 1), m.Delete(ctx, 1, 0), m.ReadAll(ctx, 0), m.DeleteSent(ctx, 0)} {
+		if !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid, got %v", err)
 		}
 	}
-	args := make([]any, maxIndex)
-	for index := range args {
-		args[index] = pgxmock.AnyArg()
+
+	// Database errors propagate cleanly on empty/raw schema.
+	if _, err := m.Get(ctx, 2, 1); err == nil {
+		t.Fatal("expected Get DB error")
 	}
-	return sql, args, nil
+	if _, err := m.GetSent(ctx, 1); err == nil {
+		t.Fatal("expected GetSent DB error")
+	}
+	if _, err := m.ListSent(ctx, ListInput{}); err == nil {
+		t.Fatal("expected ListSent DB error")
+	}
+	if _, err := m.Create(ctx, 1, CreateInput{Title: "x", Content: "x", Scope: "all", Type: "system"}); err == nil {
+		t.Fatal("expected Create DB error")
+	}
+	if _, err := m.RecipientOptions(ctx, ""); err == nil {
+		t.Fatal("expected RecipientOptions DB error")
+	}
 }

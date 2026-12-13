@@ -11,8 +11,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
-	"{{ .Computed.module_name_final }}/internal/common/authn"
-	"{{ .Computed.module_name_final }}/internal/common/i18n"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/modules"
@@ -32,7 +30,6 @@ func (m *Module) HTTP() http.Handler {
 	r.Get("/summary", m.summary)
 	r.Get("/{id}", m.get)
 	r.Post("/", m.create)
-	r.Patch("/catalog", m.publishCatalog)
 	r.Patch("/{id}", m.update)
 	r.Delete("/{id}", m.delete)
 	return r
@@ -72,10 +69,6 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	value, err := m.Create(r.Context(), input)
-	if errors.Is(err, authn.ErrPermissionAdministrationRequired) || errors.Is(err, authn.ErrPermissionGrantRequired) {
-		server.WriteError(w, r, http.StatusForbidden, err)
-		return
-	}
 	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrCatalogProtected) {
 		server.WriteError(w, r, http.StatusBadRequest, err)
 		return
@@ -106,10 +99,6 @@ func (m *Module) update(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusConflict, err)
 		return
 	}
-	if errors.Is(err, authn.ErrPermissionAdministrationRequired) || errors.Is(err, authn.ErrPermissionGrantRequired) {
-		server.WriteError(w, r, http.StatusForbidden, err)
-		return
-	}
 	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrCatalogProtected) {
 		server.WriteError(w, r, http.StatusBadRequest, err)
 		return
@@ -124,31 +113,6 @@ func (m *Module) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	server.WriteOK(w, value)
-}
-
-func (m *Module) publishCatalog(w http.ResponseWriter, r *http.Request) {
-	var input PublishCatalogInput
-	if err := server.DecodeJSON(w, r, &input, server.BodyDictionary); err != nil {
-		server.WriteError(w, r, http.StatusBadRequest, err)
-		return
-	}
-	value, err := m.PublishCatalog(r.Context(), input)
-	switch {
-	case err == nil:
-		auditctx.ResourceOperation(r.Context(), "update", strconv.FormatInt(value.ID, 10))
-		server.WriteOK(w, value)
-	case errors.Is(err, authn.ErrPermissionAdministrationRequired):
-		server.WriteError(w, r, http.StatusForbidden, err)
-	case errors.Is(err, ErrVersionConflict):
-		server.WriteError(w, r, http.StatusConflict, err)
-	case errors.Is(err, ErrInvalid), errors.Is(err, ErrGroupNotEmpty):
-		server.WriteError(w, r, http.StatusBadRequest, err)
-	case errors.Is(err, ErrNotFound):
-		server.WriteError(w, r, http.StatusNotFound, err)
-	default:
-		slog.ErrorContext(r.Context(), "publish catalog failed: "+err.Error(), "operation", "publish_catalog", "outcome", "failure", "error", err)
-		server.WriteError(w, r, http.StatusInternalServerError, apperror.Internal)
-	}
 }
 
 func (m *Module) delete(w http.ResponseWriter, r *http.Request) {
@@ -168,10 +132,6 @@ func (m *Module) delete(w http.ResponseWriter, r *http.Request) {
 		ids = append(ids, id)
 	}
 	err := m.Delete(r.Context(), ids...)
-	if errors.Is(err, authn.ErrPermissionAdministrationRequired) || errors.Is(err, authn.ErrPermissionGrantRequired) {
-		server.WriteError(w, r, http.StatusForbidden, err)
-		return
-	}
 	if errors.Is(err, ErrIDs) || errors.Is(err, ErrCatalogProtected) {
 		server.WriteError(w, r, http.StatusBadRequest, err)
 		return
@@ -271,12 +231,4 @@ func (m *Module) summary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	server.WriteOK(w, value)
-}
-
-func (m *Module) Translator() i18n.Translator {
-	if m == nil {
-		return nil
-	}
-	translator, _ := m.catalogSource.(i18n.Translator)
-	return translator
 }

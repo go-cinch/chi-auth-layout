@@ -105,7 +105,7 @@ func (c *PointCaptcha) Required(wrong int64) bool {
 }
 
 func (c *PointCaptcha) NewChallenge(ctx context.Context, username string) (*PointCaptchaChallenge, error) {
-	return c.challenge(ctx, pointCaptchaPurposeLogin, usernameDigest(strings.TrimSpace(username)))
+	return c.challenge(ctx, pointCaptchaPurposeLogin, usernameDigest(normalizeUsername(username)))
 }
 
 func (c *PointCaptcha) RefreshChallenge(ctx context.Context, captchaID string) (*PointCaptchaChallenge, error) {
@@ -137,7 +137,7 @@ func (c *PointCaptcha) refreshChallenge(ctx context.Context, captchaID, purpose 
 }
 
 func (c *PointCaptcha) Verify(ctx context.Context, username, captchaID string, points []CaptchaPoint) (bool, error) {
-	return c.verify(ctx, pointCaptchaPurposeLogin, usernameDigest(strings.TrimSpace(username)), captchaID, points)
+	return c.verify(ctx, pointCaptchaPurposeLogin, usernameDigest(normalizeUsername(username)), captchaID, points)
 }
 
 func (c *PointCaptcha) VerifyPasswordChange(ctx context.Context, subject, captchaID string, points []CaptchaPoint) (bool, error) {
@@ -145,7 +145,7 @@ func (c *PointCaptcha) VerifyPasswordChange(ctx context.Context, subject, captch
 }
 
 func (c *PointCaptcha) Check(ctx context.Context, username, captchaID string, points []CaptchaPoint) (bool, error) {
-	return c.check(ctx, pointCaptchaPurposeLogin, usernameDigest(strings.TrimSpace(username)), captchaID, points)
+	return c.check(ctx, pointCaptchaPurposeLogin, usernameDigest(normalizeUsername(username)), captchaID, points)
 }
 
 func (c *PointCaptcha) CheckPasswordChange(ctx context.Context, subject, captchaID string, points []CaptchaPoint) (bool, error) {
@@ -266,27 +266,62 @@ func usernameDigest(username string) string {
 	return base64.RawURLEncoding.EncodeToString(digest[:])
 }
 
+const defaultMemoryPointCaptchaCapacity = 10000
+
+var ErrPointCaptchaCapacityExceeded = errors.New("point captcha store capacity exceeded")
+
 type memoryPointCaptcha struct {
 	value     string
 	expiredAt time.Time
 }
 
 type memoryPointCaptchaStore struct {
-	mu     sync.Mutex
-	values map[string]memoryPointCaptcha
+	mu          sync.Mutex
+	values      map[string]memoryPointCaptcha
+	capacity    int
+	nextCleanup time.Time
+	now         func() time.Time
 }
 
 func NewMemoryPointCaptchaStore() PointCaptchaStore {
-	return &memoryPointCaptchaStore{values: make(map[string]memoryPointCaptcha)}
+	return &memoryPointCaptchaStore{values: make(map[string]memoryPointCaptcha), capacity: defaultMemoryPointCaptchaCapacity, now: time.Now}
 }
 
-func (s *memoryPointCaptchaStore) Put(_ context.Context, id, value string, ttl time.Duration) error {
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *memoryPointCaptchaStore) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *memoryPointCaptchaStore) sweepExpiredLocked(now time.Time, ttl time.Duration) {
 	for currentID, captcha := range s.values {
 		if !captcha.expiredAt.After(now) {
 			delete(s.values, currentID)
+		}
+	}
+	interval := min(ttl, time.Minute)
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	s.nextCleanup = now.Add(interval)
+}
+
+func (s *memoryPointCaptchaStore) Put(_ context.Context, id, value string, ttl time.Duration) error {
+	now := s.clock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nextCleanup.IsZero() || !now.Before(s.nextCleanup) {
+		s.sweepExpiredLocked(now, ttl)
+	}
+	capacity := s.capacity
+	if capacity <= 0 {
+		capacity = defaultMemoryPointCaptchaCapacity
+	}
+	if _, exists := s.values[id]; !exists && len(s.values) >= capacity {
+		s.sweepExpiredLocked(now, ttl)
+		if len(s.values) >= capacity {
+			return ErrPointCaptchaCapacityExceeded
 		}
 	}
 	s.values[id] = memoryPointCaptcha{value: value, expiredAt: now.Add(ttl)}
@@ -294,11 +329,12 @@ func (s *memoryPointCaptchaStore) Put(_ context.Context, id, value string, ttl t
 }
 
 func (s *memoryPointCaptchaStore) Take(_ context.Context, id string) (string, error) {
+	now := s.clock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	captcha, ok := s.values[id]
 	delete(s.values, id)
-	if !ok || !captcha.expiredAt.After(time.Now()) {
+	if !ok || !captcha.expiredAt.After(now) {
 		return "", ErrPointCaptchaNotFound
 	}
 	return captcha.value, nil

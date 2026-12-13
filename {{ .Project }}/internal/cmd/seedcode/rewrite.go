@@ -10,20 +10,16 @@ import (
 )
 
 const (
-	defaultSeedFile       = "internal/infra/db/migrations/YYYYMMDDHH-02-auth-default-data.sql"
-	defaultActionSeedFile = "internal/infra/db/migrations/YYYYMMDDHH-03-action-default-data.sql"
+	defaultSeedFile       = "internal/infra/db/migrations/YYYYMMDDHH-05-auth-default-data.sql"
+	defaultActionSeedFile = "internal/infra/db/migrations/YYYYMMDDHH-04-action-default-data.sql"
 	maxGenerationAttempts = 1024
 )
 
 var (
 	sqlStringPattern     = regexp.MustCompile(`'(?:[^']|'')*'`)
-	seedCodePattern      = regexp.MustCompile(`^[A-Z0-9]{8}(?:,[A-Z0-9]{8})*$`)
+	seedCodePattern      = regexp.MustCompile(`^(?:[A-Z0-9]{8}(?:,[A-Z0-9]{8})*|\{[A-Z0-9]{8}(?:,[A-Z0-9]{8})*\})$`)
 	generatedCodePattern = regexp.MustCompile(`^[23456789ABCDEFGHJKLMNPQRSTVWXY]{8}$`)
 )
-
-func rewriteSeedCodes(path string, generate func() (string, error)) (int, error) {
-	return rewriteSeedFiles([]string{path}, generate)
-}
 
 func rewriteSeedFiles(paths []string, generate func() (string, error)) (int, error) {
 	type seedFile struct {
@@ -49,7 +45,8 @@ func rewriteSeedFiles(paths []string, generate func() (string, error)) (int, err
 		for _, literal := range sqlStringPattern.FindAllString(string(content), -1) {
 			value := literal[1 : len(literal)-1]
 			if seedCodePattern.MatchString(value) {
-				placeholders = append(placeholders, strings.Split(value, ",")...)
+				trimmed := strings.TrimPrefix(strings.TrimSuffix(value, "}"), "{")
+				placeholders = append(placeholders, strings.Split(trimmed, ",")...)
 			}
 		}
 	}

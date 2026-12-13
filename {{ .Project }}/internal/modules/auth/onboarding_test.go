@@ -1,26 +1,18 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
-func expectEnrollmentPreference(mock pgxmock.PgxPoolIface, skipped, everBound bool) {
-	mock.ExpectQuery("SELECT metadata @>").WithArgs(int64(3), "EXP78RGH", int64(1)).WillReturnRows(pgxmock.NewRows([]string{"skipped", "ever_bound"}).AddRow(skipped, everBound))
-}
-
-func expectPasswordResetOrigin(mock pgxmock.PgxPoolIface, afterAdminReset bool) {
-	mock.ExpectQuery("SELECT admin_password_reset_pending FROM t_user").WithArgs(anySQLArgs{}).
-		WithArgs(int64(3), "EXP78RGH", int64(1), userStatusActive).
-		WillReturnRows(pgxmock.NewRows([]string{"admin_password_reset_pending"}).AddRow(afterAdminReset))
-}
-
 func TestOptionalEnrollmentPolicy(t *testing.T) {
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
 	for _, tc := range []struct {
 		name                                            string
 		optional, skipped, everBound, required, canSkip bool
@@ -31,24 +23,25 @@ func TestOptionalEnrollmentPolicy(t *testing.T) {
 		{"recovery", true, true, true, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock, ctx, identity, _ := newVerificationTest(t)
 			m.verification.config.TOTPEnrollmentOptional = tc.optional
-			expectTOTPBound(mock, false)
-			if tc.optional {
-				expectEnrollmentPreference(mock, tc.skipped, tc.everBound)
+			setUserTOTP(t, store, m, 3, "", false, -1)
+			var meta any
+			if tc.skipped {
+				meta = `{"totp_enrollment_skipped":true}`
 			}
+			dbtest.Exec(t, store, `UPDATE t_user_security SET metadata=$1::jsonb, totp_ever_bound=$2 WHERE user_id=3`, meta, tc.everBound)
 			required, canSkip, err := m.totpEnrollmentPolicy(ctx, identity)
 			if err != nil || required != tc.required || canSkip != tc.canSkip {
 				t.Fatal(required, canSkip, err)
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}
 }
 
 func TestEnrollmentStatusUsesDatabaseSkipPermission(t *testing.T) {
+	t.Parallel()
+	m, store, ctx, _, _ := newVerificationTest(t)
+	m.verification.config.TOTPEnrollmentOptional = true
 	for _, tc := range []struct {
 		name      string
 		everBound bool
@@ -57,10 +50,8 @@ func TestEnrollmentStatusUsesDatabaseSkipPermission(t *testing.T) {
 		{"previously bound account must rebind", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock, ctx, _, _ := newVerificationTest(t)
-			m.verification.config.TOTPEnrollmentOptional = true
-			expectTOTPBound(mock, false)
-			expectEnrollmentPreference(mock, false, tc.everBound)
+			setUserTOTP(t, store, m, 3, "", false, -1)
+			dbtest.Exec(t, store, `UPDATE t_user_security SET metadata=NULL, totp_ever_bound=$1 WHERE user_id=3`, tc.everBound)
 			status, err := m.Status(ctx, StatusQuery{Purpose: "totp_enrollment", Fields: report.Fields{"requirements"}})
 			if err != nil {
 				t.Fatal(err)
@@ -69,25 +60,28 @@ func TestEnrollmentStatusUsesDatabaseSkipPermission(t *testing.T) {
 			if allowed == nil || *allowed == tc.everBound {
 				t.Fatalf("unexpected skip permission for everBound=%v: %+v", tc.everBound, status.Requirements)
 			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
 		})
 	}
 }
 
 func TestOptionalEnrollmentStillRequiresBoundFactorLogin(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
 	m.verification.config.TOTPEnrollmentOptional = true
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, -1)
 	identity.Methods.SecondFactor = ""
-	expectTOTPBound(mock, true)
 	if _, _, err := m.totpEnrollmentPolicy(ctx, identity); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
 }
 
 func TestSkipOnboardingEnforcesPolicyAndOneStep(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
 	identity.PasswordResetRequired = true
 	ctx = verificationContextWithIdentity(t, ctx, identity)
 	for _, input := range []OnboardingPreferences{
@@ -102,7 +96,7 @@ func TestSkipOnboardingEnforcesPolicyAndOneStep(t *testing.T) {
 	if err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true}); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal(err)
 	}
-	expectPasswordResetOrigin(mock, true)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET login_count=0, password_reset_by_admin=TRUE WHERE user_id=3`)
 	m.SetPasswordResetPolicy(false, true)
 	if err := m.SkipOnboarding(ctx, OnboardingPreferences{PasswordResetSkipped: true}); !errors.Is(err, authn.ErrPasswordResetRequired) {
 		t.Fatal(err)
@@ -113,77 +107,78 @@ func TestSkipOnboardingEnforcesPolicyAndOneStep(t *testing.T) {
 }
 
 func TestSkipTOTPBindingPersistsWithCredentialAndHistoryChecks(t *testing.T) {
-	m, mock, ctx, _, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, _, _ := newVerificationTest(t)
 	m.verification.config.TOTPEnrollmentOptional = true
-	for _, rows := range []int64{1, 0} {
-		mock.ExpectExec("UPDATE t_user SET metadata.*totp_enrollment_skipped.*credential_version=.*totp_ever_bound IS FALSE.*NOT EXISTS").WithArgs(pgxmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).WillReturnResult(pgxmock.NewResult("EXEC", rows))
-		err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true})
-		if rows == 1 && err != nil || rows == 0 && !errors.Is(err, ErrTOTPEnrollmentRequired) {
-			t.Fatal(err)
-		}
-	}
-	mock.ExpectExec("UPDATE t_user SET metadata").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true}); !errors.Is(err, pgconn.ErrConnClosed) {
+	if err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
+	// Once previously bound, skipping TOTP enrollment is rejected.
+	dbtest.Exec(t, store, `UPDATE t_user_security SET totp_ever_bound=TRUE WHERE user_id=3`)
+	if err := m.SkipOnboarding(ctx, OnboardingPreferences{TOTPEnrollmentSkipped: true}); !errors.Is(err, ErrTOTPEnrollmentRequired) {
+		t.Fatal(err)
+	}
+	if err := m.SkipOnboarding(canceledContext(t), OnboardingPreferences{TOTPEnrollmentSkipped: true}); !errors.Is(err, ErrUnauthorized) && !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
 	}
 }
 
 func TestSkipPasswordRequiresTOTPAndPreservesCredentialVersion(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
 	identity.PasswordResetRequired = true
 	ctx = verificationContextWithIdentity(t, ctx, identity)
 	m.SetPasswordResetPolicy(true, false)
-	expectPasswordResetOrigin(mock, true)
-	expectTOTPBound(mock, false)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET login_count=0, password_reset_by_admin=TRUE WHERE user_id=3`)
 	if err := m.SkipOnboarding(ctx, OnboardingPreferences{PasswordResetSkipped: true}); !errors.Is(err, ErrTOTPEnrollmentRequired) {
 		t.Fatal(err)
 	}
-	expectPasswordResetOrigin(mock, true)
-	expectTOTPBound(mock, true)
-	mock.ExpectExec("UPDATE t_user SET last_logged_in_at=CASE WHEN login_count=0.*login_count=CASE WHEN login_count=0 THEN 1 ELSE login_count END.*WHERE id=.*credential_version=.*status=").WithArgs(pgxmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, -1)
 	if err := m.SkipOnboarding(ctx, OnboardingPreferences{PasswordResetSkipped: true}); err != nil {
 		t.Fatal(err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
+	var loginCount, version int64
+	if err := store.DB.QueryRow(t.Context(), `SELECT login_count, credential_version FROM t_user_security WHERE user_id=3`).Scan(&loginCount, &version); err != nil {
 		t.Fatal(err)
+	}
+	if loginCount != 1 || version != 1 {
+		t.Fatalf("loginCount=%d version=%d, want 1, 1", loginCount, version)
 	}
 }
 
 func TestOptionalOnboardingStatusAndSensitiveMethods(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
 	m.verification.config.TOTPEnrollmentOptional = true
-	m.SetPasswordResetRequired(false)
+	m.SetPasswordResetPolicy(false, false)
 	identity.PasswordResetRequired = true
 	ctx = verificationContextWithIdentity(t, ctx, identity)
-	expectTOTPBound(mock, false)
-	expectEnrollmentPreference(mock, false, false)
-	expectPasswordResetOrigin(mock, false)
 	status, err := m.Status(ctx, StatusQuery{Purpose: "onboarding", Fields: report.Fields{"requirements"}})
 	if err != nil || !*status.Requirements.TOTPSkipAllowed || !*status.Requirements.PasswordResetSkipAllowed {
 		t.Fatal(status, err)
 	}
 	identity.PasswordResetRequired = false
 	ctx = verificationContextWithIdentity(t, ctx, identity)
-	expectTOTPBound(mock, false)
-	expectEnrollmentPreference(mock, true, false)
-	expectTOTPBound(mock, false)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET metadata='{"totp_enrollment_skipped":true}'::jsonb WHERE user_id=3`)
 	if err := m.checkSensitiveTarget(ctx, "DELETE", "/user/99"); err != nil {
 		t.Fatal(err)
 	}
-	expectTOTPBound(mock, false)
 	methods, err := m.sensitiveMethods(ctx, identity)
 	if err != nil || methods.TOTP || methods.Email {
 		t.Fatal(methods, err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestOnboardingVisibilityPreservesRequiredPolicies(t *testing.T) {
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
+	attachTestEmail(t, m)
+	identity.PasswordResetRequired = true
+	ctx = verificationContextWithIdentity(t, ctx, identity)
 	for _, tc := range []struct {
 		name                       string
 		hidden, optional, recovery bool
@@ -194,22 +189,11 @@ func TestOnboardingVisibilityPreservesRequiredPolicies(t *testing.T) {
 		{"recovery visible", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock, ctx, identity, _ := newVerificationTest(t)
-			attachTestEmail(t, m)
 			m.emailCodes.config.RequireBinding = !tc.optional
 			m.verification.config.TOTPEnrollmentOptional = tc.optional
-			m.SetPasswordResetRequired(!tc.optional)
+			m.SetPasswordResetPolicy(!tc.optional, !tc.optional)
 			m.SetOnboardingVisibility(OnboardingVisibility{TOTP: tc.hidden, PasswordReset: tc.hidden, Email: tc.hidden})
-			identity.PasswordResetRequired = true
-			ctx = verificationContextWithIdentity(t, ctx, identity)
-			expectTOTPBound(mock, false)
-			if tc.optional {
-				expectEnrollmentPreference(mock, false, tc.recovery)
-			}
-			if !tc.optional {
-				mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(""))
-			}
-			expectPasswordResetOrigin(mock, false)
+			dbtest.Exec(t, store, `UPDATE t_user_security SET metadata=NULL, totp_ever_bound=$1, password_reset_by_admin=FALSE WHERE user_id=3`, tc.recovery)
 			status, err := m.Status(ctx, StatusQuery{Purpose: "onboarding", Fields: report.Fields{"requirements"}})
 			if err != nil {
 				t.Fatal(err)
@@ -220,9 +204,6 @@ func TestOnboardingVisibilityPreservesRequiredPolicies(t *testing.T) {
 			}
 			if !*r.TOTPEnrollmentRequired || !*r.PasswordResetRequired || *r.EmailBindingRequired != !tc.optional {
 				t.Fatal("visibility changed enforcement")
-			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
 			}
 		})
 	}

@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 var (
@@ -58,13 +58,17 @@ func (m *Module) ResetPassword(ctx context.Context, input PasswordResetInput) (*
 	if err != nil {
 		return nil, err
 	}
+	hash, err := HashPassword(input.NewPassword)
+	if err != nil {
+		return nil, fmt.Errorf("hash reset password: %w", err)
+	}
 	var result *LoginResult
 	var newSessionID string
 	err = m.store.Tx(ctx, func(ctx context.Context) error {
 		var currentHash string
 		var version, count int64
 		var status int16
-		err := m.store.SQL(ctx).QueryRow(ctx, `SELECT password, credential_version, login_count, status FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&currentHash, &version, &count, &status)
+		err := m.store.SQL(ctx).QueryRow(ctx, `SELECT s.password_hash, s.credential_version, s.login_count, u.status FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1 AND u.code = $2 FOR NO KEY UPDATE OF u, s`, identity.UserID, identity.Code).Scan(&currentHash, &version, &count, &status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnauthorized
 		}
@@ -85,12 +89,20 @@ func (m *Module) ResetPassword(ctx context.Context, input PasswordResetInput) (*
 		if VerifyPassword(currentHash, input.NewPassword) {
 			return ErrSamePassword
 		}
-		hash, err := HashPassword(input.NewPassword)
-		if err != nil {
-			return fmt.Errorf("hash reset password: %w", err)
-		}
-		now := time.Now().UnixMilli()
-		_, err = m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET password = $1, credential_version = credential_version + 1, login_count = 1, last_logged_in_at = $2, wrong = 0, admin_password_reset_pending = FALSE, metadata = metadata - 'password_change_failures' - 'password_reset_skipped', updated_at = $2 WHERE id = $3 AND code = $4`, string(hash), now, identity.UserID, identity.Code)
+		_, err = m.store.SQL(ctx).Exec(ctx, `WITH updated_user AS (
+			UPDATE t_user SET last_logged_in_at = `+db.NowMSExpr+`, updated_at = `+db.NowMSExpr+` WHERE id = $2 AND code = $3 RETURNING id
+		)
+		UPDATE t_user_security AS s
+		SET password_hash = $1,
+			credential_version = s.credential_version + 1,
+			login_count = 1,
+			password_fail_count = 0,
+			password_change_fail_count = 0,
+			password_reset_by_admin = FALSE,
+			metadata = NULLIF(COALESCE(s.metadata, '{}'::jsonb) - 'password_reset_skipped', '{}'::jsonb),
+			updated_at = `+db.NowMSExpr+`
+		FROM updated_user AS u
+		WHERE s.user_id = u.id`, string(hash), identity.UserID, identity.Code)
 		if err != nil {
 			return fmt.Errorf("reset password: %w", err)
 		}
@@ -108,6 +120,7 @@ func (m *Module) ResetPassword(ctx context.Context, input PasswordResetInput) (*
 	if err := m.passwordGuard.Clear(ctx, identity.UserID); err != nil {
 		slog.WarnContext(ctx, fmt.Sprintf("clear password reset failures for user %d failed: %v", identity.UserID, err), "operation", "clear_password_reset_failures", "outcome", "failure", "error", err, "user_id", identity.UserID)
 	}
+	m.resetPasswordLoginBurst(ctx, identity.UserID, identity.CredentialVersion-1)
 	return result, nil
 }
 
@@ -122,5 +135,5 @@ func (m *Module) issueLoginResult(ctx context.Context, identity authn.Identity, 
 		_ = m.sessions.Revoke(context.WithoutCancel(ctx), session.SessionID)
 		return nil, "", fmt.Errorf("issue login token: %w", err)
 	}
-	return &LoginResult{AccessToken: token, RefreshToken: session.RefreshToken, ExpiredAt: expiredAt.UnixMilli(), PasswordResetRequired: identity.PasswordResetRequired}, session.SessionID, nil
+	return &LoginResult{AccessToken: token, RefreshToken: session.RefreshToken, ExpiredAt: expiredAt.UnixMilli()}, session.SessionID, nil
 }

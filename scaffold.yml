@@ -48,9 +48,9 @@ questions:
     prompt:
       message: Trusted web URL for email unlink confirmations (optional)?
 
-  - name: email_audit_url
+  - name: email_recovery_url
     prompt:
-      message: Trusted web URL for email audit links (optional)?
+      message: Trusted web URL for email recovery confirmations (optional)?
 
   - name: email_logo_url
     prompt:
@@ -96,7 +96,7 @@ questions:
 
 computed:
   brand_domain_final: '{{ $domain := toLower (trim (or .Scaffold.brand_domain "go-cinch.top")) }}{{ if or (gt (len $domain) 253) (not (regexMatch "^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])$" $domain)) }}{{ template "brand_domain must be a valid domain without scheme, port or path" . }}{{ end }}{{ $domain }}'
-  email_logo_url_final: '{{ $logo := trim (or .Scaffold.email_logo_url "https://vben-antd-vue3-admin.go-cinch.top/logo.png") }}{{ if or (gt (len $logo) 65536) (regexMatch "[[:space:]\"''<>\\\\]|\\$template\\$" $logo) (not (regexMatch "^(https?://[^/[:space:]]+(/.*)?|data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+)$" $logo)) }}{{ template "email_logo_url must be an http(s) URL or data:image base64 URI without quotes, spaces or angle brackets" . }}{{ end }}{{ $logo }}'
+  email_logo_url_final: '{{ $logo := trim (or .Scaffold.email_logo_url "https://vben-antd-vue3-admin.go-cinch.top/logo.png") }}{{ if or (gt (len $logo) 65536) (regexMatch "[[:space:]\"''<>\\\\]|\\$[A-Za-z0-9_]*\\$" $logo) (not (regexMatch "^(https?://[^/[:space:]]+(/.*)?|data:image/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+)$" $logo)) }}{{ template "email_logo_url must be an http(s) URL or data:image base64 URI without quotes, spaces or angle brackets" . }}{{ end }}{{ $logo }}'
   # JSON preserves string names such as "true"; Scaffold coerces scalar computed values.
   brand: '{{ $raw := trim (or .Scaffold.brand_name "go cinch") }}{{ if not (regexMatch "^[A-Za-z][A-Za-z0-9]*([ _-]+[A-Za-z0-9]+)*$" $raw) }}{{ template "brand_name must start with a letter and contain only English letters, digits, spaces, underscores or hyphens" . }}{{ end }}{{ $lower := toLower (regexReplaceAll "[ _-]+" $raw " ") }}{{ dict "title" (toTitleCase $lower) "admin_title" (printf "%s Admin" (toTitleCase $lower)) "lower" $lower "slug" (replace " " "-" $lower) | toJSON }}'
   # Scaffold 0.13.1 swallows sprig fail errors. An undefined Go template

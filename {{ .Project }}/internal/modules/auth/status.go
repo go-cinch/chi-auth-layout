@@ -80,6 +80,8 @@ func statusFields(purpose string, public bool) []string {
 		return []string{"requirements"}
 	case "email_bind":
 		return []string{"email_code"}
+	case "email_change":
+		return []string{"methods", "grant", "email_code"}
 	case "email_unbind":
 		return []string{"methods", "email_code"}
 	case "sensitive":
@@ -105,7 +107,7 @@ func (q StatusQuery) validate(public bool) error {
 	if q.Purpose == "login" && q.Fields.Has("requirements") && strings.TrimSpace(q.Identifier) == "" {
 		return ErrInvalid
 	}
-	if q.Purpose == "email_bind" && q.Identifier != "" {
+	if (q.Purpose == "email_bind" || q.Purpose == "email_change") && q.Identifier != "" {
 		if _, err := normalizeEmail(q.Identifier); err != nil {
 			return err
 		}
@@ -137,10 +139,11 @@ func (m *Module) PublicStatus(ctx context.Context, q StatusQuery) (*StatusResult
 		if m.emailCodes == nil {
 			return nil, ErrEmailUnavailable
 		}
-		if strings.TrimSpace(q.Identifier) == "" {
+		identifier := normalizeUsername(q.Identifier)
+		if identifier == "" {
 			return result, m.setMailboxCooldown(ctx, "", q, result)
 		}
-		state, err := m.emailCodes.Status(ctx, q.BrowserUUID, q.IP, "login", strings.TrimSpace(q.Identifier), 0)
+		state, err := m.emailCodes.Status(ctx, q.BrowserUUID, q.IP, "login", identifier, 0)
 		if err != nil {
 			return nil, err
 		}
@@ -220,6 +223,10 @@ func (m *Module) Status(ctx context.Context, q StatusQuery) (*StatusResult, erro
 			return nil, err
 		}
 		result.setEmailCode(state)
+	case "email_change":
+		if err := m.emailChangeStatus(ctx, identity, q, result); err != nil {
+			return nil, err
+		}
 	case "email_unbind":
 		if err := m.unlinkFlowStatus(ctx, identity, q, result); err != nil {
 			return nil, err
@@ -239,7 +246,7 @@ func (m *Module) Status(ctx context.Context, q StatusQuery) (*StatusResult, erro
 		}
 		if q.Fields.Has("grant") {
 			result.Grant = &StatusGrant{}
-			if m.totpEnabled() || m.sensitiveEmailEnabled() {
+			if m.verification != nil && m.verification.cipher != nil && (m.totpEnabled() || m.sensitiveEmailEnabled()) {
 				proof, err := m.verification.proof(ctx, identity)
 				if err != nil && !errors.Is(err, ErrStepUpRequired) {
 					return nil, err
@@ -348,12 +355,13 @@ func (m *Module) unlinkFlowStatus(ctx context.Context, identity authn.Identity, 
 	if e == nil {
 		return ErrEmailUnavailable
 	}
-	retry, err := e.retryAt(ctx, e.cooldownKeys(q.BrowserUUID, q.IP, address))
+	retry, now, err := e.retryAt(ctx, e.cooldownKeys(q.BrowserUUID, q.IP, address))
 	if err != nil {
 		return err
 	}
+	result.ServerTime = now
 	result.EmailCode.RetryAt = retry
-	err = e.store.SQL(ctx).QueryRow(ctx, `SELECT verification_id,expired_at FROM t_auth_email_code WHERE user_id=$1 AND credential_version=$2 AND recipient=$3 AND purpose='unlink' AND NOT consumed AND expired_at>$4 ORDER BY created_at DESC LIMIT 1`, identity.UserID, identity.CredentialVersion, address, result.ServerTime).Scan(&result.EmailCode.VerificationID, &result.EmailCode.ExpiredAt)
+	err = e.store.SQL(ctx).QueryRow(ctx, `SELECT verification_id,expired_at FROM t_auth_email_challenge WHERE user_id=$1 AND credential_version=$2 AND recipient=$3 AND purpose=5 AND NOT consumed AND expired_at>$4 ORDER BY created_at DESC, id DESC LIMIT 1`, identity.UserID, identity.CredentialVersion, address, result.ServerTime).Scan(&result.EmailCode.VerificationID, &result.EmailCode.ExpiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -423,11 +431,11 @@ func (m *Module) mailboxCooldown(ctx context.Context, identity authn.Identity, q
 }
 
 func (m *Module) setMailboxCooldown(ctx context.Context, address string, q StatusQuery, result *StatusResult) error {
-	retry, err := m.emailCodes.retryAt(ctx, m.emailCodes.cooldownKeys(q.BrowserUUID, q.IP, address))
+	retry, now, err := m.emailCodes.retryAt(ctx, m.emailCodes.cooldownKeys(q.BrowserUUID, q.IP, address))
 	if err != nil {
 		return err
 	}
-	result.ServerTime = time.Now().UnixMilli()
+	result.ServerTime = now
 	result.EmailCode = &StatusEmailCode{RetryAt: retry}
 	return nil
 }

@@ -14,14 +14,12 @@ import (
 )
 
 type Permission struct {
-	ProfileActions []string `json:"profile_actions,omitempty"`
-	PermissionScopes []string               `json:"permission_scopes,omitempty"`
-	PermissionScope  string                 `json:"permission_scope,omitempty"`
-	Words            []string               `json:"words"`
-	Menus            []PermissionMenu       `json:"menus"`
-	Navigation       []PermissionNavigation `json:"navigation"`
+	ProfileActions  []string               `json:"profile_actions,omitempty"`
+	PermissionScope string                 `json:"permission_scope,omitempty"`
+	Words           []string               `json:"words"`
+	Menus           []PermissionMenu       `json:"menus"`
+	Navigation      []PermissionNavigation `json:"navigation"`
 	// Internal transport rules never cross the info boundary.
-	Resources    []string `json:"-"`
 	Buttons      []string `json:"-"`
 	buttonGrants map[string]bool
 	endpoints    []action.Endpoint
@@ -44,8 +42,46 @@ func (m *Module) AuthorizeHTTP(ctx context.Context, method, path string) (bool, 
 	_, allowed, err := m.CheckPermission(ctx, PermissionTarget{Method: method, Path: path})
 	return allowed, err
 }
+{{ if .Computed.enable_grpc_final }}
+
+func (m *Module) CheckGRPCSecurity(ctx context.Context) error {
+	identity, ok := authn.FromContext(ctx)
+	if !ok {
+		return ErrUnauthorized
+	}
+	if identity.PasswordResetRequired {
+		return authn.ErrPasswordResetRequired
+	}
+	required, err := m.totpEnrollmentRequired(ctx, identity)
+	if err != nil {
+		return err
+	}
+	if required {
+		return ErrTOTPEnrollmentRequired
+	}
+	return m.checkEmailBindingRequired(ctx)
+}
+
+func (m *Module) AuthorizeGRPC(ctx context.Context, fullMethod string) (bool, error) {
+	if err := m.CheckGRPCSecurity(ctx); err != nil {
+		return false, err
+	}
+	return m.AuthorizeGRPCMethod(ctx, fullMethod)
+}
+
+// AuthorizeGRPCMethod checks gRPC RBAC permission without re-running account
+// security checks (TOTP enrollment and email binding) already enforced by CheckGRPCSecurity.
+func (m *Module) AuthorizeGRPCMethod(ctx context.Context, fullMethod string) (bool, error) {
+	_, allowed, err := m.checkPermissionTarget(ctx, PermissionTarget{Resource: fullMethod}, false)
+	return allowed, err
+}
+{{ end }}
 
 func (m *Module) CheckPermission(ctx context.Context, target PermissionTarget) (authn.Identity, bool, error) {
+	return m.checkPermissionTarget(ctx, target, true)
+}
+
+func (m *Module) checkPermissionTarget(ctx context.Context, target PermissionTarget, checkGRPCSecurity bool) (authn.Identity, bool, error) {
 	identity, ok := authn.FromContext(ctx)
 	if !ok {
 		return authn.Identity{}, false, ErrUnauthorized
@@ -59,62 +95,87 @@ func (m *Module) CheckPermission(ctx context.Context, target PermissionTarget) (
 	}
 	protocol := "http"
 	if target.Resource != "" {
-		required, err := m.totpEnrollmentRequired(ctx, identity)
-		if err != nil {
-			return identity, false, err
-		}
-		if required {
-			return identity, false, ErrTOTPEnrollmentRequired
+		if checkGRPCSecurity {
+			required, err := m.totpEnrollmentRequired(ctx, identity)
+			if err != nil {
+				return identity, false, err
+			}
+			if required {
+				return identity, false, ErrTOTPEnrollmentRequired
+			}
 		}
 		protocol = "grpc"
 	}
 	scope := authn.PermissionScope(ctx)
+	if err := m.syncCatalog(ctx); err != nil {
+		return authn.Identity{}, false, err
+	}
 	catalog := m.catalogSource.Select(report.Fields{"resource_catalog"})
 	permission, err := m.permissionsFromCatalog(ctx, identity.UserID, scope, report.Fields{protocol}, catalog)
+	if err != nil && m.catalogRefresher != nil {
+		if refreshErr := m.catalogRefresher.RefreshLocalization(ctx); refreshErr == nil {
+			catalog = m.catalogSource.Select(report.Fields{"resource_catalog"})
+			permission, err = m.permissionsFromCatalog(ctx, identity.UserID, scope, report.Fields{protocol}, catalog)
+		}
+	}
 	if err != nil {
 		return authn.Identity{}, false, err
 	}
-    // Every authenticated account can read its own identity and update its onboarding preference,
-    // including an account with no menus. This grants no business permissions.
-    // The password-reset and Verification enrollment restrictions still apply.
-    if target.Resource == "" && ((target.Path == m.httpPath+"/info" && ownsAuthHTTPMethod("/info", target.Method)) || (target.Path == m.httpPath+"/status" && target.Method == "GET")) {
-        return identity, true, nil
-    }
+	// Every authenticated account can read its own identity and update its onboarding preference,
+	// including an account with no menus. This grants no business permissions.
+	// The password-reset and Verification enrollment restrictions still apply.
+	if target.Resource == "" && ((target.Path == m.httpPath+"/info" && ownsAuthHTTPMethod("/info", target.Method)) || (target.Path == m.httpPath+"/status" && target.Method == "GET")) {
+		return identity, true, nil
+	}
 	return identity, m.allowsTarget(permission, target, scope, catalog.ResourceCatalog), nil
 }
 
 func (m *Module) allowsTarget(permission Permission, target PermissionTarget, scope string, catalog localization.ResourceCatalog) bool {
 	resolved, registered := m.resolveHTTPRoute(target)
-	for _, endpoint := range permission.endpoints {
+	resolvedCanonical := ""
+	if registered {
+		resolvedCanonical = canonicalRoute(resolved)
+	}
+	matchesTarget := func(endpoint action.Endpoint) bool {
 		if registered {
-			if endpoint.Protocol == "http" && endpoint.Method == target.Method && canonicalRoute(endpoint.Path) == canonicalRoute(resolved) {
-				return true
-			}
-			continue
+			return endpoint.Protocol == "http" && endpoint.Method == target.Method && canonicalRoute(endpoint.Path) == resolvedCanonical
 		}
-		if matchEndpoint(endpoint, target) {
+		return matchEndpoint(endpoint, target)
+	}
+	for _, endpoint := range permission.endpoints {
+		if matchesTarget(endpoint) {
 			return true
 		}
 	}
 	if permission.PermissionScope == "*" {
-		// A wildcard covers new routes in this scope, but never routes declared
-		// exclusively by another scope in the shared resource catalog.
+		// A wildcard covers routes in this scope and unregistered routes, but never
+		// routes declared exclusively by another scope in the shared resource catalog.
+		inOtherScope := false
 		for key, feature := range catalog.Buttons {
-			if strings.HasPrefix(key, scope+":") {
+			matched := false
+			for _, endpoint := range feature.HTTP {
+				if matchesTarget(action.Endpoint{Protocol: "http", Method: endpoint.Method, Path: endpoint.Path}) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				for _, path := range feature.GRPC {
+					if matchesTarget(action.Endpoint{Protocol: "grpc", Method: "GRPC", Path: path}) {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
 				continue
 			}
-			for _, endpoint := range feature.HTTP {
-				if matchEndpoint(action.Endpoint{Protocol: "http", Method: endpoint.Method, Path: endpoint.Path}, target) {
-					return false
-				}
+			if strings.HasPrefix(key, scope+":") {
+				return true
 			}
-			for _, path := range feature.GRPC {
-				if matchEndpoint(action.Endpoint{Protocol: "grpc", Method: "GRPC", Path: path}, target) {
-					return false
-				}
-			}
+			inOtherScope = true
 		}
-		return true
+		return !inOtherScope
 	}
 	return false
 }
@@ -138,7 +199,22 @@ func normalizeRPCResource(value string) string {
 }
 
 func (target PermissionTarget) valid() bool {
-	return (target.Method != "" && target.Path != "") || target.Resource != ""
+	hasHTTP := target.Method != "" || target.Path != ""
+	hasRPC := target.Resource != ""
+	if hasHTTP && hasRPC {
+		return false
+	}
+{{ if .Computed.enable_grpc_final -}}
+	if hasRPC {
+		parts := strings.Split(strings.TrimPrefix(target.Resource, "/"), "/")
+		return strings.HasPrefix(target.Resource, "/") && len(parts) == 2 && parts[0] != "" && parts[1] != ""
+	}
+{{ else -}}
+	if hasRPC {
+		return false
+	}
+{{ end -}}
+	return target.Method != "" && strings.HasPrefix(target.Path, "/")
 }
 
 func matchEndpoint(endpoint action.Endpoint, target PermissionTarget) bool {
@@ -160,7 +236,7 @@ func matchRouteTemplate(template, path string) bool {
 		return false
 	}
 	for index, part := range expected {
-		parameter := strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") || strings.HasPrefix(part, ":")
+		parameter := strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}")
 		if parameter {
 			if actual[index] == "" || actual[index] == "." || actual[index] == ".." || strings.ContainsAny(actual[index], "%\\") {
 				return false
@@ -174,17 +250,19 @@ func matchRouteTemplate(template, path string) bool {
 	return true
 }
 
-func (m *Module) permissions(ctx context.Context, userID int64, scopes ...string) (Permission, error) {
-	scope := authn.DefaultPermissionScope
-	if len(scopes) > 0 {
-		scope = scopes[0]
-	}
-	return m.permissionsFor(ctx, userID, scope, nil)
-}
-
 func (m *Module) permissionsFor(ctx context.Context, userID int64, scope string, fields report.Fields) (Permission, error) {
+	if err := m.syncCatalog(ctx); err != nil {
+		return Permission{}, err
+	}
 	catalog := m.catalogSource.Select(report.Fields{"resource_catalog"})
-	return m.permissionsFromCatalog(ctx, userID, scope, fields, catalog)
+	permission, err := m.permissionsFromCatalog(ctx, userID, scope, fields, catalog)
+	if err != nil && m.catalogRefresher != nil {
+		if refreshErr := m.catalogRefresher.RefreshLocalization(ctx); refreshErr == nil {
+			catalog = m.catalogSource.Select(report.Fields{"resource_catalog"})
+			permission, err = m.permissionsFromCatalog(ctx, userID, scope, fields, catalog)
+		}
+	}
+	return permission, err
 }
 
 func (m *Module) permissionsFromCatalog(ctx context.Context, userID int64, scope string, fields report.Fields, catalog localization.Catalog, operations ...string) (Permission, error) {
@@ -200,33 +278,26 @@ func (m *Module) permissionsFromCatalog(ctx context.Context, userID int64, scope
 	if fields.Has("grpc") {
 		grantFields = append(grantFields, "grpc")
 	}
-	permission := Permission{Words: []string{}, Menus: []PermissionMenu{}, Resources: []string{}, Buttons: []string{}, endpoints: []action.Endpoint{}}
+	permission := Permission{Words: []string{}, Menus: []PermissionMenu{}, Buttons: []string{}, endpoints: []action.Endpoint{}}
 	const query = `WITH assigned AS (
-	SELECT BTRIM(direct.code) AS code, 1 AS source_order, u.id AS assignment_order, direct.code_order
+	SELECT ua.action_id
+	FROM t_user_action_relation AS ua
+	WHERE ua.user_id = $1
+	UNION
+	SELECT ra.action_id
 	FROM t_user AS u
-	CROSS JOIN LATERAL UNNEST(STRING_TO_ARRAY(u.action, ',')) WITH ORDINALITY AS direct(code, code_order)
-	WHERE u.id = $1 AND BTRIM(direct.code) <> ''
-	UNION ALL
-	SELECT BTRIM(role_action.code), 2, r.id, role_action.code_order
-	FROM t_user AS u
-	JOIN t_role AS r ON r.id = u.role_id
-	CROSS JOIN LATERAL UNNEST(STRING_TO_ARRAY(r.action, ',')) WITH ORDINALITY AS role_action(code, code_order)
-	WHERE u.id = $1 AND BTRIM(role_action.code) <> ''
-	UNION ALL
-	SELECT BTRIM(group_action.code), 3, relation.id, group_action.code_order
+	JOIN t_role_action_relation AS ra ON ra.role_id = u.role_id
+	WHERE u.id = $1
+	UNION
+	SELECT ga.action_id
 	FROM t_user_user_group_relation AS relation
-	JOIN t_user_group AS user_group ON user_group.id = relation.user_group_id
-	CROSS JOIN LATERAL UNNEST(STRING_TO_ARRAY(user_group.action, ',')) WITH ORDINALITY AS group_action(code, code_order)
-	WHERE relation.user_id = $1 AND BTRIM(group_action.code) <> ''
-), deduplicated AS (
-	SELECT code, source_order, assignment_order, code_order,
-		ROW_NUMBER() OVER (PARTITION BY code ORDER BY source_order, assignment_order, code_order) AS occurrence
-	FROM assigned
+	JOIN t_user_group_action_relation AS ga ON ga.user_group_id = relation.user_group_id
+	WHERE relation.user_id = $1
 )
-SELECT catalog.word, catalog.config - 'ui' - 'endpoints' AS config
+SELECT catalog.word, catalog.config AS config
 FROM t_action AS catalog
+JOIN assigned ON assigned.action_id = catalog.id
 WHERE catalog.scope = $2
-AND EXISTS (SELECT 1 FROM deduplicated WHERE occurrence = 1 AND code = catalog.code)
 ORDER BY catalog.id`
 	rows, err := m.store.SQL(ctx).Query(ctx, query, userID, scope)
 	if err != nil {
@@ -267,7 +338,6 @@ ORDER BY catalog.id`
 		if config.PermissionScope == "*" {
 			permission.PermissionScope = "*"
 		}
-		permission.PermissionScopes = append(permission.PermissionScopes, config.PermissionScopes...)
 		if needWords {
 			permission.Words = append(permission.Words, word)
 		}
@@ -275,9 +345,6 @@ ORDER BY catalog.id`
 			if !seenEndpoints[endpoint] {
 				seenEndpoints[endpoint] = true
 				permission.endpoints = append(permission.endpoints, endpoint)
-				if fields.Has("resources") {
-					permission.Resources = append(permission.Resources, endpoint.Display())
-				}
 			}
 		}
 		for _, binding := range config.UI {
@@ -323,7 +390,7 @@ func (m *Module) SetHTTPPermissionRoutes(routes []modules.HTTPPermissionRoute) {
 func canonicalRoute(path string) string {
 	parts := strings.Split(strings.TrimSuffix(path, "/"), "/")
 	for index, part := range parts {
-		if strings.HasPrefix(part, ":") || (strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}")) {
+		if strings.HasPrefix(part, "{") && strings.HasSuffix(part, "}") {
 			parts[index] = "{}"
 		}
 	}

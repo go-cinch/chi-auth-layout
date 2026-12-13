@@ -12,6 +12,7 @@ import (
 	"strings"
 )
 
+const UIPreferencePCBaseKey = "UI_PREFERENCES_PC_BASE"
 const UIPreferenceClient = "vben_pc"
 const UIPreferenceDictionaryKey = "UI_PREFERENCES_VBEN_PC"
 const TailPreferenceClient = "tail_pc"
@@ -21,6 +22,15 @@ const ArtPreferenceDictionaryKey = "UI_PREFERENCES_ART_PC"
 
 const ShadcnPreferenceClient = "shadcn_pc"
 const ShadcnPreferenceDictionaryKey = "UI_PREFERENCES_SHADCN_PC"
+
+func IsProtectedPreferenceKey(key string) bool {
+	switch key {
+	case UIPreferencePCBaseKey, UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, ShadcnPreferenceDictionaryKey, TailPreferenceDictionaryKey:
+		return true
+	default:
+		return false
+	}
+}
 
 func preferenceDictionaryKey(client string) string {
 	switch client {
@@ -44,21 +54,30 @@ func SupportsPreferenceClient(client string) bool {
 // UIPreferences stores JSON values; numbers use encoding/json's float64 representation.
 type UIPreferences map[string]any
 
-// UIPreferenceDefaults always reads the authoritative dictionary without a value cache.
+// UIPreferenceDefaults reads UI_PREFERENCES_PC_BASE and the client override
+// dictionary authoritatively (without a value cache) and merges them.
 func (m *Module) UIPreferenceDefaults(ctx context.Context, client string) (UIPreferences, error) {
 	key := preferenceDictionaryKey(client)
 	if key == "" {
 		return nil, ErrInvalid
 	}
-	raw, err := m.requiredValue(ctx, key)
+	raws, err := m.requiredValues(ctx, UIPreferencePCBaseKey, key)
 	if err != nil {
 		return nil, err
 	}
-	value, err := ParseUIPreferenceDefaults(raw, client)
+	base, err := ParseUIPreferenceDefaults(raws[UIPreferencePCBaseKey])
+	if err != nil {
+		return nil, fmt.Errorf("dictionary %s: %w", UIPreferencePCBaseKey, err)
+	}
+	override, err := ParseUIPreferenceOverride(raws[key], client)
 	if err != nil {
 		return nil, fmt.Errorf("dictionary %s: %w", key, err)
 	}
-	return value, nil
+	merged := MergeUIPreferences(base, override, client)
+	if err := validateUIPreferences(merged, true, client); err != nil {
+		return nil, fmt.Errorf("dictionary %s: %w", key, err)
+	}
+	return merged, nil
 }
 
 // ParseUIPreferenceDefaults requires a complete value matching the current contract.
@@ -69,6 +88,39 @@ func ParseUIPreferenceDefaults(raw []byte, client ...string) (UIPreferences, err
 	}
 	if err := validateUIPreferences(value, true, client...); err != nil {
 		return nil, err
+	}
+	return value, nil
+}
+
+// ParseUIPreferenceOverride validates a sparse client override dictionary layered
+// over UI_PREFERENCES_PC_BASE. An empty object inherits the base completely; null
+// leaves/groups and unknown fields are rejected.
+func ParseUIPreferenceOverride(raw []byte, client ...string) (UIPreferences, error) {
+	var value UIPreferences
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, err
+	}
+	if value == nil {
+		return nil, errors.New("preferences must be an object")
+	}
+	for group, item := range value {
+		fields, known := uiPreferenceFields[group]
+		if !known {
+			return nil, fmt.Errorf("unknown preference group %s", group)
+		}
+		input, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("invalid preference group %s", group)
+		}
+		for field, leaf := range input {
+			path := group + "." + field
+			if _, known := fields[field]; !known {
+				return nil, fmt.Errorf("unknown preference %s", path)
+			}
+			if !validPreferenceLeaf(path, leaf, client...) {
+				return nil, fmt.Errorf("invalid preference %s", path)
+			}
+		}
 	}
 	return value, nil
 }

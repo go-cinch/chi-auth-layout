@@ -2,119 +2,141 @@ package role
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
-	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
-func newSummaryTestModule(t *testing.T) (*Module, pgxmock.PgxPoolIface) {
-	t.Helper()
-	mock, err := pgxmock.NewPool()
+func TestManagementSummary(t *testing.T) {
+	t.Parallel()
+	m, store := newTestModule(t)
+	ctx := t.Context()
+	clearRoles(t, store)
+
+	actionDashboard := dbtest.ActionCode(t, store, testWordDashboard)
+	actionUserRead := dbtest.ActionCode(t, store, testWordUserRead)
+	actionUserAdd := dbtest.ActionCode(t, store, testWordUserAdd)
+	if _, err := m.Create(ctx, CreateRoleInput{Name: "No Perm", Word: "sum_none"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateRoleInput{
+		Name:        "One Perm",
+		Word:        "sum_one",
+		ActionCodes: []string{actionDashboard},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateRoleInput{
+		Name:        "Two Perm",
+		Word:        "sum_two",
+		ActionCodes: []string{actionUserRead, actionUserAdd},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	value, err := m.Summary(ctx)
+	if err != nil || value.Total != 3 || len(value.Counts) != 2 || value.Counts["with_permissions"] != 2 || value.Counts["without_permissions"] != 1 || value.Trend == nil || value.Groups == nil {
+		t.Fatalf("summary: %#v %v", value, err)
+	}
+	if len(value.Groups) != 2 || value.Groups[0].Name != testGroupUser || value.Groups[0].Count != 2 || value.Groups[1].Name != testGroupDashboard || value.Groups[1].Count != 1 {
+		t.Fatalf("groups: %#v", value.Groups)
+	}
+
+	totalOnly, err := m.Summary(ctx, "total")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
-	return &Module{store: &db.Store{DB: mock}}, mock
-}
+	data, err := json.Marshal(totalOnly)
+	if err != nil || string(data) != `{"total":3}` {
+		t.Fatal(string(data), err)
+	}
 
-func TestManagementSummary(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "with_permissions", "without_permissions", "groups"}).AddRow(int64(3), int64(1), int64(1), `[{"id":2,"name":"group","count":2}]`))
-	value, err := m.Summary(t.Context())
-	if err != nil || value.Total != 3 || len(value.Counts) != 2 || value.Counts["with_permissions"] != 1 || value.Trend == nil || value.Groups == nil {
-		t.Fatalf("summary: %#v %v", value, err)
+	// Selecting only "groups" exercises the table-less projection branch.
+	groupsOnly, err := m.Summary(ctx, "groups")
+	if err != nil || len(groupsOnly.Groups) != 2 {
+		t.Fatalf("groups only: %#v %v", groupsOnly, err)
 	}
-	if len(value.Groups) != 1 || value.Groups[0].Name != "group" || value.Groups[0].Count != 2 {
-		t.Fatalf("groups: %#v", value.Groups)
+
+	if _, err := m.Summary(ctx, "unknown"); err == nil {
+		t.Fatal("accepted unknown field")
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Summary(t.Context()); !errors.Is(err, pgconn.ErrConnClosed) {
-		t.Fatalf("query error: %v", err)
-	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow("invalid"))
-	if _, err := m.Summary(t.Context()); err == nil {
-		t.Fatal("accepted malformed SQL result")
-	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "with_permissions", "without_permissions", "groups"}).AddRow(int64(3), int64(1), int64(1), `invalid`))
-	if _, err := m.Summary(t.Context()); err == nil {
-		t.Fatal("accepted invalid group JSON")
+
+	rawModule, _ := newTestModuleWithStore(t, dbtest.OpenRaw(t))
+	if _, err := rawModule.Summary(ctx); err == nil {
+		t.Fatal("query error ignored")
 	}
 }
 
 func TestManagementSummaryHTTP(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearRoles(t, store)
 	handler := m.HTTP()
-	request := func(target string, want int) string {
+
+	request := func(h http.Handler, target string, want int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
 		if w.Code != want {
 			t.Fatalf("%s: %d %s", target, w.Code, w.Body.String())
 		}
 		return w.Body.String()
 	}
-	request("/summary?q=x", http.StatusBadRequest)
+
+	request(handler, "/summary?q=x", http.StatusBadRequest)
 	for _, q := range []string{"f=", "f=total&f=counts", "f=unknown", "f=total,total"} {
-		request("/summary?"+q, http.StatusBadRequest)
+		request(handler, "/summary?"+q, http.StatusBadRequest)
 	}
-	request("/summary?q=%zz", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "with_permissions", "without_permissions", "groups"}).AddRow(int64(0), int64(0), int64(0), `[]`))
-	body := request("/summary", http.StatusOK)
+	request(handler, "/summary?q=%zz", http.StatusBadRequest)
+
+	body := request(handler, "/summary", http.StatusOK)
 	if !strings.Contains(body, `"total":0`) || !strings.Contains(body, `"groups":[]`) || !strings.Contains(body, `"trend":[]`) {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	request("/summary", http.StatusInternalServerError)
+	selected := request(handler, "/summary?f=total", http.StatusOK)
+	if strings.TrimSpace(selected) != `{"total":0}` {
+		t.Fatalf("selected summary: %s", selected)
+	}
+
+	rawModule, _ := newTestModuleWithStore(t, dbtest.OpenRaw(t))
+	request(rawModule.HTTP(), "/summary", http.StatusInternalServerError)
 }
 
 func TestRolePermissionFilter(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	ctx := t.Context()
+	clearRoles(t, store)
+
+	if _, err := m.Create(ctx, CreateRoleInput{Name: "Without", Word: "perm_without"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Create(ctx, CreateRoleInput{Name: "With", Word: "perm_with", ActionCodes: []string{dbtest.ActionCode(t, store, testWordDashboard)}}); err != nil {
+		t.Fatal(err)
+	}
+
 	handler := m.HTTP()
 	for _, q := range []string{"has_permissions=", "has_permissions=1", "has_permissions=False", "has_permissions=true&has_permissions=false"} {
 		w := httptest.NewRecorder()
-		handler.ServeHTTP(w, httptest.NewRequest("GET", "/?"+q, nil))
-		if w.Code != 400 {
+		handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/?"+q, nil))
+		if w.Code != http.StatusBadRequest {
 			t.Fatal(q, w.Code)
 		}
 	}
-	for _, value := range []bool{true, false} {
-		mock.ExpectQuery("SELECT COUNT.*EXISTS.*t_action").WithArgs(value).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-		if _, err := m.List(t.Context(), ListRolesInput{HasPermissions: &value}); err != nil {
-			t.Fatal(err)
+
+	for _, want := range []bool{true, false} {
+		res, err := m.List(ctx, ListRolesInput{HasPermissions: &want})
+		if err != nil || res.Total != 1 {
+			t.Fatalf("has_permissions=%v: %#v %v", want, res, err)
 		}
 	}
-	mock.ExpectQuery("SELECT COUNT.*EXISTS.*t_action").WithArgs(false).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest("GET", "/?has_permissions=false", nil))
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-}
 
-func TestSelectedSummaryTotalOnly(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
-	mock.ExpectQuery("^" + regexp.QuoteMeta("SELECT COUNT(*) FROM t_role") + "$").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	value, err := m.Summary(t.Context(), "total")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := json.Marshal(value)
-	if err != nil || string(data) != `{"total":0}` {
-		t.Fatal(string(data), err)
-	}
-	if _, err := m.Summary(t.Context(), "unknown"); err == nil {
-		t.Fatal("accepted unknown field")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/?has_permissions=false", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"perm_without"`) {
+		t.Fatal(w.Code, w.Body.String())
 	}
 }

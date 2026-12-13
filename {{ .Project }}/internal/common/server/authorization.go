@@ -10,7 +10,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/modules"
 )
 
-func newHTTPPermissionAuthorizer(cfg *config.Config, mounted []modules.Module) (modules.HTTPPermissionAuthorizer, string, error) {
+func newHTTPPermissionAuthorizer(cfg *config.Config, mounted []modules.HTTPModule) (modules.HTTPPermissionAuthorizer, string, error) {
 	if !cfg.Auth.Authorization.Enabled {
 		return nil, "", nil
 	}

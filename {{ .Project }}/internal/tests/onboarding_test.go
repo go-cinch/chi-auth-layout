@@ -13,9 +13,13 @@ import (
 )
 
 func TestOptionalOnboardingPersistsAndReenforcesPolicy(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	ctx := t.Context()
-	if _, err := store.DB.Exec(ctx, `INSERT INTO t_user (id,username,code,password,status) VALUES (101,'onboarding-user','ONBOARD1','unchanged-password-hash',1)`); err != nil {
+	if _, err := store.DB.Exec(ctx, `INSERT INTO t_user (id,username,code,status) VALUES (101,'onboarding-user','ONBOARD1',1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(ctx, `INSERT INTO t_user_security (user_id,password_hash) VALUES (101,'unchanged-password-hash')`); err != nil {
 		t.Fatal(err)
 	}
 	memory := auth.NewMemorySessionStore()
@@ -35,7 +39,7 @@ func TestOptionalOnboardingPersistsAndReenforcesPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	module := auth.New(store, manager, nil, sessions, nil, nil, nil, nil, nil, factor)
-	module.SetPasswordResetRequired(false)
+	module.SetPasswordResetPolicy(false, false)
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID: 101, Username: "onboarding-user", Code: "ONBOARD1", CredentialVersion: 1}
 	session, err := sessions.Issue(ctx, identity, false)
 	if err != nil {
@@ -93,7 +97,7 @@ func TestOptionalOnboardingPersistsAndReenforcesPolicy(t *testing.T) {
 	}
 	var count, version int64
 	var hash string
-	if err := store.DB.QueryRow(ctx, `SELECT login_count,credential_version,password FROM t_user WHERE id=101`).Scan(&count, &version, &hash); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT login_count,credential_version,password_hash FROM t_user_security WHERE user_id=101`).Scan(&count, &version, &hash); err != nil {
 		t.Fatal(err)
 	}
 	if count != 1 || version != 1 || hash != "unchanged-password-hash" {

@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
+	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/logging"
 	"{{ .Computed.module_name_final }}/internal/common/tracing"
@@ -49,14 +50,25 @@ func TestTrace(t *testing.T) {
 		otel.SetTextMapPropagator(oldPropagator)
 		_ = provider.Shutdown(context.Background())
 	})
+	authenticator := newTestAuthenticator(t)
+	token, _, err := authenticator.Issue(authn.Identity{
+		Methods:           authn.Methods{Primary: authn.Password},
+		UserID:            7,
+		Username:          "alice",
+		Code:              "alice",
+		CredentialVersion: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	const id = "0123456789abcdef0123456789abcdef"
 	for _, md := range []metadata.MD{
-		metadata.Pairs("traceparent", "00-"+id+"-0123456789abcdef-01"),
-		metadata.Pairs("x-trace-id", id),
+		metadata.Pairs("traceparent", "00-"+id+"-0123456789abcdef-01", "authorization", "Bearer "+token),
+		metadata.Pairs("x-trace-id", id, "authorization", "Bearer "+token),
 	} {
 		transport := &traceTransport{}
 		incoming := grpc.NewContextWithServerTransportStream(metadata.NewIncomingContext(t.Context(), md), transport)
-		_, err := Unary(&config.Config{})(incoming, nil, &grpc.UnaryServerInfo{FullMethod: "/test.Service/Call"}, func(ctx context.Context, _ any) (any, error) {
+		_, err := Unary(&config.Config{}, authenticator, nil)(incoming, nil, &grpc.UnaryServerInfo{FullMethod: "/test.Service/Call"}, func(ctx context.Context, _ any) (any, error) {
 			if tracing.TraceIDFromContext(ctx) != id || transport.header.Get("x-trace-id")[0] != id {
 				t.Fatalf("trace context or response header lost: %v", transport.header)
 			}

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
@@ -32,9 +33,13 @@ func (m *Module) SetRegistrationEnabled(enabled bool) {
 	m.registrationEnabled = enabled
 }
 
+func normalizeUsername(value string) string {
+	return strings.ToLower(strings.TrimSpace(value))
+}
+
 func (m *Module) Register(ctx context.Context, input RegisterInput) error {
-	username := strings.TrimSpace(input.Username)
-	if username == "" || strings.TrimSpace(input.Password) == "" {
+	username := normalizeUsername(input.Username)
+	if username == "" || utf8.RuneCountInString(username) > 256 || strings.TrimSpace(input.Password) == "" {
 		return ErrInvalidRegistration
 	}
 	input.Username = username
@@ -51,6 +56,9 @@ func (m *Module) Register(ctx context.Context, input RegisterInput) error {
 		if err != nil {
 			return err
 		}
+		if codes == nil {
+			codes = []string{}
+		}
 		if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT nextval('t_user_id_seq')`).Scan(&id); err != nil {
 			return fmt.Errorf("allocate registered user id: %w", err)
 		}
@@ -60,8 +68,8 @@ func (m *Module) Register(ctx context.Context, input RegisterInput) error {
 			if err != nil {
 				return fmt.Errorf("create registered user code: %w", err)
 			}
-			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, action, username, code, password, status, wrong) VALUES ($1, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, NULL, $5, $2, $3, $4, 0, 0) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
-				id, input.Username, userCode, string(passwordHash), strings.Join(codes, ","))
+			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, username, code, status) VALUES ($1, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, NULL, $2, $3, 0) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
+				id, input.Username, userCode)
 			if err != nil {
 				var postgresError *pgconn.PgError
 				if errors.As(err, &postgresError) && postgresError.Code == "23505" && (postgresError.ConstraintName == "uk_user_username" || postgresError.ConstraintName == "uk_user_login_alias") {
@@ -71,6 +79,14 @@ func (m *Module) Register(ctx context.Context, input RegisterInput) error {
 			}
 			inserted := result.RowsAffected()
 			if inserted == 1 {
+				if _, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user_security (user_id, password_hash) VALUES ($1, $2)`, id, string(passwordHash)); err != nil {
+					return fmt.Errorf("create registered user security: %w", err)
+				}
+				if len(codes) > 0 {
+					if _, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user_action_relation (user_id, action_id) SELECT $1, a.id FROM t_action AS a WHERE a.code = ANY($2) ORDER BY a.id ON CONFLICT (user_id, action_id) DO NOTHING`, id, codes); err != nil {
+						return fmt.Errorf("assign registered user default actions: %w", err)
+					}
+				}
 				return nil
 			}
 		}
@@ -83,16 +99,20 @@ func (m *Module) Register(ctx context.Context, input RegisterInput) error {
 }
 
 func (m *Module) UsernameAvailability(ctx context.Context, username string) (*UsernameAvailability, error) {
-	normalized := strings.TrimSpace(username)
-	if normalized == "" {
+	normalized := normalizeUsername(username)
+	if normalized == "" || utf8.RuneCountInString(normalized) > 256 {
 		return nil, ErrInvalidRegistration
 	}
 	username = normalized
 	var exists bool
-	query := `SELECT EXISTS(SELECT 1 FROM t_user WHERE username = $1)`
 	if m.emailCodes != nil {
-		query = `SELECT EXISTS(SELECT 1 FROM t_user WHERE username = $1 OR email = LOWER(TRIM($1)))`
+		query := `SELECT EXISTS(SELECT 1 FROM t_user WHERE username = $1 OR email = $1) OR EXISTS(SELECT 1 FROM t_auth_email_recovery WHERE old_email = $1 AND status = 1 AND expired_at > FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint)`
+		if err := m.store.SQL(ctx).QueryRow(ctx, query, username).Scan(&exists); err != nil {
+			return nil, fmt.Errorf("check username availability: %w", err)
+		}
+		return &UsernameAvailability{Available: !exists}, nil
 	}
+	query := `SELECT EXISTS(SELECT 1 FROM t_user WHERE username = $1)`
 	if err := m.store.SQL(ctx).QueryRow(ctx, query, username).Scan(&exists); err != nil {
 		return nil, fmt.Errorf("check username availability: %w", err)
 	}

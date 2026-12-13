@@ -8,6 +8,7 @@ import (
 )
 
 func TestPasswordHashCompatibility(t *testing.T) {
+	t.Parallel()
 	legacy, err := bcrypt.GenerateFromPassword([]byte("legacy-password"), bcrypt.MinCost)
 	if err != nil {
 		t.Fatal(err)

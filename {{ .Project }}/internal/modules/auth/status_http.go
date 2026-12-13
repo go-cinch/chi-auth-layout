@@ -41,9 +41,9 @@ func parseStatusQuery(query url.Values, public bool) (StatusQuery, error) {
 	}
 	q.BrowserUUID = query.Get("browser_uuid")
 	if q.Purpose == "login" {
-		q.Identifier = strings.TrimSpace(query.Get("username"))
+		q.Identifier = normalizeUsername(query.Get("username"))
 	}
-	if q.Purpose == "email_bind" {
+	if q.Purpose == "email_bind" || q.Purpose == "email_change" {
 		q.Identifier = query.Get("email")
 	}
 	if err := q.validate(public); err != nil {

@@ -39,3 +39,38 @@ func TestCatalogsAndFallback(t *testing.T) {
 		t.Fatal("diagnostic fallback missing")
 	}
 }
+
+func TestAcceptLanguageContextAndMatchSupported(t *testing.T) {
+	if got := AcceptLanguage(context.Background()); got != "" {
+		t.Fatalf("empty context AcceptLanguage = %q, want empty", got)
+	}
+	ctx := WithAcceptLanguage(context.Background(), "  en-US,zh-CN;q=0.8 ")
+	if got := AcceptLanguage(ctx); got != "en-US,zh-CN;q=0.8" {
+		t.Fatalf("AcceptLanguage = %q", got)
+	}
+	for _, tc := range []struct {
+		header string
+		want   string
+		ok     bool
+	}{
+		{"", "", false},
+		{"*", "", false},
+		{"fr-FR", "", false},
+		{"ja-JP,de-DE;q=0.8", "", false},
+		{"invalid_!", "", false},
+		{"zh-CN;q=0,en-US;q=0", "", false},
+		{"en", English, true},
+		{"en-US", English, true},
+		{"en-GB", English, true},
+		{"zh", Chinese, true},
+		{"zh-CN", Chinese, true},
+		{"zh-Hans", Chinese, true},
+		{"fr-FR,zh-CN;q=0.5", Chinese, true},
+		{"zh-CN;q=0.2,en-US;q=0.9", English, true},
+	} {
+		got, ok := MatchSupported(tc.header)
+		if got != tc.want || ok != tc.ok {
+			t.Errorf("MatchSupported(%q) = (%q, %v), want (%q, %v)", tc.header, got, ok, tc.want, tc.ok)
+		}
+	}
+}

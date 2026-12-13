@@ -6,11 +6,11 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 var (
@@ -66,6 +66,10 @@ func (m *Module) AuthenticatedChallenge(ctx context.Context, purpose string) (*C
 		return m.credentials.challenge(ctx, sensitiveScope(identity), identity.UserID)
 	case "email_bind":
 		return m.credentials.EmailBindChallenge(ctx, identity.UserID)
+	case "email_change_verify":
+		return m.credentials.EmailChangeVerifyChallenge(ctx, identity.UserID)
+	case "email_change":
+		return m.credentials.EmailChangeChallenge(ctx, identity.UserID)
 	case "email_unbind":
 		return m.credentials.challenge(ctx, unlinkCredentialType, identity.UserID)
 	case "password_reset":
@@ -168,31 +172,57 @@ func (m *Module) ChangePassword(ctx context.Context, input PasswordChangeInput) 
 			return &passwordChangeFailure{cause: ErrPointCaptchaRequired, captchaRequired: true}
 		}
 	}
+	passwordHash, err := HashPassword(input.NewPassword)
+	if err != nil {
+		return fmt.Errorf("hash changed password: %w", err)
+	}
+	var recordedFailureCount int64
+	var persistLock bool
 	err = m.store.MutationTx(ctx, func(ctx context.Context) error {
 		var currentPasswordHash string
-		var credentialVersion int64
-		err := m.store.SQL(ctx).QueryRow(ctx, `SELECT password, credential_version FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&currentPasswordHash, &credentialVersion)
+		var credentialVersion, failCount int64
+		var status int16
+		err := m.store.SQL(ctx).QueryRow(ctx, `SELECT s.password_hash, s.credential_version, u.status, s.password_change_fail_count FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1 AND u.code = $2 FOR NO KEY UPDATE OF u, s`, identity.UserID, identity.Code).Scan(&currentPasswordHash, &credentialVersion, &status, &failCount)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnauthorized
 		}
 		if err != nil {
 			return fmt.Errorf("query current password: %w", err)
 		}
-		if credentialVersion != identity.CredentialVersion || credentialVersion <= 0 {
+		if credentialVersion != identity.CredentialVersion || credentialVersion <= 0 || status != userStatusActive {
 			return ErrUnauthorized
 		}
+		if failCount >= m.passwordGuard.LockThreshold() {
+			return ErrPasswordChangeLocked
+		}
+		// Recheck the shared counter under the row lock so concurrent password
+		// guesses cannot bypass captcha or permanent-lockout thresholds.
+		lockedCount, err := m.passwordGuard.FailureCount(ctx, identity.UserID)
+		if err != nil {
+			return err
+		}
+		if m.passwordGuard.LockRequired(lockedCount) {
+			persistLock = true
+			return ErrPasswordChangeLocked
+		}
+		if !captchaRequired && m.passwordGuard.CaptchaRequired(lockedCount) {
+			return &passwordChangeFailure{cause: ErrPointCaptchaRequired, captchaRequired: true}
+		}
 		if !VerifyPassword(currentPasswordHash, input.OldPassword) {
+			nextCount, guardErr := m.passwordGuard.RecordFailure(ctx, identity.UserID)
+			if guardErr != nil {
+				return guardErr
+			}
+			recordedFailureCount = nextCount
+			if m.passwordGuard.LockRequired(nextCount) {
+				persistLock = true
+			}
 			return ErrIncorrectPassword
 		}
 		if VerifyPassword(currentPasswordHash, input.NewPassword) {
 			return ErrSamePassword
 		}
-		passwordHash, err := HashPassword(input.NewPassword)
-		if err != nil {
-			return fmt.Errorf("hash changed password: %w", err)
-		}
-		now := time.Now().UnixMilli()
-		result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET password = $1, credential_version = credential_version + 1, wrong = 0, updated_at = $2 WHERE id = $3 AND code = $4`, string(passwordHash), now, identity.UserID, identity.Code)
+		result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user_security AS s SET password_hash = $1, credential_version = s.credential_version + 1, password_fail_count = 0, updated_at = `+db.NowMSExpr+` FROM t_user AS u WHERE s.user_id = u.id AND u.id = $2 AND u.code = $3`, string(passwordHash), identity.UserID, identity.Code)
 		if err != nil {
 			return fmt.Errorf("update current password: %w", err)
 		}
@@ -202,18 +232,14 @@ func (m *Module) ChangePassword(ctx context.Context, input PasswordChangeInput) 
 		}
 		return nil
 	})
+	if persistLock {
+		if lockErr := m.persistPasswordChangeLock(ctx, identity); lockErr != nil {
+			return lockErr
+		}
+		return ErrPasswordChangeLocked
+	}
 	if errors.Is(err, ErrIncorrectPassword) {
-		failureCount, guardErr := m.passwordGuard.RecordFailure(ctx, identity.UserID)
-		if guardErr != nil {
-			return guardErr
-		}
-		if m.passwordGuard.LockRequired(failureCount) {
-			if err := m.persistPasswordChangeLock(ctx, identity); err != nil {
-				return err
-			}
-			return ErrPasswordChangeLocked
-		}
-		return &passwordChangeFailure{cause: ErrIncorrectPassword, captchaRequired: m.passwordGuard.CaptchaRequired(failureCount)}
+		return &passwordChangeFailure{cause: ErrIncorrectPassword, captchaRequired: m.passwordGuard.CaptchaRequired(recordedFailureCount)}
 	}
 	if errors.Is(err, ErrSamePassword) && captchaRequired {
 		return &passwordChangeFailure{cause: ErrSamePassword, captchaRequired: true}
@@ -224,15 +250,12 @@ func (m *Module) ChangePassword(ctx context.Context, input PasswordChangeInput) 
 	if err := m.passwordGuard.Clear(ctx, identity.UserID); err != nil {
 		slog.WarnContext(ctx, fmt.Sprintf("clear password change failures for user %d failed: %v", identity.UserID, err), "operation", "clear_password_change_failures", "outcome", "failure", "error", err, "user_id", identity.UserID)
 	}
+	m.resetPasswordLoginBurst(ctx, identity.UserID, identity.CredentialVersion)
 	return nil
 }
 
 func (m *Module) passwordChangeLocked(ctx context.Context, identity authn.Identity) (bool, error) {
-	const query = `SELECT CASE
-		WHEN metadata ? 'password_change_failures' AND jsonb_typeof(metadata -> 'password_change_failures') = 'number'
-		THEN (metadata ->> 'password_change_failures')::numeric >= $3
-		ELSE false
-	END FROM t_user WHERE id = $1 AND code = $2`
+	const query = `SELECT s.password_change_fail_count >= $3 FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1 AND u.code = $2`
 	var locked bool
 	err := m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.Code, m.passwordGuard.LockThreshold()).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -245,9 +268,8 @@ func (m *Module) passwordChangeLocked(ctx context.Context, identity authn.Identi
 }
 
 func (m *Module) persistPasswordChangeLock(ctx context.Context, identity authn.Identity) error {
-	now := time.Now().UnixMilli()
-	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET metadata = jsonb_set(metadata, '{password_change_failures}', to_jsonb($1::bigint), true), updated_at = $2 WHERE id = $3 AND code = $4`,
-		m.passwordGuard.LockThreshold(), now, identity.UserID, identity.Code)
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user_security AS s SET password_change_fail_count = $1, updated_at = `+db.NowMSExpr+` FROM t_user AS u WHERE s.user_id = u.id AND u.id = $2 AND u.code = $3`,
+		m.passwordGuard.LockThreshold(), identity.UserID, identity.Code)
 	if err != nil {
 		return fmt.Errorf("persist password change lock: %w", err)
 	}

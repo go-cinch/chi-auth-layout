@@ -7,6 +7,16 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 )
 
+func IsHTTPSecurityError(err error) bool {
+	switch apperror.Code(err) {
+	case "AUTH_EMAIL_BINDING_REQUIRED", "AUTH_STEP_UP_REQUIRED", "AUTH_TOTP_ENROLLMENT_REQUIRED",
+		"AUTH_VERIFICATION_INVALID", "AUTH_VERIFICATION_RATE_LIMITED", "AUTH_UNAUTHORIZED", "AUTH_VERIFICATION_UNAVAILABLE":
+		return true
+	default:
+		return false
+	}
+}
+
 func WriteHTTPSecurityError(w http.ResponseWriter, r *http.Request, err error) {
 	SetVerificationErrorHeaders(w, err)
 	switch apperror.Code(err) {

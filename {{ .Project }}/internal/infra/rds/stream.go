@@ -8,6 +8,11 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
+const (
+	defaultStreamBatchSize = 64
+	defaultStreamMaxLen    = 100000
+)
+
 // Stream is a dedicated work queue. Only this consumer group may delete entries.
 type Stream struct {
 	client *Client
@@ -20,7 +25,12 @@ func NewStream(client *Client, key, group string) *Stream {
 }
 
 func (s *Stream) Add(ctx context.Context, fields map[string]any) error {
-	return s.client.client.XAdd(ctx, &redis.XAddArgs{Stream: s.client.prefix + s.key, Values: fields}).Err()
+	return s.client.client.XAdd(ctx, &redis.XAddArgs{
+		Stream: s.client.prefix + s.key,
+		MaxLen: defaultStreamMaxLen,
+		Approx: true,
+		Values: fields,
+	}).Err()
 }
 
 func (s *Stream) EnsureGroup(ctx context.Context) error {
@@ -34,7 +44,7 @@ func (s *Stream) EnsureGroup(ctx context.Context) error {
 func (s *Stream) Read(ctx context.Context, consumer string) ([]redis.XMessage, error) {
 	streams, err := s.client.client.XReadGroup(ctx, &redis.XReadGroupArgs{
 		Group: s.group, Consumer: consumer, Streams: []string{s.client.prefix + s.key, ">"},
-		Count: 1, Block: time.Second,
+		Count: defaultStreamBatchSize, Block: time.Second,
 	}).Result()
 	if errors.Is(err, redis.Nil) {
 		return nil, nil
@@ -47,7 +57,7 @@ func (s *Stream) Read(ctx context.Context, consumer string) ([]redis.XMessage, e
 
 func (s *Stream) Claim(ctx context.Context, consumer, cursor string, idle time.Duration) ([]redis.XMessage, string, error) {
 	return s.client.client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
-		Stream: s.client.prefix + s.key, Group: s.group, Consumer: consumer, Start: cursor, MinIdle: idle, Count: 1,
+		Stream: s.client.prefix + s.key, Group: s.group, Consumer: consumer, Start: cursor, MinIdle: idle, Count: defaultStreamBatchSize,
 	}).Result()
 }
 
@@ -59,10 +69,22 @@ if #pending == 0 or pending[1][2] ~= ARGV[2] then return 0 end
 if ARGV[4] == 'failed' then
     local entry = redis.call('XRANGE', KEYS[1], ARGV[3], ARGV[3])
     if #entry == 0 then return redis.error_reply('missing pending stream entry') end
-    redis.call('XADD', KEYS[2], '*', 'source_id', ARGV[3], unpack(entry[1][2]))
+    redis.call('XADD', KEYS[2], 'MAXLEN', '~', 10000, '*', 'source_id', ARGV[3], unpack(entry[1][2]))
 end
 redis.call('XACK', KEYS[1], ARGV[1], ARGV[3])
 return redis.call('XDEL', KEYS[1], ARGV[3])`
+
+const finishStreamBatch = `
+local owned = {}
+for i = 3, #ARGV do
+    local pending = redis.call('XPENDING', KEYS[1], ARGV[1], ARGV[i], ARGV[i], 1)
+    if #pending > 0 and pending[1][2] == ARGV[2] then
+        owned[#owned + 1] = ARGV[i]
+    end
+end
+if #owned == 0 then return 0 end
+redis.call('XACK', KEYS[1], ARGV[1], unpack(owned))
+return redis.call('XDEL', KEYS[1], unpack(owned))`
 
 func (s *Stream) Finish(ctx context.Context, consumer, id string, failed bool) error {
 	state := "committed"
@@ -70,4 +92,16 @@ func (s *Stream) Finish(ctx context.Context, consumer, id string, failed bool) e
 		state = "failed"
 	}
 	return s.client.Eval(ctx, finishStreamEntry, []string{s.key, s.key + ":failed"}, s.group, consumer, id, state).Err()
+}
+
+func (s *Stream) FinishCommitted(ctx context.Context, consumer string, ids []string) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(ids)+2)
+	args = append(args, s.group, consumer)
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	return s.client.Eval(ctx, finishStreamBatch, []string{s.key}, args...).Err()
 }

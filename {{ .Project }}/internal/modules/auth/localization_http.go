@@ -22,7 +22,7 @@ func (m *Module) localization(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	fields, err := report.ParseFields(query, "default_locale", "locales", "scopes", "operations", "group_order", "messages", "frontend_messages")
+	fields, err := report.ParseFields(query, "default_locale", "locales", "scopes", "enabled_scopes", "operations", "group_order", "messages", "frontend_messages")
 	if err != nil || (fields != nil && fields.Has("messages") && fields.Has("frontend_messages")) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return

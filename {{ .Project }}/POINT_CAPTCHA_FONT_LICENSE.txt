@@ -6,9 +6,10 @@ Source: https://github.com/notofonts/noto-cjk/blob/main/Sans/OTF/SimplifiedChine
 Original font SHA-256: ca094f6b0001fb048ca39ddd797a0cdb0179e1e55c6561e111c49c3e6a61d7b7
 
 The Chinese captcha embeds 3,755 GB2312 level-one glyphs rasterized from this
-font as 64x64 grayscale masks. These derived glyph assets remain under SIL
-OFL 1.1. The font name above identifies the original source font.
-Glyph data: internal/modules/auth/captcha_chinese_data.go
+font as 64x64 1-bit monochrome masks (downsampled with antialiased coverage at
+render time). These derived glyph assets remain under SIL OFL 1.1. The font name
+above identifies the original source font.
+Glyph data: internal/modules/auth/captcha_chinese_data.go and internal/modules/auth/captcha_chinese_data.b64
 Keep this notice and license with distributions containing these assets,
 including release archives and container images.
 

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
@@ -14,7 +15,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
@@ -36,15 +38,23 @@ type EmailSender interface {
 	SendHTML(context.Context, string, string, string, string) error
 }
 
+const (
+	defaultTicketRetentionDays   = 7
+	defaultRecoveryRetentionDays = 30
+)
+
 type EmailConfig struct {
-	HistoryRetentionDays int
+	TicketRetentionDays    int
+	RecoveryRetentionDays  int
 	Templates            EmailTemplateIDs
-	AuditURL             string
 	Debug                bool
 	TestingQueueEndpoint bool
 	TestingQueueToken    string
-	UnlinkURL            string
-	RequireBinding       bool
+	UnlinkURL              string
+	RecoveryURL            string
+	RecoveryTTL            time.Duration
+	RecoveryFreezeDuration time.Duration
+	RequireBinding         bool
 	CodeTTL              time.Duration
 	ResendInterval       time.Duration
 	MaxAttempts          int
@@ -54,12 +64,26 @@ type EmailConfig struct {
 }
 
 type EmailCodes struct {
-	store     *db.Store
-	sender    EmailSender
-	templates EmailTemplateRenderer
-	config    EmailConfig
-	key       []byte
-	sentQueue *sentEmailQueue
+	store                  *db.Store
+	sender                 EmailSender
+	templates              EmailTemplateRenderer
+	locales                EmailLocaleCatalog
+	config                 EmailConfig
+	key                    []byte
+	recoveryCipher         cipher.AEAD
+	sentQueue              *sentEmailQueue
+	enqueueJob             func(context.Context, river.JobArgs, *river.InsertOpts) error
+	auditHistoryCleanup    func(context.Context) error
+	msgHistoryCleanup      func(context.Context) error
+	sensitiveScanBatchSize int
+}
+
+func (e *EmailCodes) SetAuditHistoryCleanup(fn func(context.Context) error) {
+	e.auditHistoryCleanup = fn
+}
+
+func (e *EmailCodes) SetMsgHistoryCleanup(fn func(context.Context) error) {
+	e.msgHistoryCleanup = fn
 }
 
 type EmailCodeStatus struct {
@@ -70,21 +94,39 @@ type EmailCodeStatus struct {
 }
 
 func NewEmailCodes(store *db.Store, sender EmailSender, cfg EmailConfig, key string) (*EmailCodes, error) {
-	if cfg.HistoryRetentionDays == 0 {
-		cfg.HistoryRetentionDays = 30
+	if cfg.TicketRetentionDays == 0 {
+		cfg.TicketRetentionDays = defaultTicketRetentionDays
 	}
 	// Bound conversion to time.Duration before multiplying by a day.
-	if cfg.HistoryRetentionDays < 1 || cfg.HistoryRetentionDays > 106751 {
-		return nil, errors.New("auth.history.retentionDays must be between 1 and 106751")
+	if cfg.TicketRetentionDays < 1 || cfg.TicketRetentionDays > 106751 {
+		return nil, errors.New("auth.history.ticketRetentionDays must be between 1 and 106751")
 	}
-	if store == nil || sender == nil || len(key) < 32 || cfg.CodeTTL <= 0 || cfg.CodeTTL > 30*time.Minute || cfg.ResendInterval < time.Second || cfg.MaxAttempts < 1 || cfg.MaxAttempts > 20 || cfg.SendLimit < 1 {
+	if cfg.RecoveryRetentionDays == 0 {
+		cfg.RecoveryRetentionDays = defaultRecoveryRetentionDays
+	}
+	if cfg.RecoveryRetentionDays < 1 || cfg.RecoveryRetentionDays > 106751 {
+		return nil, errors.New("auth.history.recoveryRetentionDays must be between 1 and 106751")
+	}
+	if store == nil || sender == nil || len(key) < 32 || cfg.CodeTTL < time.Millisecond || cfg.CodeTTL > 30*time.Minute || cfg.ResendInterval < time.Second || cfg.MaxAttempts < 1 || cfg.MaxAttempts > 20 || cfg.SendLimit < 1 {
 		return nil, errors.New("invalid email verification configuration")
 	}
 	if cfg.UnlinkURL != "" && !validUnlinkURL(cfg.UnlinkURL) {
 		return nil, errors.New("invalid auth.email.unlinkURL")
 	}
-	if cfg.AuditURL != "" && !validUnlinkURL(cfg.AuditURL) {
-		return nil, errors.New("invalid auth.email.auditURL")
+	if cfg.RecoveryURL != "" && !validUnlinkURL(cfg.RecoveryURL) {
+		return nil, errors.New("invalid auth.email.recoveryURL")
+	}
+	if cfg.RecoveryTTL == 0 {
+		cfg.RecoveryTTL = defaultEmailRecoveryTTL
+	}
+	if cfg.RecoveryTTL < time.Minute {
+		return nil, errors.New("auth.email.recoveryTTL must be at least 1m")
+	}
+	if cfg.RecoveryFreezeDuration == 0 {
+		cfg.RecoveryFreezeDuration = defaultEmailRecoveryFreeze
+	}
+	if cfg.RecoveryFreezeDuration < 0 {
+		return nil, errors.New("auth.email.recoveryFreezeDuration must not be negative")
 	}
 	if err := validateAlertTiers(cfg.AlertTiers); err != nil {
 		return nil, err
@@ -93,18 +135,23 @@ func NewEmailCodes(store *db.Store, sender EmailSender, cfg EmailConfig, key str
 	if cfg.TestingQueueEndpoint && sender.Ready() {
 		sentQueue = newSentEmailQueue(cfg.TestingQueueToken)
 	}
-	cfg.TestingQueueToken = ""
-	result := &EmailCodes{store: store, sender: sender, config: cfg, key: []byte(key), sentQueue: sentQueue}
-	return result, nil
-}
-
-// AE001 is raised only when the ticket trigger cannot insert its River job.
-func emailInsertError(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "AE001" {
-		return ErrEmailUnavailable
+	riverClient, err := river.NewClient(riverpgxv5.New(nil), &river.Config{})
+	if err != nil {
+		return nil, err
 	}
-	return err
+	cfg.TestingQueueToken = ""
+	result := &EmailCodes{
+		store: store, sender: sender, config: cfg, key: []byte(key), sentQueue: sentQueue,
+		enqueueJob: func(ctx context.Context, args river.JobArgs, opts *river.InsertOpts) error {
+			tx, ok := store.SQL(ctx).(pgx.Tx)
+			if !ok {
+				return errors.New("email delivery enqueue requires an active transaction")
+			}
+			_, err := riverClient.InsertTx(ctx, tx, args, opts)
+			return err
+		},
+	}
+	return result, nil
 }
 
 func (m *Module) SetEmailCodes(codes *EmailCodes) { m.emailCodes = codes }
@@ -121,7 +168,7 @@ func normalizeEmail(value string) (string, error) {
 }
 
 func validEmailContext(uuid, purpose, identifier string) bool {
-	return browserUUIDPattern.MatchString(uuid) && (purpose == "login" || purpose == "bind" || purpose == "unlink" || purpose == "sensitive" || purpose == "totp_reset") && strings.TrimSpace(identifier) != ""
+	return browserUUIDPattern.MatchString(uuid) && (purpose == "login" || purpose == "bind" || purpose == "email_change" || purpose == "unlink" || purpose == "sensitive" || purpose == "totp_reset") && strings.TrimSpace(identifier) != ""
 }
 
 func (e *EmailCodes) clientIP(r *http.Request) string { return server.RequestClientIP(r) }
@@ -145,23 +192,24 @@ func (e *EmailCodes) cooldownKeys(uuid, ip, recipient string) []string {
 	return keys
 }
 
-func (e *EmailCodes) retryAt(ctx context.Context, keys []string) (int64, error) {
-	var deadline int64
-	err := e.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(MAX(retry_at), 0) FROM t_auth_email_cooldown WHERE cooldown_key = ANY($1)`, keys).Scan(&deadline)
-	return deadline, err
+func (e *EmailCodes) retryAt(ctx context.Context, keys []string) (int64, int64, error) {
+	var deadline, now int64
+	err := e.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(MAX(retry_at), 0), `+db.NowMSExpr+` FROM t_auth_email_cooldown WHERE cooldown_key = ANY($1)`, keys).Scan(&deadline, &now)
+	return deadline, now, err
 }
 
 func (e *EmailCodes) Status(ctx context.Context, uuid, ip, purpose, identifier string, userID int64) (*EmailCodeStatus, error) {
 	if !validEmailContext(uuid, purpose, identifier) {
 		return nil, ErrInvalid
 	}
-	retryAt, err := e.retryAt(ctx, e.cooldownKeys(uuid, ip, ""))
+	purposeCode, _ := emailPurposeCode(purpose)
+	retryAt, now, err := e.retryAt(ctx, e.cooldownKeys(uuid, ip, ""))
 	if err != nil {
 		return nil, err
 	}
-	result := &EmailCodeStatus{ServerTime: time.Now().UnixMilli(), RetryAt: retryAt}
+	result := &EmailCodeStatus{ServerTime: now, RetryAt: retryAt}
 	// UUID restores only the pending UI context, never proves identity or code possession.
-	err = e.store.SQL(ctx).QueryRow(ctx, `SELECT verification_id, expired_at FROM t_auth_email_code WHERE browser_uuid = $1 AND purpose = $2 AND identifier = $3 AND ($4 = 0 OR user_id = $4) AND (delivered OR delivery_attempts IS NOT NULL) AND consumed = FALSE AND expired_at > $5 ORDER BY created_at DESC LIMIT 1`, uuid, purpose, identifier, userID, result.ServerTime).Scan(&result.VerificationID, &result.ExpiredAt)
+	err = e.store.SQL(ctx).QueryRow(ctx, `SELECT verification_id, expired_at FROM t_auth_email_challenge WHERE browser_uuid = $1 AND purpose = $2 AND identifier = $3 AND ($4 = 0 OR user_id = $4) AND NOT consumed AND expired_at > $5 ORDER BY created_at DESC, id DESC LIMIT 1`, uuid, purposeCode, identifier, userID, result.ServerTime).Scan(&result.VerificationID, &result.ExpiredAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return result, nil
 	}
@@ -185,7 +233,7 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 		// Serialize link issuance with confirmation, fallback and address changes.
 		if purpose == "unlink" || purpose == "sensitive" || purpose == "totp_reset" {
 			var current string
-			err := e.store.SQL(txCtx).QueryRow(txCtx, `SELECT email FROM t_user WHERE id=$1 AND credential_version=$2 AND email=$3 AND email_verified_at IS NOT NULL AND status=$4 FOR NO KEY UPDATE`, userID, version, recipient, userStatusActive).Scan(&current)
+			err := e.store.SQL(txCtx).QueryRow(txCtx, `SELECT u.email FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id=$1 AND s.credential_version=$2 AND u.email=$3 AND u.email_verified_at IS NOT NULL AND u.status=$4 FOR NO KEY UPDATE OF u`, userID, version, recipient, userStatusActive).Scan(&current)
 			if errors.Is(err, pgx.ErrNoRows) {
 				if purpose == "sensitive" {
 					return ErrVerificationInvalid
@@ -195,19 +243,30 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 			if err != nil {
 				return err
 			}
-		}
-		// All instances and endpoints share the same locks and budgets.
-		for _, key := range keys {
-			if _, err := e.store.SQL(txCtx).Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 39183))`, key); err != nil {
+		} else if userID > 0 {
+			// Lock t_user FOR NO KEY UPDATE before updating t_auth_email_challenge to serialize
+			// per-user issuance with email changes, unlinks, recovery and user deletion while
+			// staying compatible with FOR KEY SHARE in msg flows.
+			var lockedID int64
+			err := e.store.SQL(txCtx).QueryRow(txCtx, `SELECT id FROM t_user WHERE id = $1 FOR NO KEY UPDATE`, userID).Scan(&lockedID)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return ErrEmailInvalid
+			}
+			if err != nil {
 				return err
 			}
 		}
-		now := time.Now().UnixMilli()
-		result.ServerTime = now
-		deadline, err := e.retryAt(txCtx, keys)
+		// All instances and endpoints share the same locks and budgets.
+		for _, key := range keys {
+			if _, err := e.store.SQL(txCtx).Exec(txCtx, `SELECT pg_advisory_xact_lock(hashtextextended(COALESCE(current_schema(), '') || ':' || $1, 39183))`, key); err != nil {
+				return err
+			}
+		}
+		deadline, now, err := e.retryAt(txCtx, keys)
 		if err != nil {
 			return err
 		}
+		result.ServerTime = now
 		result.RetryAt = deadline
 		if deadline > now {
 			return ErrEmailCooldown
@@ -215,25 +274,55 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 		result.RetryAt = now + e.config.ResendInterval.Milliseconds()
 		result.ExpiredAt = now + e.config.CodeTTL.Milliseconds()
 		for _, key := range keys {
-			if _, err := e.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_auth_email_cooldown (cooldown_key, updated_at, retry_at) VALUES ($1, $2, $3) ON CONFLICT (cooldown_key) DO UPDATE SET updated_at = EXCLUDED.updated_at, retry_at = EXCLUDED.retry_at`, key, now, result.RetryAt); err != nil {
+			if _, err := e.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_auth_email_cooldown (cooldown_key, created_at, updated_at, retry_at) VALUES ($1, $2, $2, $3) ON CONFLICT (cooldown_key) DO UPDATE SET updated_at = EXCLUDED.updated_at, retry_at = EXCLUDED.retry_at`, key, now, result.RetryAt); err != nil {
 				return err
 			}
 		}
+		purposeCode, _ := emailPurposeCode(purpose)
 		// A sensitive ticket belongs to its issuing session. Sending from a
 		// second session (or browser sharing the UUID) must not cancel it.
-		_, err = e.store.SQL(txCtx).Exec(txCtx, `UPDATE t_auth_email_code SET consumed = TRUE, updated_at = $1
+		_, err = e.store.SQL(txCtx).Exec(txCtx, `WITH doomed_challenges AS (
+			SELECT id FROM t_auth_email_challenge
 			WHERE purpose = $2 AND NOT consumed AND (
-				($2 = 'sensitive' AND user_id = $4 AND identifier = $5)
-				OR ($2 <> 'sensitive' AND (($2 <> 'unlink' AND browser_uuid = $3) OR (user_id = $4 AND $4 <> 0)))
-			)`, now, purpose, uuid, userID, identifier)
+				($2 = 4 AND user_id = $4 AND identifier = $5)
+				OR ($2 <> 4 AND (($2 <> 5 AND browser_uuid = $3) OR (user_id = $4 AND $4 <> 0)))
+			)
+			ORDER BY id FOR UPDATE
+		), superseded AS (
+			UPDATE t_auth_email_challenge c SET consumed = TRUE, updated_at = $1
+			FROM doomed_challenges dc
+			WHERE c.id = dc.id
+			RETURNING c.id
+		), doomed_outbox AS (
+			SELECT id FROM t_auth_email_outbox
+			WHERE challenge_id IN (SELECT id FROM superseded) AND status = 1
+			ORDER BY id FOR UPDATE
+		)
+		UPDATE t_auth_email_outbox o SET status = 3, updated_at = $1
+		FROM doomed_outbox dox
+		WHERE o.id = dox.id`, now, purposeCode, uuid, userID, identifier)
 		if err != nil {
 			return err
 		}
-		_, err = e.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_auth_email_code (verification_id, created_at, updated_at, browser_uuid, client_ip, purpose, identifier, user_id, recipient, credential_version, code_hash, expired_at, delivery_attempts) VALUES ($1, $2, $2, $3, $4, $5, $6, NULLIF($7, 0), $8, $9, $10, $11, 0)`, token, now, uuid, ip, purpose, identifier, userID, recipient, version, e.digest(token, e.verificationCode(token)), result.ExpiredAt)
+		var challengeID int64
+		err = e.store.SQL(txCtx).QueryRow(txCtx, `INSERT INTO t_auth_email_challenge (verification_id, created_at, updated_at, browser_uuid, purpose, identifier, user_id, recipient, credential_version, code_hash, expired_at) VALUES ($1, $2, $2, $3, $4, $5, NULLIF($6, 0), $7, $8, $9, $10) RETURNING id`, token, now, uuid, purposeCode, identifier, userID, recipient, version, e.mac(token, e.verificationCode(token)), result.ExpiredAt).Scan(&challengeID)
 		if err != nil {
-			return emailInsertError(err)
+			return err
 		}
-		return e.sealEmail(txCtx, token)
+		// Anti-enumeration decoy login challenges carry no user or recipient and enqueue no delivery.
+		if userID == 0 || recipient == "" {
+			return nil
+		}
+		return e.loadAndInsertSealedEmail(txCtx, outboxEnvelope{
+			ticketID:          token,
+			userID:            userID,
+			challengeID:       &challengeID,
+			purposeCode:       purposeCode,
+			recipient:         recipient,
+			credentialVersion: version,
+			createdAt:         now,
+			expiredAt:         result.ExpiredAt,
+		})
 	})
 	if errors.Is(err, ErrEmailCooldown) {
 		return result, err
@@ -241,7 +330,6 @@ func (e *EmailCodes) Send(ctx context.Context, uuid, ip, purpose, identifier, re
 	if err != nil {
 		return nil, err
 	}
-	result.ServerTime = time.Now().UnixMilli()
 	result.VerificationID = token
 	return result, nil
 }
@@ -252,21 +340,21 @@ func (e *EmailCodes) Consume(ctx context.Context, id, uuid, purpose, identifier,
 	if !validEmailContext(uuid, purpose, identifier) || len(code) != 6 || len(id) > 128 {
 		return false, nil
 	}
-	var hash string
+	purposeCode, _ := emailPurposeCode(purpose)
+	var hash []byte
 	var attempts int
-	var expires int64
-	var delivered, consumed bool
-	err := e.store.SQL(ctx).QueryRow(ctx, `SELECT code_hash, attempts, expired_at, delivered, consumed FROM t_auth_email_code WHERE verification_id = $1 AND browser_uuid = $2 AND purpose = $3 AND identifier = $4 AND recipient = $5 AND user_id = $6 AND credential_version = $7 FOR UPDATE`, id, uuid, purpose, identifier, recipient, userID, version).Scan(&hash, &attempts, &expires, &delivered, &consumed)
+	var expired, delivered, consumed bool
+	err := e.store.SQL(ctx).QueryRow(ctx, `SELECT c.code_hash, c.attempts, (c.expired_at <= `+db.NowMSExpr+`), (o.status = 2), c.consumed FROM t_auth_email_challenge c JOIN t_auth_email_outbox o ON o.challenge_id = c.id WHERE c.verification_id = $1 AND c.browser_uuid = $2 AND c.purpose = $3 AND c.identifier = $4 AND c.recipient = $5 AND c.user_id = $6 AND c.credential_version = $7 FOR UPDATE OF c`, id, uuid, purposeCode, identifier, recipient, userID, version).Scan(&hash, &attempts, &expired, &delivered, &consumed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	if consumed || !delivered || expires <= time.Now().UnixMilli() || attempts >= e.config.MaxAttempts {
+	if consumed || !delivered || expired || attempts >= e.config.MaxAttempts {
 		return false, nil
 	}
-	valid := hmac.Equal([]byte(hash), []byte(e.digest(id, code)))
-	_, err = e.store.SQL(ctx).Exec(ctx, `UPDATE t_auth_email_code SET attempts = attempts + 1, consumed = $1, updated_at = $2 WHERE verification_id = $3`, valid || attempts+1 >= e.config.MaxAttempts, time.Now().UnixMilli(), id)
+	valid := hmac.Equal(hash, e.mac(id, code))
+	_, err = e.store.SQL(ctx).Exec(ctx, `UPDATE t_auth_email_challenge SET attempts = attempts + 1, consumed = $1, updated_at = `+db.NowMSExpr+` WHERE verification_id = $2`, valid || attempts+1 >= e.config.MaxAttempts, id)
 	return valid, err
 }

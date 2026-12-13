@@ -47,11 +47,11 @@ func (m *Module) listGroups(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	if values, provided := query["keyword"]; provided && len(values) != 1 {
-		server.WriteError(w, r, http.StatusBadRequest, apperror.KeywordQuery)
+	if values, provided := query["q"]; provided && len(values) != 1 {
+		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	value, err := m.ListGroups(r.Context(), query.Get("keyword"))
+	value, err := m.ListGroups(r.Context(), query.Get("q"))
 	if errors.Is(err, ErrInvalid) {
 		server.WriteError(w, r, http.StatusBadRequest, ErrInvalid)
 		return
@@ -139,7 +139,7 @@ func (m *Module) update(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusForbidden, err)
 		return
 	}
-	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, apperror.InvalidBody) {
+	if errors.Is(err, ErrInvalid) || errors.Is(err, ErrConflict) || errors.Is(err, ErrPermissionConflict) || errors.Is(err, apperror.InvalidBody) {
 		server.WriteError(w, r, http.StatusBadRequest, err)
 		return
 	}
@@ -214,14 +214,6 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 	input := ListActionsInput{Fields: fields,
 		Q: query.Get("q"), Scope: query.Get("scope"),
 		Code: query.Get("code"), Name: query.Get("name"), Group: query.Get("group"), Word: query.Get("word"),
-		Resource: query.Get("resource"), Menu: query.Get("menu"), Button: query.Get("button"),
-	}
-	if values, provided := query["group_exact"]; provided {
-		if len(values) != 1 {
-			server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
-			return
-		}
-		input.GroupExact = &values[0]
 	}
 	if values, provided := query["groups_exact"]; provided {
 		if len(values) != 1 {
@@ -309,7 +301,7 @@ func (m *Module) catalog(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	fields, err := report.ParseFields(query, "scopes", "operations", "resource_catalog", "defined_actions")
+	fields, err := report.ParseFields(query, "scopes", "enabled_scopes", "operations", "resource_catalog", "defined_actions", "grantable")
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return

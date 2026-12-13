@@ -4,11 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"reflect"
-	"{{ .Computed.module_name_final }}/internal/modules/localization"
-
 	"strings"
-	"time"
+
+	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
 
 // Runs under the catalog row lock and permission-mutation lock in Update's
@@ -47,7 +46,7 @@ func (m *Module) ReconcileResourcePermissions(ctx context.Context, before, after
 		if err := rows.Scan(&current.id, &current.word, &current.group, &current.config); err != nil {
 			return false, err
 		}
-		config, changed, err := migrateResourceConfig(previous.ResourceCatalog, *catalog, current.word, current.config, resources, featureRenames)
+		config, changed, err := MigrateResourceConfig(previous.ResourceCatalog, *catalog, current.word, current.config, resources, featureRenames)
 		if errors.Is(err, ErrInvalid) {
 			return false, nil
 		}
@@ -64,16 +63,16 @@ func (m *Module) ReconcileResourcePermissions(ctx context.Context, before, after
 		return false, err
 	}
 	for _, current := range changes {
-		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET word = $1, action_group = $2, config = $3::jsonb, updated_at = $4 WHERE id = $5`, current.word, current.group, string(current.config), time.Now().UnixMilli(), current.id); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET word = $1, action_group = $2, config = $3::jsonb, updated_at = `+db.NowMSExpr+` WHERE id = $4`, current.word, current.group, string(current.config), current.id); err != nil {
 			return false, mapWriteError(err)
 		}
 	}
 	return true, nil
 }
 
-// migrateResourceConfig transforms one definition without database access. ErrInvalid
+// MigrateResourceConfig transforms one definition without database access. ErrInvalid
 // rejects the catalog update; malformed stored JSON remains an operational error.
-func migrateResourceConfig(before localization.ResourceCatalog, after localization.Catalog, word string, raw json.RawMessage, resources, featureRenames map[string]string) (json.RawMessage, bool, error) {
+func MigrateResourceConfig(before localization.ResourceCatalog, after localization.Catalog, word string, raw json.RawMessage, resources, featureRenames map[string]string) (json.RawMessage, bool, error) {
 	converted, changed, err := MigrateConvertedResourceConfig(before, after.ResourceCatalog, raw, resources, featureRenames)
 	if err != nil {
 		return nil, false, err
@@ -168,24 +167,7 @@ func renameResourceBindings(config map[string]json.RawMessage, resources, featur
 }
 
 func renameResourceSelectionKeys(config map[string]json.RawMessage, resources, featureRenames map[string]string) (bool, error) {
-	var err error
 	changed := false
-	var resourceKey string
-	if raw, exists := config["resource_key"]; exists {
-		if err := json.Unmarshal(raw, &resourceKey); err != nil {
-			return false, err
-		}
-		if resourceKey != "" {
-			target := migratedKey(resources, resourceKey)
-			if target != resourceKey {
-				config["resource_key"], err = json.Marshal(target)
-				if err != nil {
-					return false, err
-				}
-				changed = true
-			}
-		}
-	}
 	for _, field := range []string{"resource_keys", "feature_keys"} {
 		raw, exists := config[field]
 		if !exists {
@@ -218,41 +200,25 @@ func renameResourceSelectionKeys(config map[string]json.RawMessage, resources, f
 	return changed, nil
 }
 
-// Transport and UI edits also invalidate the projection when identifiers stay unchanged.
+// Sync persisted wildcard markers after catalog changes.
 func refreshResourceProjection(catalog localization.Catalog, word string, config map[string]json.RawMessage, stored Config) (bool, error) {
 	projected := stored
 	if err := resolveStoredConfig(catalog, word, &projected); err != nil {
 		return false, ErrInvalid
 	}
-	var err error
-	if !reflect.DeepEqual(stored.UI, projected.UI) || !reflect.DeepEqual(stored.Endpoints, projected.Endpoints) || stored.PermissionScope != projected.PermissionScope || !reflect.DeepEqual(stored.PermissionScopes, projected.PermissionScopes) {
-		if len(projected.PermissionScopes) == 0 {
-			delete(config, "permission_scopes")
-		} else {
-			config["permission_scopes"], err = json.Marshal(projected.PermissionScopes)
-			if err != nil {
-				return false, err
-			}
-		}
-		if projected.PermissionScope == "" {
-			delete(config, "permission_scope")
-		} else {
-			config["permission_scope"], err = json.Marshal(projected.PermissionScope)
-			if err != nil {
-				return false, err
-			}
-		}
-		config["ui"], err = json.Marshal(projected.UI)
-		if err != nil {
-			return false, err
-		}
-		config["endpoints"], err = json.Marshal(projected.Endpoints)
-		if err != nil {
-			return false, err
-		}
-		return true, nil
+	if stored.PermissionScope == projected.PermissionScope {
+		return false, nil
 	}
-	return false, nil
+	if projected.PermissionScope == "" {
+		delete(config, "permission_scope")
+	} else {
+		encoded, err := json.Marshal(projected.PermissionScope)
+		if err != nil {
+			return false, err
+		}
+		config["permission_scope"] = encoded
+	}
+	return true, nil
 }
 
 func migratedKey(renames map[string]string, key string) string {
@@ -263,13 +229,19 @@ func migratedKey(renames map[string]string, key string) string {
 }
 
 func validCatalogRenames[T any](renames map[string]string, previous, current map[string]T) bool {
+	targets := make(map[string]struct{}, len(renames))
 	for from, to := range renames {
 		_, existed := previous[from]
 		_, oldStillExists := current[from]
+		_, targetExisted := previous[to]
 		_, targetExists := current[to]
-		if !existed || oldStillExists || !targetExists || from == to || strings.Split(from, ":")[0] != strings.Split(to, ":")[0] {
+		if !existed || oldStillExists || targetExisted || !targetExists || from == to || strings.Split(from, ":")[0] != strings.Split(to, ":")[0] {
 			return false
 		}
+		if _, dup := targets[to]; dup {
+			return false
+		}
+		targets[to] = struct{}{}
 	}
 	return true
 }
@@ -284,8 +256,6 @@ func validStoredResourceSelection(catalog localization.ResourceCatalog, word str
 	}
 	var config struct {
 		Bindings     *[]binding `json:"bindings"`
-		ResourceKey  string     `json:"resource_key"`
-		Operation    string     `json:"operation"`
 		Builtin      string     `json:"builtin"`
 		FeatureKeys  []string   `json:"feature_keys"`
 		ResourceKeys *[]string  `json:"resource_keys"`
@@ -299,10 +269,6 @@ func validStoredResourceSelection(catalog localization.ResourceCatalog, word str
 			if _, err := catalog.ResolveBinding(scope, binding.ResourceKey, binding.Operation, binding.FeatureKeys); err != nil {
 				return false
 			}
-		}
-	} else if config.ResourceKey != "" || config.Operation != "" {
-		if _, err := catalog.ResolveBinding(scope, config.ResourceKey, config.Operation, config.FeatureKeys); err != nil {
-			return false
 		}
 	}
 	if config.Builtin == "default" && config.ResourceKeys != nil {

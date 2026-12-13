@@ -4,7 +4,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -23,31 +22,6 @@ type LoginFailureResponse struct {
 	Msg             string                 `json:"msg"`
 	CaptchaRequired bool                   `json:"captcha_required"`
 	Captcha         *PointCaptchaChallenge `json:"captcha,omitempty"`
-}
-
-func (m *Module) loginVerification(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	query, err := url.ParseQuery(r.URL.RawQuery)
-	if err != nil {
-		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
-		return
-	}
-	usernames, provided := query["username"]
-	if !provided || len(usernames) != 1 {
-		server.WriteError(w, r, http.StatusBadRequest, apperror.UsernameQuery)
-		return
-	}
-	verification, err := m.LoginVerification(r.Context(), usernames[0])
-	if errors.Is(err, ErrInvalid) {
-		server.WriteError(w, r, http.StatusBadRequest, ErrInvalid)
-		return
-	}
-	if err != nil {
-		slog.ErrorContext(r.Context(), "check login verification failed: "+err.Error(), "operation", "check_login_verification", "outcome", "failure", "error", err)
-		server.WriteError(w, r, http.StatusInternalServerError, apperror.Internal)
-		return
-	}
-	server.WriteOK(w, verification)
 }
 
 func (m *Module) login(w http.ResponseWriter, r *http.Request) {
@@ -81,11 +55,11 @@ func (m *Module) login(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusInternalServerError, apperror.Internal)
 		return
 	}
-	auditctx.Identity(r.Context(), 0, strings.TrimSpace(input.Username))
+	auditctx.Identity(r.Context(), 0, normalizeUsername(input.Username))
 	loginResult, err := m.Login(r.Context(), input)
 	if err != nil {
 		auditctx.Error(r.Context(), apperror.Code(err))
-		m.writeLoginError(w, r, input.Username, err)
+		m.writeLoginError(w, r, normalizeUsername(input.Username), err)
 		return
 	}
 	if loginResult.MFARequired {

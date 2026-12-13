@@ -25,9 +25,9 @@ func (m *Module) GetSentSelected(ctx context.Context, id int64, fields report.Fi
 	value := &Message{ID: id}
 	projection := listProjection(value, fields)
 	if (fields.Has("recipient_ids") || fields.Has("recipients")) && !fields.Has("scope") {
-		projection.Require("m.scope", &value.Scope)
+		projection.Require("m.scope", scanMsgScope(&value.Scope))
 	}
-	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL("t_msg m")+" WHERE m.id = $1", id).Scan(projection.Targets...)
+	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL("t_msg m")+" WHERE m.id = $1 AND m.withdrawn_at IS NULL", id).Scan(projection.Targets...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

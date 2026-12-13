@@ -7,9 +7,9 @@ import (
 )
 
 func renderTranslation(value Translation, values map[string]string) (string, string, string, error) {
-	// Reuse the editor's size and placeholder rules, without requiring the other language.
+	// Reuse the editor's size and placeholder rules, without requiring other locales.
 	value.PreviewValues = values
-	if err := validate("test", "notification", Content{"zh-CN": value, "en-US": value}, true); err != nil {
+	if err := validateTranslation(value, true); err != nil {
 		return "", "", "", err
 	}
 	for _, name := range Parameters(value.Subject + "\n" + value.HTML + "\n" + value.Text) {

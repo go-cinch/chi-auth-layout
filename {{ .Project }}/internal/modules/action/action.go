@@ -2,13 +2,11 @@ package action
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -31,8 +29,6 @@ var (
 	ErrPermissionConflict = apperror.New("ACTION_PERMISSION_CONFLICT", "an action with these permissions already exists")
 )
 
-const AllPermissionsActionID int64 = 1
-
 type Action struct {
 	selectedFields report.Fields
 	ID             int64             `json:"id"`
@@ -45,10 +41,7 @@ type Action struct {
 	Word           string            `json:"word"`
 	Scope          string            `json:"scope"`
 	Config         Config            `json:"config"`
-	// These display-only projections keep older list consumers working. They are never accepted on writes.
-	Resource string `json:"resource"`
-	Menu     string `json:"menu"`
-	Button   string `json:"button"`
+	Manageable     *bool             `json:"manageable,omitempty"`
 }
 
 type CreateActionInput struct {
@@ -70,14 +63,10 @@ type ListActionsInput struct {
 	Q           string
 	Scope       string
 	GroupsExact []string
-	GroupExact  *string
 	Code        string
 	Name        string
 	Group       string
 	Word        string
-	Resource    string
-	Menu        string
-	Button      string
 	Page        *int32
 	PageSize    *int32
 }
@@ -109,7 +98,14 @@ func New(store *db.Store, limits pagination.Limits, catalog CatalogSource) *Modu
 }
 
 func (m *Module) Get(ctx context.Context, id int64) (*Action, error) {
-	return m.LookupByID(ctx, m.store.SQL(ctx), id)
+	value, err := m.LookupByID(ctx, m.store.SQL(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.enrichManageable(ctx, []*Action{value}); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
 func (m *Module) LookupByID(ctx context.Context, executor db.SQLExecutor, id int64) (*Action, error) {
@@ -141,19 +137,19 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 	if input.Group == "" {
 		input.Group = GroupForConfig(input.Word, input.Config)
 	}
-	if !validIdentity(input.Word, input.Group) || input.Config.Builtin != "" {
+	if !validIdentity(input.Word, input.Group) || input.Config.Builtin != "" || len(input.Config.UI) > 0 || len(input.Config.Endpoints) > 0 {
 		return nil, ErrInvalid
 	}
 	if err := input.Config.Validate(input.Word); err != nil {
 		return nil, err
 	}
 	var value *Action
-	var dictionaryID int64
+	var namesUpdated bool
 	err := m.store.MutationTx(ctx, func(ctx context.Context) error {
 		if err := authn.RequirePermissionOperation(ctx, m.administration, "action", "create"); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(ctx).Exec(ctx, permissionMutationLockSQL); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, PermissionMutationLockSQL); err != nil {
 			return err
 		}
 		catalog, err := m.requireRegisteredDefinition(ctx, input.Word, input.Group, input.Config)
@@ -161,6 +157,12 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 			return err
 		}
 		if err := resolveStoredConfig(catalog, input.Word, &input.Config); err != nil {
+			return err
+		}
+		if err := m.requireActionDefinitionAllowed(ctx, "", nil, input.Word, &input.Config, catalog); err != nil {
+			return err
+		}
+		if err := m.guardEnabledDefaultGroupMutation(ctx, catalog, input.Group, input.Word, input.Config); err != nil {
 			return err
 		}
 		if input.Config.PermissionScope == "*" {
@@ -172,7 +174,7 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 			return err
 		}
 
-		encoded, err := json.Marshal(input.Config)
+		encoded, err := marshalStoredConfig(input.Config)
 		if err != nil {
 			return err
 		}
@@ -180,14 +182,13 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 		if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT nextval('t_action_id_seq')`).Scan(&id); err != nil {
 			return err
 		}
-		now := time.Now().UnixMilli()
 		inserted := false
 		for range 5 {
 			actionCode, err := code.Generate()
 			if err != nil {
 				return err
 			}
-			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_action (id, created_at, updated_at, code, action_group, word, config) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT ON CONSTRAINT uk_action_code DO NOTHING`, id, now, now, actionCode, input.Group, input.Word, string(encoded))
+			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_action (id, code, action_group, word, config) VALUES ($1,$2,$3,$4,$5) ON CONFLICT ON CONSTRAINT uk_action_code DO NOTHING`, id, actionCode, input.Group, input.Word, string(encoded))
 			if err != nil {
 				return mapWriteError(err)
 			}
@@ -200,7 +201,7 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 		if !inserted {
 			return errors.New("generate unique action code")
 		}
-		dictionaryID, err = m.writeNames(ctx, "", input.Word, input.Names)
+		namesUpdated, err = m.writeNames(ctx, "", input.Word, input.Names)
 		if err != nil {
 			return err
 		}
@@ -210,7 +211,7 @@ func (m *Module) Create(ctx context.Context, input CreateActionInput) (*Action, 
 	if err != nil {
 		return nil, fmt.Errorf("create action: %w", err)
 	}
-	m.refreshNames(ctx, dictionaryID, value)
+	m.refreshNames(ctx, namesUpdated, value)
 	return value, nil
 }
 
@@ -222,10 +223,15 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateActionInput) 
 		return nil, ErrInvalid
 	}
 	var value *Action
-	var dictionaryID int64
+	var namesUpdated bool
 	err := m.store.MutationTx(ctx, func(ctx context.Context) error {
 		if err := authn.RequirePermissionOperation(ctx, m.administration, "action", "update"); err != nil {
 			return err
+		}
+		if m.administration == nil {
+			if _, err := m.store.SQL(ctx).Exec(ctx, PermissionMutationLockSQL); err != nil {
+				return err
+			}
 		}
 		current, err := scan(m.store.SQL(ctx).QueryRow(ctx, "SELECT "+actionColumns+" FROM t_action WHERE id = $1 FOR UPDATE", id))
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -234,7 +240,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateActionInput) 
 		if err != nil {
 			return err
 		}
-		if current.Config.Builtin == "all" || current.Config.Builtin == "default" || current.Config.PermissionScope == "*" {
+		if current.Config.Builtin == "default" || current.Config.PermissionScope == "*" {
 			if err := authn.RequireCatalogAdministration(ctx, m.administration); err != nil {
 				return err
 			}
@@ -262,20 +268,33 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateActionInput) 
 		if err := resolveStoredConfig(catalog, word, &config); err != nil {
 			return err
 		}
+		if err := m.requireActionDefinitionAllowed(ctx, current.Word, &current.Config, word, &config, catalog); err != nil {
+			return err
+		}
+		if group != current.Group || input.Config != nil {
+			if err := m.guardEnabledDefaultGroupMutation(ctx, catalog, group, word, config); err != nil {
+				return err
+			}
+		}
 		if config.PermissionScope == "*" {
 			if err := authn.RequireCatalogAdministration(ctx, m.administration); err != nil {
 				return err
 			}
 		}
+		if config.Builtin == "" {
+			if err := m.checkUpdatedDefinition(ctx, catalog, id, word, config); err != nil {
+				return err
+			}
+		}
 
-		encoded, err := json.Marshal(config)
+		encoded, err := marshalStoredConfig(config)
 		if err != nil {
 			return err
 		}
-		if _, err = m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET action_group=$1, word=$2, config=$3, updated_at=$4 WHERE id=$5`, group, word, string(encoded), time.Now().UnixMilli(), id); err != nil {
+		if _, err = m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET action_group=$1, word=$2, config=$3, updated_at=`+db.NowMSExpr+` WHERE id=$4`, group, word, string(encoded), id); err != nil {
 			return mapWriteError(err)
 		}
-		dictionaryID, err = m.writeNames(ctx, current.Word, word, input.Names)
+		namesUpdated, err = m.writeNames(ctx, current.Word, word, input.Names)
 		if err != nil {
 			return err
 		}
@@ -285,9 +304,11 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateActionInput) 
 	if err != nil {
 		return nil, fmt.Errorf("update action: %w", err)
 	}
-	m.refreshNames(ctx, dictionaryID, value)
+	m.refreshNames(ctx, namesUpdated, value)
 	return value, nil
 }
+
+const deleteActionsSQL = `WITH locked AS (SELECT id FROM t_action WHERE id = ANY($1) ORDER BY id FOR UPDATE) DELETE FROM t_action WHERE id IN (SELECT id FROM locked) RETURNING word`
 
 func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 	ids, err := normalizeIDs(ids)
@@ -295,60 +316,103 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 		return err
 	}
 
+	var namesUpdated bool
 	operation := func(ctx context.Context) error {
 		if err := authn.RequirePermissionOperation(ctx, m.administration, "action", "delete"); err != nil {
 			return err
 		}
-		if m.administration != nil {
-			if err := authn.RequireAllPermissions(ctx, m.administration); err != nil {
-				if !errors.Is(err, authn.ErrPermissionAdministrationRequired) {
-					return err
-				}
-				var all, defaults bool
-				if queryErr := m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(BOOL_OR(config->>'builtin'='all' OR config->>'permission_scope'='*'),false),COALESCE(BOOL_OR(config->>'builtin'='default'),false) FROM t_action WHERE id = ANY($1)`, ids).Scan(&all, &defaults); queryErr != nil {
-					return queryErr
-				}
-				if all || defaults {
-					if err := authn.RequireCatalogAdministration(ctx, m.administration); err != nil {
-						return err
-					}
-				}
+		if m.administration == nil && m.nameLocalization != nil {
+			if _, err := m.store.SQL(ctx).Exec(ctx, PermissionMutationLockSQL); err != nil {
+				return fmt.Errorf("lock action deletion: %w", err)
 			}
 		}
-		var count int64
-		if err := m.store.SQL(ctx).QueryRow(ctx, deleteAssignedActionsSQL, ids, time.Now().UnixMilli()).Scan(&count); err != nil {
-			return fmt.Errorf("delete action and assignments: %w", err)
+		if m.administration != nil {
+			delPolicy, ok := m.administration.(actionDeletePolicy)
+			if !ok {
+				return authn.ErrPermissionAdministrationRequired
+			}
+			var catalog localization.Catalog
+			if m.definitions != nil {
+				var catErr error
+				catalog, catErr = m.definitions.ActionCatalog(ctx)
+				if catErr != nil {
+					return catErr
+				}
+			} else if m.catalogSource != nil {
+				catalog = m.catalogSource.Current()
+			}
+			if err := delPolicy.RequireActionDeleteAllowed(ctx, ids, catalog); err != nil {
+				return err
+			}
 		}
-		if count == 0 {
+		rows, err := m.store.SQL(ctx).Query(ctx, deleteActionsSQL, ids)
+		if err != nil {
+			return fmt.Errorf("delete action: %w", err)
+		}
+		words := make([]string, 0, len(ids))
+		for rows.Next() {
+			var word string
+			if err := rows.Scan(&word); err != nil {
+				rows.Close()
+				return fmt.Errorf("delete action: %w", err)
+			}
+			words = append(words, word)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("delete action: %w", err)
+		}
+		if len(words) == 0 {
 			return ErrNotFound
+		}
+		namesUpdated, err = m.deleteNames(ctx, words)
+		if err != nil {
+			return fmt.Errorf("delete action names: %w", err)
 		}
 		return nil
 	}
-	if m.administration != nil || db.HasMutationRecorder(ctx) {
-		return m.store.MutationTx(ctx, operation)
+	if m.administration != nil || m.nameLocalization != nil || db.HasMutationRecorder(ctx) {
+		err = m.store.MutationTx(ctx, operation)
+	} else {
+		err = operation(ctx)
 	}
-	return operation(ctx)
+	if err != nil {
+		return err
+	}
+	if namesUpdated {
+		m.nameLocalization.RefreshActionNames(ctx)
+	}
+	return nil
 }
 
 func (m *Module) List(ctx context.Context, input ListActionsInput) (*ListActionsResult, error) {
 	if err := input.Fields.Validate(listFields...); err != nil {
 		return nil, err
 	}
+	for _, text := range []string{input.Q, input.Scope, input.Code, input.Name, input.Group, input.Word} {
+		if strings.ContainsRune(text, 0) {
+			return nil, ErrInvalid
+		}
+	}
+	for _, group := range input.GroupsExact {
+		if strings.ContainsRune(group, 0) {
+			return nil, ErrInvalid
+		}
+	}
 	page, size, inRange := m.limits.Normalize(input.Page, input.PageSize)
 	value := &ListActionsResult{Items: make([]Action, 0), Page: page, PageSize: size}
 	if !inRange {
 		return value, nil
 	}
-	mappingFilter := strings.TrimSpace(input.Resource) != "" || strings.TrimSpace(input.Menu) != "" || strings.TrimSpace(input.Button) != ""
-	needsMappings := mappingFilter || input.Fields.Has("config") || input.Fields.Has("resource") || input.Fields.Has("menu") || input.Fields.Has("button")
+	needsConfig := input.Fields.Has("config")
 	needsNames := input.Fields.Has("name") || strings.TrimSpace(input.Q) != "" || strings.TrimSpace(input.Name) != ""
 	needsGroups := strings.TrimSpace(input.Group) != ""
 	var catalog localization.Catalog
 	var labels actionNameLabels
 	var filterLabels, groupLabels map[string]string
-	if needsMappings || needsNames || needsGroups {
+	if needsConfig || needsNames || needsGroups {
 		selected := report.Fields{}
-		if needsMappings {
+		if needsConfig {
 			selected = append(selected, "resource_catalog")
 		}
 		if needsNames || needsGroups {
@@ -370,29 +434,6 @@ func (m *Module) List(ctx context.Context, input ListActionsInput) (*ListActions
 		}
 	}
 	where, args := actionFilters(input, filterLabels, groupLabels)
-	var resolved map[string]Config
-	if mappingFilter {
-		var err error
-		resolved, err = m.matchingMappings(ctx, input, catalog, where, args)
-		if err != nil {
-			return nil, err
-		}
-		if len(resolved) == 0 {
-			return value, nil
-		}
-		words := make([]string, 0, len(resolved))
-		for word := range resolved {
-			words = append(words, word)
-		}
-		sort.Strings(words)
-		args = append(args, words)
-		if where == "" {
-			where = " WHERE "
-		} else {
-			where += " AND "
-		}
-		where += "word = ANY($" + strconv.Itoa(len(args)) + ")"
-	}
 	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_action"+where, args...).Scan(&value.Total); err != nil {
 		return nil, fmt.Errorf("count actions: %w", err)
 	}
@@ -405,12 +446,15 @@ func (m *Module) List(ctx context.Context, input ListActionsInput) (*ListActions
 		items, err := report.ReadRecords(ctx, m.store.SQL(ctx), input.Fields, listProjection, " FROM t_action"+where+" ORDER BY id DESC LIMIT $"+strconv.Itoa(len(selectedArgs)-1)+" OFFSET $"+strconv.Itoa(len(selectedArgs)), selectedArgs...)
 		if err == nil {
 			for index := range items {
-				if input.Fields.Has("config") || input.Fields.Has("resource") || input.Fields.Has("menu") || input.Fields.Has("button") {
-					items[index].deriveSelectedDisplay(catalog, input.Fields, resolved)
+				if input.Fields.Has("config") {
+					items[index].deriveDisplay(catalog)
 				}
 				if input.Fields.Has("name") {
 					items[index].Name = labels.name(items[index].Word, items[index].Config)
 				}
+			}
+			if input.Fields.Has("manageable") {
+				err = m.enrichManageableSlice(ctx, items)
 			}
 		}
 		value.Items = items
@@ -429,12 +473,15 @@ func (m *Module) List(ctx context.Context, input ListActionsInput) (*ListActions
 		if err != nil {
 			return nil, err
 		}
-		item.deriveSelectedDisplay(catalog, input.Fields, resolved)
+		item.deriveDisplay(catalog)
 		item.Name = labels.name(item.Word, item.Config)
 		value.Items = append(value.Items, *item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("list actions: %w", err)
+	}
+	if err := m.enrichManageableSlice(ctx, value.Items); err != nil {
+		return nil, err
 	}
 	return value, nil
 }
@@ -450,7 +497,13 @@ func scan(row scanner) (*Action, error) {
 }
 
 func (value *Action) deriveDisplay(catalog localization.Catalog) {
-	value.deriveSelectedDisplay(catalog, nil, nil)
+	resolved, err := ResolveConfig(catalog, value.Word, value.Config)
+	if err != nil {
+		resolved = value.Config
+		resolved.UI, resolved.Endpoints = []UIBinding{}, []Endpoint{}
+	}
+	value.Config = resolved
+	value.Name = value.Word
 }
 
 func (m *Module) Lookup(ctx context.Context, executor db.SQLExecutor, codes []string) ([]Action, error) {
@@ -489,11 +542,14 @@ func (m *Module) Lookup(ctx context.Context, executor db.SQLExecutor, codes []st
 
 func (m *Module) ValidateCodes(ctx context.Context, executor db.SQLExecutor, codes []string) ([]string, error) {
 	codes = NormalizeCodes(codes)
-	items, err := m.Lookup(ctx, executor, codes)
-	if err != nil {
-		return nil, err
+	if len(codes) == 0 {
+		return codes, nil
 	}
-	if len(items) != len(codes) {
+	var count int64
+	if err := executor.QueryRow(ctx, `SELECT COUNT(*) FROM t_action WHERE code = ANY($1)`, codes).Scan(&count); err != nil {
+		return nil, fmt.Errorf("validate action codes: %w", err)
+	}
+	if count != int64(len(codes)) {
 		return nil, ErrNotFound
 	}
 	return codes, nil
@@ -514,13 +570,6 @@ func NormalizeCodes(codes []string) []string {
 		result = append(result, code)
 	}
 	return result
-}
-
-func (m *Module) SplitCodes(value string) []string {
-	if strings.TrimSpace(value) == "" {
-		return []string{}
-	}
-	return NormalizeCodes(strings.Split(value, ","))
 }
 
 func actionFilters(input ListActionsInput, labels, groupLabels map[string]string) (string, []any) {
@@ -595,13 +644,14 @@ func actionFilters(input ListActionsInput, labels, groupLabels map[string]string
 		args = append(args, input.Scope)
 		parts = append(parts, "scope = $"+strconv.Itoa(len(args)))
 	}
-	if input.GroupExact != nil {
-		args = append(args, *input.GroupExact)
-		parts = append(parts, "action_group = $"+strconv.Itoa(len(args)))
-	}
 	if len(input.GroupsExact) > 0 {
 		args = append(args, input.GroupsExact)
-		parts = append(parts, "action_group = ANY($"+strconv.Itoa(len(args))+")")
+		param := strconv.Itoa(len(args))
+		if input.Scope == "" {
+			parts = append(parts, "scope = ANY(ARRAY(SELECT DISTINCT SPLIT_PART(g, ':', 1) FROM UNNEST($"+param+"::text[]) AS g)) AND action_group = ANY($"+param+")")
+		} else {
+			parts = append(parts, "action_group = ANY($"+param+")")
+		}
 	}
 
 	if len(parts) == 0 {
@@ -679,7 +729,7 @@ func mapWriteError(err error) error {
 		if target.Code == "23505" {
 			return ErrConflict
 		}
-		if target.Code == "23514" {
+		if target.Code == "23514" || target.Code == "23503" {
 			return ErrInvalid
 		}
 	}
@@ -704,4 +754,55 @@ type PermissionAdministration interface {
 
 func (m *Module) SetPermissionAdministration(policy PermissionAdministration) {
 	m.administration = policy
+}
+
+type actionDefinitionPolicy interface {
+	RequireActionDefinitionAllowed(context.Context, string, *Config, string, *Config, localization.Catalog) error
+}
+
+type actionDeletePolicy interface {
+	RequireActionDeleteAllowed(context.Context, []int64, localization.Catalog) error
+}
+
+func (m *Module) requireActionDefinitionAllowed(ctx context.Context, existingWord string, existingConfig *Config, nextWord string, nextConfig *Config, catalog localization.Catalog) error {
+	if m.administration == nil {
+		return nil
+	}
+	policy, ok := m.administration.(actionDefinitionPolicy)
+	if !ok {
+		return authn.ErrPermissionAdministrationRequired
+	}
+	return policy.RequireActionDefinitionAllowed(ctx, existingWord, existingConfig, nextWord, nextConfig, catalog)
+}
+
+func (m *Module) guardEnabledDefaultGroupMutation(ctx context.Context, catalog localization.Catalog, group, word string, cfg Config) error {
+	if !catalog.GroupDefaults[group] {
+		return nil
+	}
+	scope, _, _ := strings.Cut(word, ":")
+	resolved, err := ResolveConfig(catalog, word, cfg, report.Fields{"ui", "http"})
+	if err != nil {
+		return err
+	}
+	if resolved.PermissionScope == "*" {
+		return ErrInvalid
+	}
+	for _, ui := range resolved.UI {
+		for _, btn := range ui.ButtonKeys {
+			if btn == scope+":btn:system:developer:publish" {
+				return ErrInvalid
+			}
+		}
+	}
+	for _, ep := range resolved.Endpoints {
+		if ep.Protocol == "http" && ep.Method == "PATCH" && strings.TrimSuffix(strings.TrimSpace(ep.Path), "/") == "/metadata" {
+			return ErrInvalid
+		}
+	}
+	if m.administration != nil {
+		if err := authn.RequireScopeCatalogAdministration(ctx, m.administration, []string{scope}); err != nil {
+			return err
+		}
+	}
+	return nil
 }

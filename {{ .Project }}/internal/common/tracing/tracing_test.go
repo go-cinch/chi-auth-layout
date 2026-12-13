@@ -16,7 +16,8 @@ func TestTraceIDs(t *testing.T) {
 		t.Fatalf("empty IDs = %q, %q", traceID, spanID)
 	}
 	ctx, traceID, ok := ContextWithNewTraceID(context.Background())
-	if !ok || traceID == "" || TraceIDFromContext(ctx) != traceID || SpanIDFromContext(ctx) == "" {
+	gotTraceID, gotSpanID := IDsFromContext(ctx)
+	if !ok || traceID == "" || TraceIDFromContext(ctx) != traceID || gotTraceID != traceID || gotSpanID == "" {
 		t.Fatalf("generated trace context = %q, %v", traceID, ok)
 	}
 	if _, ok := SpanContextFromTraceID("invalid"); ok {

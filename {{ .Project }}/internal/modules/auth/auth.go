@@ -4,17 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
-	"time"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 	"{{ .Computed.module_name_final }}/internal/modules"
-	"{{ .Computed.module_name_final }}/internal/modules/action"
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -44,13 +43,11 @@ type LoginInput struct {
 }
 
 type LoginResult struct {
-	MFARequired            bool   `json:"-"`
-	MFATicket              string `json:"-"`
-	TOTPEnrollmentRequired bool   `json:"-"`
-	PasswordResetRequired  bool   `json:"-"`
-	AccessToken            string `json:"access_token"`
-	RefreshToken           string `json:"refresh_token"`
-	ExpiredAt              int64  `json:"expired_at"`
+	MFARequired  bool   `json:"-"`
+	MFATicket    string `json:"-"`
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+	ExpiredAt    int64  `json:"expired_at"`
 }
 
 type LoginVerificationResult struct {
@@ -75,6 +72,7 @@ type SelfMetadata struct {
 	EmailBindingSkipped   bool   `json:"email_binding_skipped"`
 	TOTPEnrollmentSkipped bool   `json:"totp_enrollment_skipped"`
 	PasswordResetSkipped  bool   `json:"password_reset_skipped"`
+	SecurityFrozenUntil   int64  `json:"security_frozen_until,omitempty"`
 }
 
 type TOTPInfo struct {
@@ -131,8 +129,14 @@ type CatalogSource interface {
 	Select([]string) localization.Catalog
 }
 
+type CatalogRefresher interface {
+	RefreshLocalization(context.Context) error
+	RefreshCoreCatalogIfStale(context.Context) error
+}
+
 type Module struct {
 	registrationEnabled        bool
+	msgBroadcastExpiryDays     int
 	uiPreferenceSource         UIPreferenceSource
 	timezoneSource             TimezoneSource
 	passwordResetOptional      bool
@@ -143,6 +147,7 @@ type Module struct {
 	httpPath                   string
 	defaultUserPermissions     DefaultUserPermissions
 	catalogSource              CatalogSource
+	catalogRefresher           CatalogRefresher
 	permissionRoutes           []modules.HTTPPermissionRoute
 	store                      *db.Store
 	authenticator              *authn.Manager
@@ -151,6 +156,18 @@ type Module struct {
 	captcha                    *PointCaptcha
 	sliderCaptcha              *SliderCaptcha
 	passwordGuard              *PasswordChangeGuard
+	emailChangeMu              sync.Mutex
+	emailChangeTickets         map[string]emailChangeTicket
+	emailChangeSessions        map[string]string
+	emailRecoveryRateMu        sync.Mutex
+	emailRecoveryRateWindows   map[string]emailRecoveryRateWindow
+	loginInFlightMu            sync.Mutex
+	loginLocks                 map[string]*keyedLock
+}
+
+type keyedLock struct {
+	ch   chan struct{}
+	refs int
 }
 
 func New(store *db.Store, authenticator *authn.Manager, credentials *Credentials, sessions *Sessions, captcha *PointCaptcha, sliderCaptcha *SliderCaptcha, passwordGuard *PasswordChangeGuard, catalog CatalogSource, defaults DefaultUserPermissions, verification *Verification, paths ...string) *Module {
@@ -167,8 +184,28 @@ func New(store *db.Store, authenticator *authn.Manager, credentials *Credentials
 	return &Module{httpPath: prefix, defaultUserPermissions: defaults, catalogSource: catalog, store: store, authenticator: authenticator, credentials: credentials, sessions: sessions, captcha: captcha, sliderCaptcha: sliderCaptcha, passwordGuard: passwordGuard, verification: verification}
 }
 
+func (m *Module) SetCatalogRefresher(refresher CatalogRefresher) {
+	m.catalogRefresher = refresher
+}
+
+const defaultMsgBroadcastExpiryDays = 90
+
+func (m *Module) SetMsgBroadcastExpiryDays(days int) {
+	if days < 1 {
+		days = defaultMsgBroadcastExpiryDays
+	}
+	m.msgBroadcastExpiryDays = days
+}
+
+func (m *Module) broadcastExpiryDays() int {
+	if m.msgBroadcastExpiryDays < 1 {
+		return defaultMsgBroadcastExpiryDays
+	}
+	return m.msgBroadcastExpiryDays
+}
+
 func (m *Module) loginCaptchaRequired(ctx context.Context, username string) (bool, error) {
-	username = strings.TrimSpace(username)
+	username = normalizeUsername(username)
 	if username == "" {
 		return false, ErrInvalid
 	}
@@ -179,19 +216,22 @@ func (m *Module) loginCaptchaRequired(ctx context.Context, username string) (boo
 	if err != nil {
 		return false, err
 	}
-	var wrong int64
-	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT wrong FROM t_user WHERE username = $1`, resolved).Scan(&wrong)
+	var userID, wrong, credentialVersion int64
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT u.id, s.password_fail_count, s.credential_version FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.username = $1`, resolved).Scan(&userID, &wrong, &credentialVersion)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("query login verification: %w", err)
 	}
-	return m.captcha.Required(wrong), nil
+	if m.captcha.Required(wrong) {
+		return true, nil
+	}
+	return m.passwordLoginBurstExceeded(ctx, userID, credentialVersion)
 }
 
-// LoginVerification is the legacy combined requirement/challenge operation.
-// New clients read /pub/status, then explicitly request POST /pub/captcha.
+// LoginVerification reports whether login CAPTCHA is required for the account
+// and issues an initial challenge when needed (used by POST /pub/captcha).
 func (m *Module) LoginVerification(ctx context.Context, username string) (*LoginVerificationResult, error) {
 	required, err := m.loginCaptchaRequired(ctx, username)
 	if err != nil {
@@ -199,7 +239,7 @@ func (m *Module) LoginVerification(ctx context.Context, username string) (*Login
 	}
 	result := &LoginVerificationResult{CaptchaRequired: required}
 	if required {
-		result.Captcha, err = m.captcha.NewChallenge(ctx, strings.TrimSpace(username))
+		result.Captcha, err = m.captcha.NewChallenge(ctx, normalizeUsername(username))
 		if err != nil {
 			return nil, fmt.Errorf("create login verification captcha: %w", err)
 		}
@@ -208,7 +248,7 @@ func (m *Module) LoginVerification(ctx context.Context, username string) (*Login
 }
 
 func (m *Module) VerifyLoginCaptcha(ctx context.Context, username, captchaID string, points []CaptchaPoint) (*PointCaptchaVerificationResult, error) {
-	username = strings.TrimSpace(username)
+	username = normalizeUsername(username)
 	if username == "" {
 		return nil, ErrInvalid
 	}
@@ -227,17 +267,21 @@ func (m *Module) VerifyLoginCaptcha(ctx context.Context, username, captchaID str
 }
 
 func (m *Module) Login(ctx context.Context, input LoginInput) (*LoginResult, error) {
-	input.Username = strings.TrimSpace(input.Username)
+	input.Username = normalizeUsername(input.Username)
 	if input.Method == "email_code" {
 		return m.loginEmail(ctx, input)
 	}
 	if input.Method != "" && input.Method != "password" {
 		return nil, ErrInvalid
 	}
-	input.Username = strings.TrimSpace(input.Username)
 	if input.Username == "" || strings.TrimSpace(input.Password) == "" {
 		return nil, ErrInvalid
 	}
+	unlockLogin, err := m.lockPasswordLogin(ctx, input.Username)
+	if err != nil {
+		return nil, err
+	}
+	defer unlockLogin()
 	user, err := m.loginUser(ctx, input.Username)
 	if err != nil {
 		return nil, err
@@ -258,7 +302,7 @@ func (m *Module) Login(ctx context.Context, input LoginInput) (*LoginResult, err
 	if user.status != userStatusActive {
 		return nil, ErrLoginFailed
 	}
-	if m.captcha.Required(user.wrong) {
+	if m.captcha.Required(user.wrong) || strings.TrimSpace(input.CaptchaID) != "" {
 		verified, err := m.captcha.Verify(ctx, input.Username, input.CaptchaID, input.CaptchaPoints)
 		if err != nil {
 			return nil, err
@@ -273,6 +317,13 @@ func (m *Module) Login(ctx context.Context, input LoginInput) (*LoginResult, err
 		if err := m.sliderCaptcha.ConsumeProof(ctx, sliderCaptchaPurposeLogin, input.Username, input.SliderProof); err != nil {
 			return nil, err
 		}
+		allowed, err := m.reservePasswordLoginBurst(ctx, user.identity.UserID, user.identity.CredentialVersion)
+		if err != nil {
+			return nil, err
+		}
+		if !allowed {
+			return nil, &loginFailure{cause: ErrPointCaptchaRequired, captchaRequired: true}
+		}
 	}
 	if !VerifyPassword(user.passwordHash, input.Password) {
 		wrong, err := m.recordWrongPassword(ctx, user.identity.UserID)
@@ -281,7 +332,75 @@ func (m *Module) Login(ctx context.Context, input LoginInput) (*LoginResult, err
 		}
 		return nil, &loginFailure{cause: ErrLoginFailed, captchaRequired: m.captcha.Required(wrong)}
 	}
+	m.resetPasswordLoginBurst(ctx, user.identity.UserID, user.identity.CredentialVersion)
 	return m.completeFirstFactorLogin(ctx, user.identity, input.RememberMe, authn.Password)
+}
+
+func (m *Module) lockPasswordLogin(ctx context.Context, username string) (func(), error) {
+	m.loginInFlightMu.Lock()
+	if m.loginLocks == nil {
+		m.loginLocks = make(map[string]*keyedLock)
+	}
+	entry := m.loginLocks[username]
+	if entry == nil {
+		entry = &keyedLock{ch: make(chan struct{}, 1)}
+		m.loginLocks[username] = entry
+	}
+	entry.refs++
+	m.loginInFlightMu.Unlock()
+
+	select {
+	case entry.ch <- struct{}{}:
+		released := false
+		return func() {
+			m.loginInFlightMu.Lock()
+			if !released {
+				released = true
+				<-entry.ch
+				entry.refs--
+				if entry.refs == 0 {
+					delete(m.loginLocks, username)
+				}
+			}
+			m.loginInFlightMu.Unlock()
+		}, nil
+	case <-ctx.Done():
+		m.loginInFlightMu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(m.loginLocks, username)
+		}
+		m.loginInFlightMu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func passwordLoginBurstKey(userID, credentialVersion int64) string {
+	return "login-burst:" + strconv.FormatInt(userID, 10) + ":" + strconv.FormatInt(credentialVersion, 10)
+}
+
+func (m *Module) passwordLoginBurstExceeded(ctx context.Context, userID, credentialVersion int64) (bool, error) {
+	if m.verification != nil && m.verification.state != nil && m.captcha != nil && m.captcha.threshold > 0 {
+		count, err := m.verification.state.Attempts(ctx, passwordLoginBurstKey(userID, credentialVersion))
+		if err != nil {
+			return false, err
+		}
+		return count >= m.captcha.threshold, nil
+	}
+	return false, nil
+}
+
+func (m *Module) reservePasswordLoginBurst(ctx context.Context, userID, credentialVersion int64) (bool, error) {
+	if m.verification != nil && m.verification.state != nil && m.captcha != nil && m.captcha.threshold > 0 {
+		return m.verification.state.Attempt(ctx, passwordLoginBurstKey(userID, credentialVersion), m.captcha.ttl, m.captcha.threshold)
+	}
+	return true, nil
+}
+
+func (m *Module) resetPasswordLoginBurst(ctx context.Context, userID, credentialVersion int64) {
+	if m.verification != nil && m.verification.state != nil {
+		_ = m.verification.state.ResetAttempts(ctx, passwordLoginBurstKey(userID, credentialVersion))
+	}
 }
 
 func (m *Module) completeFirstFactorLogin(ctx context.Context, identity authn.Identity, rememberMe bool, primary authn.Method) (*LoginResult, error) {
@@ -306,15 +425,25 @@ func (m *Module) finishLogin(ctx context.Context, identity authn.Identity, remem
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now().UnixMilli()
 	var loginCount int64
-	query := `UPDATE t_user SET last_logged_in_at = CASE WHEN login_count > 0 THEN $1 ELSE last_logged_in_at END, login_count = CASE WHEN login_count > 0 THEN login_count + 1 ELSE 0 END, wrong = 0, updated_at = $1 WHERE id = $2 AND credential_version = $3 AND status = $4`
+	emailFilter := ""
 	// An email login may be waiting for MFA while the owner unlinks the address.
 	if identity.Methods.Primary == authn.EmailCode {
-		query += " AND email IS NOT NULL AND email_verified_at IS NOT NULL"
+		emailFilter = " AND u.email IS NOT NULL AND u.email_verified_at IS NOT NULL"
 	}
-	query += " RETURNING login_count"
-	err = m.store.SQL(ctx).QueryRow(ctx, query, now, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&loginCount)
+	query := `WITH updated_user AS (
+		UPDATE t_user AS u
+		SET last_logged_in_at = CASE WHEN s.login_count > 0 THEN ` + db.NowMSExpr + ` ELSE u.last_logged_in_at END, updated_at = ` + db.NowMSExpr + `
+		FROM t_user_security AS s
+		WHERE u.id = $1 AND s.user_id = u.id AND s.credential_version = $2 AND u.status = $3` + emailFilter + `
+		RETURNING u.id
+	)
+	UPDATE t_user_security AS s
+	SET login_count = CASE WHEN s.login_count > 0 THEN s.login_count + 1 ELSE 0 END, password_fail_count = 0, updated_at = ` + db.NowMSExpr + `
+	FROM updated_user AS u
+	WHERE s.user_id = u.id
+	RETURNING s.login_count`
+	err = m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&loginCount)
 	if err != nil {
 		_ = m.sessions.Revoke(context.WithoutCancel(ctx), sessionID)
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -322,9 +451,8 @@ func (m *Module) finishLogin(ctx context.Context, identity authn.Identity, remem
 		}
 		return nil, fmt.Errorf("update user login: %w", err)
 	}
+	m.resetPasswordLoginBurst(ctx, identity.UserID, identity.CredentialVersion)
 	auditctx.Identity(ctx, identity.UserID, identity.Username)
-	result.PasswordResetRequired = loginCount == 0
-	result.TOTPEnrollmentRequired = enrollmentRequired
 	if enrollmentRequired && identity.Methods.Primary == authn.Password {
 		if err := m.grantTOTPEnrollment(ctx, identity, sessionID); err != nil {
 			_ = m.sessions.Revoke(context.WithoutCancel(ctx), sessionID)
@@ -352,10 +480,6 @@ func (m *Module) Refresh(ctx context.Context, refreshToken string) (*LoginResult
 		}
 		return nil, err
 	}
-	required, err := m.totpEnrollmentRequired(ctx, identity)
-	if err != nil {
-		return nil, err
-	}
 	// Prepare the access token before committing the rotation. If signing fails,
 	// the caller can still use its existing access and refresh credentials.
 	token, expiredAt, err := m.authenticator.Issue(identity)
@@ -369,7 +493,7 @@ func (m *Module) Refresh(ctx context.Context, refreshToken string) (*LoginResult
 	if err != nil {
 		return nil, fmt.Errorf("renew login session: %w", err)
 	}
-	return &LoginResult{AccessToken: token, RefreshToken: refresh.RefreshToken, ExpiredAt: expiredAt.UnixMilli(), PasswordResetRequired: identity.PasswordResetRequired, TOTPEnrollmentRequired: required}, nil
+	return &LoginResult{AccessToken: token, RefreshToken: refresh.RefreshToken, ExpiredAt: expiredAt.UnixMilli()}, nil
 }
 
 func (m *Module) refreshIdentity(ctx context.Context, identity authn.Identity) (authn.Identity, error) {
@@ -383,11 +507,20 @@ func (m *Module) refreshIdentity(ctx context.Context, identity authn.Identity) (
 			return authn.Identity{}, unlockErr
 		}
 		if unlocked {
-			return current, nil
+			status = userStatusActive
 		}
 	}
 	if status != userStatusActive {
 		return authn.Identity{}, ErrUnauthorized
+	}
+	if m.totpEnabled() && current.Methods.SecondFactor != authn.TOTP {
+		bound, err := m.verification.hasTOTP(ctx, current.UserID)
+		if err != nil {
+			return authn.Identity{}, err
+		}
+		if bound {
+			return authn.Identity{}, ErrUnauthorized
+		}
 	}
 	return current, nil
 }
@@ -397,7 +530,7 @@ func (m *Module) loginUser(ctx context.Context, username string) (*loginUser, er
 	if resolveErr != nil {
 		return nil, resolveErr
 	}
-	const query = `SELECT id, username, code, password, status, wrong, credential_version FROM t_user WHERE username = $1`
+	const query = `SELECT u.id, u.username, u.code, s.password_hash, u.status, s.password_fail_count, s.credential_version FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.username = $1`
 	var user loginUser
 	err := m.store.SQL(ctx).QueryRow(ctx, query, username).Scan(
 		&user.identity.UserID,
@@ -418,9 +551,8 @@ func (m *Module) loginUser(ctx context.Context, username string) (*loginUser, er
 }
 
 func (m *Module) unlockExpiredUser(ctx context.Context, userID int64) (bool, error) {
-	now := time.Now().UnixMilli()
-	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET status = $1, metadata = metadata - 'lock_expired_at', updated_at = $2 WHERE id = $3 AND status = $4 AND metadata ? 'lock_expired_at' AND metadata ->> 'lock_expired_at' ~ '^[0-9]+$' AND (metadata ->> 'lock_expired_at')::numeric > 0 AND (metadata ->> 'lock_expired_at')::numeric <= $5`,
-		userStatusActive, now, userID, userStatusLocked, now)
+	result, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET status = $1, lock_expired_at = NULL, updated_at = `+db.NowMSExpr+` WHERE id = $2 AND status = $3 AND lock_expired_at BETWEEN 1 AND `+db.NowMSExpr,
+		userStatusActive, userID, userStatusLocked)
 	if err != nil {
 		return false, fmt.Errorf("unlock expired user: %w", err)
 	}
@@ -429,58 +561,12 @@ func (m *Module) unlockExpiredUser(ctx context.Context, userID int64) (bool, err
 }
 
 func (m *Module) recordWrongPassword(ctx context.Context, userID int64) (int64, error) {
-	const query = `UPDATE t_user SET wrong = wrong + 1, updated_at = $1 WHERE id = $2 RETURNING wrong`
+	const query = `UPDATE t_user_security SET password_fail_count = LEAST(password_fail_count + 1, 32767), updated_at = ` + db.NowMSExpr + ` WHERE user_id = $1 RETURNING password_fail_count`
 	var wrong int64
-	if err := m.store.SQL(ctx).QueryRow(ctx, query, time.Now().UnixMilli(), userID).Scan(&wrong); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query, userID).Scan(&wrong); err != nil {
 		return 0, fmt.Errorf("record wrong password: %w", err)
 	}
 	return wrong, nil
-}
-
-func (m *Module) Info(ctx context.Context, scopes ...string) (*UserInfo, error) {
-	scope := ""
-	if len(scopes) > 0 {
-		scope = strings.TrimSpace(scopes[0])
-	}
-	if scope == "" {
-		return nil, ErrInfoScopeRequired
-	}
-	if !action.ValidScope(scope) {
-		return nil, ErrInfoScopeInvalid
-	}
-	identity, ok := authn.FromContext(ctx)
-	if !ok {
-		return nil, ErrUnauthorized
-	}
-	const query = `SELECT u.id, u.username, u.code, r.id, r.name, r.word
-		FROM t_user AS u
-		LEFT JOIN t_role AS r ON r.id = u.role_id
-		WHERE u.id = $1 AND u.code = $2`
-	var value UserInfo
-	var roleID pgtype.Int8
-	var roleName, roleWord pgtype.Text
-	err := m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.Code).Scan(
-		&value.ID, &value.Username, &value.Code, &roleID, &roleName, &roleWord,
-	)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return nil, ErrUnauthorized
-	}
-	if err != nil {
-		return nil, fmt.Errorf("query current user: %w", err)
-	}
-	if roleID.Valid {
-		value.Role = &UserRole{ID: roleID.Int64, Name: roleName.String, Word: roleWord.String}
-	}
-	permission, err := m.userInfoPermission(ctx, value.ID, scope)
-	if err != nil {
-		return nil, err
-	}
-	value.Scope = scope
-	value.Permission = permission
-	if err := m.populateEmailInfo(ctx, &value); err != nil {
-		return nil, err
-	}
-	return &value, nil
 }
 
 func (m *Module) Logout(ctx context.Context, refreshToken string) error {

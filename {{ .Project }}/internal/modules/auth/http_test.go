@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/idempotency"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/server"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 	actionmodule "{{ .Computed.module_name_final }}/internal/modules/action"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 	rolemodule "{{ .Computed.module_name_final }}/internal/modules/role"
@@ -21,9 +21,9 @@ import (
 
 type authHTTPRequester func(method, target, body, token string, want int) *httptest.ResponseRecorder
 
-func newAuthHTTPTest(t *testing.T) (*Module, *authn.Manager, pgxmock.PgxPoolIface, http.Handler, authHTTPRequester) {
+func newAuthHTTPTest(t *testing.T) (*Module, *authn.Manager, *db.Store, http.Handler, authHTTPRequester) {
 	t.Helper()
-	m, authenticator, mock := newAuthTestModule(t)
+	m, authenticator, store := newAuthTestModule(t)
 	handler, err := server.NewRouter(&config.Config{}, authenticator, nil, m)
 	if err != nil {
 		t.Fatal(err)
@@ -41,7 +41,7 @@ func newAuthHTTPTest(t *testing.T) (*Module, *authn.Manager, pgxmock.PgxPoolIfac
 		}
 		return recorder
 	}
-	return m, authenticator, mock, handler, request
+	return m, authenticator, store, handler, request
 }
 
 func issueTestAccessToken(t *testing.T, m *Module, authenticator *authn.Manager) string {
@@ -60,9 +60,9 @@ func issueTestAccessToken(t *testing.T, m *Module, authenticator *authn.Manager)
 }
 
 func TestPermissionTargetFromRequest(t *testing.T) {
+	t.Parallel()
 	request := httptest.NewRequest("GET", "/permission", nil)
 	request.Header.Set(permissionHeaderMethod, " patch ")
-	request.Header.Set(permissionHeaderURI, "/gateway/user/7?verbose=true")
 	request.Header.Set(permissionHeaderPath, " /user/7?verbose=true ")
 	request.Header.Set(permissionHeaderResource, "auth.v1.Auth/Info")
 	want := PermissionTarget{Method: "PATCH", Path: "/user/7", Resource: "/auth.v1.Auth/Info"}
@@ -70,12 +70,14 @@ func TestPermissionTargetFromRequest(t *testing.T) {
 		t.Fatalf("target = %#v, want %#v", target, want)
 	}
 	request.Header.Del(permissionHeaderPath)
-	if target := PermissionTargetFromRequest(request); target.Path != "/gateway/user/7" {
-		t.Fatalf("fallback target = %#v", target)
+	request.Header.Set("X-Original-URI", "/gateway/user/7?verbose=true")
+	if target := PermissionTargetFromRequest(request); target.Path != "" {
+		t.Fatalf("legacy X-Original-URI should be ignored, got %#v", target)
 	}
 }
 
 func TestGatewayAnonymousTargets(t *testing.T) {
+	t.Parallel()
 	m, authenticator, _ := newAuthTestModule(t)
 	for _, enabled := range []bool{false, true} {
 		cfg := &config.Config{}
@@ -90,12 +92,16 @@ func TestGatewayAnonymousTargets(t *testing.T) {
 		}{
 			{"/permission", "GET", "/order/pub/item?x=1", 200},
 			{"/permission", "GET", "/order/pub", 200},
-			{"/permission", "HEAD", "/order/1", 200},
+			{"/permission", "HEAD", "/order/1", 401},
 			{"/permission", "OPTIONS", "/order/1", 200},
+			{"/permission", "DELETE", "/order/pub/item", 401},
 			{"/permission", "GET", "/order/1", 401},
 			{"/permission", "GET", "/order/public", 401},
 			{"/permission", "GET", "/order/pub/../private", 401},
 			{"/permission", "GET", "/order/pub/%2e%2e/private", 401},
+			{"/permission", "GET", "/order/pub%2fprivate", 401},
+			{"/permission", "GET", "/order/pub;x=1", 401},
+			{"/permission", "GET", "/a/b/c/pub/item", 401},
 			{"/permission", "GET", "/bad%zz/pub/item", 401},
 			{"/permission", "HEAD", "", 401},
 			{"/permission", "OPTIONS", "//host/path", 401},
@@ -119,17 +125,20 @@ func TestGatewayAnonymousTargets(t *testing.T) {
 }
 
 func TestAuthHTTPOptionsGuardsAndPermission(t *testing.T) {
-	m, authenticator, mock, handler, request := newAuthHTTPTest(t)
+	t.Parallel()
+	m, authenticator, store, handler, request := newAuthHTTPTest(t)
 	localizer := m.catalogSource.(*localization.Module)
+	installAuthCatalog(t, localizer)
 	if m.Name() != "" {
 		t.Fatal(m.Name())
 	}
 
 	m.SetRegistrationEnabled(true)
+	m.SetMsgBroadcastExpiryDays(45)
 	options := request(http.MethodGet, "/pub/opt", "", "", http.StatusOK)
 	var properties SystemProperties
-	if err := json.Unmarshal(options.Body.Bytes(), &properties); err != nil || !properties.RegistrationEnabled {
-		t.Fatalf("registration missing from public options: %s", options.Body.String())
+	if err := json.Unmarshal(options.Body.Bytes(), &properties); err != nil || !properties.RegistrationEnabled || properties.MsgBroadcastExpiryDays != 45 {
+		t.Fatalf("public options mismatch: %s", options.Body.String())
 	}
 
 	request(http.MethodGet, "/info", "", "", http.StatusUnauthorized)
@@ -153,9 +162,8 @@ func TestAuthHTTPOptionsGuardsAndPermission(t *testing.T) {
 		}
 		return recorder
 	}
-	mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(
-		permissionRows().AddRow("admin:read:system:info", permissionConfig(localizer, "GET", "/info")),
-	)
+	clearUserPermissions(t, store, 3)
+	grantCustomAction(t, store, 3, "TSTINFO1", "admin:read:system:info", permissionConfig(localizer, "GET", "/info"))
 	permissionRecorder := permissionRequest(http.MethodGet, "/info", http.StatusOK)
 	if code := permissionRecorder.Header().Get(permissionResponseCode); code != "EXP78RGH" {
 		t.Fatalf("permission code = %q", code)
@@ -163,25 +171,28 @@ func TestAuthHTTPOptionsGuardsAndPermission(t *testing.T) {
 	if value := permissionRecorder.Header().Get("X-Username"); value != "" {
 		t.Fatalf("permission response exposed username: %q", value)
 	}
-	mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(
-		permissionRows().AddRow("admin:read:system:info", permissionConfig(localizer, "GET", "/info")),
-	)
 	permissionRequest(http.MethodGet, "/missing", http.StatusForbidden)
 	request(http.MethodGet, "/codes", "", token, http.StatusNotFound)
 }
 
 func TestConfiguredAuthHTTPPath(t *testing.T) {
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
+	installAuthCatalog(t, m.catalogSource.(*localization.Module))
+	raw, err := json.Marshal(m.catalogSource.Current())
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := localization.New(AuthHTTPPaths("")).CanonicalCatalog(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clearUserPermissions(t, store, 3)
+	grantCustomAction(t, store, 3, "TSTPROF1", "admin:update:account:profile", `{"bindings":[{"resource_key":"admin:account:profile","operation":"update","feature_keys":["admin:account:profile:modify"]}]}`)
+	token := issueTestAccessToken(t, m, manager)
+
 	for _, prefix := range []string{"", "/auth", "/identity/v2"} {
 		t.Run(prefix, func(t *testing.T) {
-			m, manager, mock := newAuthTestModule(t)
-			raw, err := json.Marshal(m.catalogSource.Current())
-			if err != nil {
-				t.Fatal(err)
-			}
-			canonical, err := localization.New(AuthHTTPPaths("")).CanonicalCatalog(raw)
-			if err != nil {
-				t.Fatal(err)
-			}
 			catalog := localization.New(AuthHTTPPaths(prefix))
 			if err := catalog.Install(canonical); err != nil {
 				t.Fatal(err)
@@ -220,8 +231,6 @@ func TestConfiguredAuthHTTPPath(t *testing.T) {
 			} else {
 				request("GET", "/info", "", "", 404)
 			}
-			token := issueTestAccessToken(t, m, manager)
-			mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(permissionRows().AddRow("admin:update:account:profile", `{"bindings":[{"resource_key":"admin:account:profile","operation":"update","feature_keys":["admin:account:profile:modify"]}],"ui":[],"endpoints":[]}`))
 			request("POST", prefix+"/challenge", `{"purpose":"password_change"}`, token, 200)
 			r := httptest.NewRequest("GET", prefix+"/permission", nil)
 			r.Header.Set(permissionHeaderMethod, "GET")
@@ -236,8 +245,9 @@ func TestConfiguredAuthHTTPPath(t *testing.T) {
 }
 
 func TestAuthHTTPPathMappingsCoverRegisteredRoutes(t *testing.T) {
+	t.Parallel()
+	m, manager, _ := newAuthTestModule(t)
 	for _, prefix := range []string{"", "/auth", "/identity/v2"} {
-		m, manager, _ := newAuthTestModule(t)
 		m.httpPath = prefix
 		if _, err := server.NewRouter(&config.Config{}, manager, nil, m); err != nil {
 			t.Fatal(err)

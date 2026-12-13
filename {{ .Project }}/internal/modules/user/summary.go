@@ -21,24 +21,28 @@ func (m *Module) Summary(ctx context.Context, input SummaryInput) (*report.Manag
 	if err := input.Fields.Validate("total", "counts", "trend"); err != nil {
 		return nil, ErrInvalid
 	}
-	now := time.Now()
-	buckets, err := creationBuckets(input, now)
+	days, location, err := summaryWindow(input)
 	if err != nil {
 		return nil, err
 	}
-	starts := make([]int64, len(buckets))
-	for i, bucket := range buckets {
-		starts[i] = bucket.From
-	}
-	// Public day bounds remain complete for drilldown. Aggregates separately
-	// exclude future instants while sharing the same captured request time.
-	cutoff := min(buckets[len(buckets)-1].To, now.UnixMilli()+1)
 	value := report.New("pending", "active", "locked", "recent_logged_in_users")
 	value.Fields = input.Fields
 	if !input.Fields.Has("counts") && !input.Fields.Has("trend") {
 		err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_user").Scan(&value.Total)
 		return value, err
 	}
+	nowMS, err := m.store.NowMS(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("read database clock: %w", err)
+	}
+	buckets := buildCreationBuckets(days, location, time.UnixMilli(nowMS))
+	starts := make([]int64, len(buckets))
+	for i, bucket := range buckets {
+		starts[i] = bucket.From
+	}
+	// Public day bounds remain complete for drilldown. Aggregates separately
+	// exclude future instants while sharing the same database clock instant.
+	cutoff := min(buckets[len(buckets)-1].To, nowMS+1)
 	var pending, active, locked, recentLoggedInUsers int64
 	var countsJSON, loginCountsJSON []byte
 	projection := report.Projection{Fields: input.Fields}
@@ -49,7 +53,7 @@ func (m *Module) Summary(ctx context.Context, input SummaryInput) (*report.Manag
 	projection.Add("counts", "COUNT(*) FILTER (WHERE last_logged_in_at > 0 AND last_logged_in_at >= ($2::bigint[])[1] AND last_logged_in_at < $3)", &recentLoggedInUsers)
 	projection.Add("trend", "COALESCE((SELECT json_agg(COALESCE(c.count, 0) ORDER BY b.bucket) FROM buckets b LEFT JOIN bucket_counts c ON c.bucket = b.bucket), '[]'::json)", &countsJSON)
 	projection.Add("trend", "COALESCE((SELECT json_agg(COALESCE(l.count, 0) ORDER BY b.bucket) FROM buckets b LEFT JOIN login_counts l ON l.bucket = b.bucket), '[]'::json)", &loginCountsJSON)
-	prefix := `WITH effective AS (SELECT CASE WHEN ` + expiredLockSQL("$1") + ` THEN 1 ELSE status END AS status, created_at, last_logged_in_at FROM t_user)`
+	prefix := `WITH effective AS (SELECT CASE WHEN ` + expiredLockSQL("$1") + ` THEN 1 ELSE u.status END AS status, u.created_at, u.last_logged_in_at FROM t_user AS u)`
 	if input.Fields.Has("trend") {
 		prefix += `,
  bucket_counts AS (SELECT width_bucket(created_at, $2::bigint[]) AS bucket, COUNT(*) AS count FROM effective
@@ -63,7 +67,7 @@ func (m *Module) Summary(ctx context.Context, input SummaryInput) (*report.Manag
 		from = ""
 	}
 	query := prefix + " " + projection.SQL(from)
-	if err := m.store.SQL(ctx).QueryRow(ctx, query, now.UnixMilli(), starts, cutoff).Scan(projection.Targets...); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, query, nowMS, starts, cutoff).Scan(projection.Targets...); err != nil {
 		return nil, fmt.Errorf("summarize users: %w", err)
 	}
 	value.Counts["pending"], value.Counts["active"], value.Counts["locked"] = pending, active, locked
@@ -92,32 +96,38 @@ func (m *Module) Summary(ctx context.Context, input SummaryInput) (*report.Manag
 	return value, nil
 }
 
-func creationBuckets(input SummaryInput, now time.Time) ([]report.ManagementPoint, error) {
-	if input.Days == 0 {
-		input.Days = 14
+func summaryWindow(input SummaryInput) (int, *time.Location, error) {
+	days := input.Days
+	if days == 0 {
+		days = 14
 	}
-	if input.Days != 14 && input.Days != 30 {
-		return nil, ErrInvalid
+	if days != 14 && days != 30 {
+		return 0, nil, ErrInvalid
 	}
-	if input.TimeZone == "" {
-		input.TimeZone = "UTC"
+	zone := input.TimeZone
+	if zone == "" {
+		zone = "UTC"
 	}
-	location, err := time.LoadLocation(input.TimeZone)
-	if err != nil || input.TimeZone == "Local" {
-		return nil, ErrInvalid
+	location, err := time.LoadLocation(zone)
+	if err != nil || zone == "Local" {
+		return 0, nil, ErrInvalid
 	}
+	return days, location, nil
+}
+
+func buildCreationBuckets(days int, location *time.Location, now time.Time) []report.ManagementPoint {
 	local := now.In(location)
 	// Advance nominal calendar dates independently of location transitions. Some
 	// zones skip midnight; adding 24 hours or AddDate on a normalized midnight
 	// would shift all later buckets away from their actual calendar boundaries.
-	date := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1-input.Days)
-	result := make([]report.ManagementPoint, 0, input.Days)
-	for i := 0; i < input.Days; i++ {
+	date := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, time.UTC).AddDate(0, 0, 1-days)
+	result := make([]report.ManagementPoint, 0, days)
+	for i := 0; i < days; i++ {
 		next := date.AddDate(0, 0, 1)
 		result = append(result, report.ManagementPoint{Date: date.Format("2006-01-02"), From: calendarStart(date, location), To: calendarStart(next, location)})
 		date = next
 	}
-	return result, nil
+	return result
 }
 
 // calendarStart finds the first instant of a local date, including a skipped

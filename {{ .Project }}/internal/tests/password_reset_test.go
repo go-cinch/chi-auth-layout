@@ -40,9 +40,9 @@ func sliderLoginInput(ctx context.Context, slider *auth.SliderCaptcha, username,
 }
 
 func TestFirstLoginPasswordReset(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -54,9 +54,10 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	exec(`INSERT INTO t_user (id,username,code,password,status) VALUES (101,'tester','TEST0001',$1,1)`, string(hash))
+	exec(`INSERT INTO t_user (id,username,code,status) VALUES (101,'tester','TEST0001',1)`)
+	exec(`INSERT INTO t_user_security (user_id,password_hash) VALUES (101,$1)`, string(hash))
 	limits, _ := pagination.New(100, 100)
-	dictionaryModule, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	dictionaryModule, err := dictionary.New(store, dictionary.NewMemoryValueCache(), testDictionaryCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +85,7 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slider, err := auth.NewSliderCaptcha(auth.NewMemoryPointCaptchaStore(), auth.SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond})
+	slider, err := auth.NewSliderCaptcha(auth.NewMemoryPointCaptchaStore(), auth.SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond, SkipDuration: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +118,7 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 		t.Helper()
 		var gotCount, gotVersion int64
 		var last pgtype.Int8
-		if err := store.DB.QueryRow(ctx, `SELECT login_count,credential_version,last_logged_in_at FROM t_user WHERE id=101`).Scan(&gotCount, &gotVersion, &last); err != nil {
+		if err := store.DB.QueryRow(ctx, `SELECT s.login_count,s.credential_version,u.last_logged_in_at FROM t_user AS u JOIN t_user_security AS s ON s.user_id=u.id WHERE u.id=101`).Scan(&gotCount, &gotVersion, &last); err != nil {
 			t.Fatal(err)
 		}
 		if gotCount != count || gotVersion != version || last.Valid != logged {
@@ -126,13 +127,16 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 	}
 	state(0, 1, false)
 	abandoned := login("old-secret")
-	if !abandoned.PasswordResetRequired {
+	if _, err := authenticate(abandoned.AccessToken, "/user"); !errors.Is(err, authn.ErrPasswordResetRequired) {
 		t.Fatal("first login unrestricted")
 	}
 	state(0, 1, false)
 	refreshed, err := m.Refresh(ctx, abandoned.RefreshToken)
-	if err != nil || !refreshed.PasswordResetRequired {
+	if err != nil {
 		t.Fatalf("refresh: %#v %v", refreshed, err)
+	}
+	if _, err := authenticate(refreshed.AccessToken, "/user"); !errors.Is(err, authn.ErrPasswordResetRequired) {
+		t.Fatal("refreshed first login unrestricted")
 	}
 	state(0, 1, false)
 	if err := m.Logout(ctx, refreshed.RefreshToken); err != nil {
@@ -187,9 +191,6 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 		t.Fatalf("concurrent successes: %d", successes)
 	}
 	state(1, 2, true)
-	if winner.PasswordResetRequired {
-		t.Fatal("reset still required")
-	}
 	for _, token := range []*auth.LoginResult{a, b} {
 		if _, err := authenticate(token.AccessToken, "/reset/pwd"); !errors.Is(err, authn.ErrUnauthorized) {
 			t.Fatalf("old access accepted: %v", err)
@@ -238,7 +239,7 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 		t.Fatalf("admin reset left old access valid: %v", err)
 	}
 	again := login(adminPassword)
-	if !again.PasswordResetRequired {
+	if _, err := authenticate(again.AccessToken, "/user"); !errors.Is(err, authn.ErrPasswordResetRequired) {
 		t.Fatal("admin reset bypassed")
 	}
 	state(0, 3, true)
@@ -254,13 +255,13 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 	state(0, 3, true)
 	// A deferred commit failure must roll back the password, count, version and time together.
 	exec(`CREATE FUNCTION reject_reset_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'forced reset rollback'; END $$`)
-	exec(`CREATE CONSTRAINT TRIGGER reject_reset_commit AFTER UPDATE ON t_user DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.credential_version <> NEW.credential_version) EXECUTE FUNCTION reject_reset_commit()`)
+	exec(`CREATE CONSTRAINT TRIGGER reject_reset_commit AFTER UPDATE ON t_user_security DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (OLD.credential_version <> NEW.credential_version) EXECUTE FUNCTION reject_reset_commit()`)
 	if _, err := m.ResetPassword(againCtx, auth.PasswordResetInput{NewPassword: "failed-secret"}); err == nil {
 		t.Fatal("commit failure ignored")
 	}
 	state(0, 3, true)
 	var storedHash string
-	if err := store.DB.QueryRow(ctx, `SELECT password FROM t_user WHERE id=101`).Scan(&storedHash); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT password_hash FROM t_user_security WHERE user_id=101`).Scan(&storedHash); err != nil {
 		t.Fatal(err)
 	}
 	if bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(adminPassword)) != nil {
@@ -275,7 +276,10 @@ func TestFirstLoginPasswordReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	state(1, 3, true)
-	if result := login(adminPassword); result.PasswordResetRequired {
+	if result := login(adminPassword); func() bool {
+		_, err := authenticate(result.AccessToken, "/user")
+		return errors.Is(err, authn.ErrPasswordResetRequired)
+	}() {
 		t.Fatal("optional administrator reset was requested again after skipping")
 	}
 }

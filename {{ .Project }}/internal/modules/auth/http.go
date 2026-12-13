@@ -32,7 +32,6 @@ func (*Module) PermissionEndpoint() string { return "/permission" }
 
 const (
 	permissionHeaderMethod   = "X-Original-Method"
-	permissionHeaderURI      = "X-Original-URI"
 	permissionHeaderPath     = "X-Permission-URI"
 	permissionHeaderResource = "X-Original-Resource"
 	permissionResponseCode   = "X-Code"
@@ -43,9 +42,10 @@ type SystemProperties struct {
 	RegistrationEnabled bool                                `json:"registration_enabled"`
 	UIPreferences       map[string]dictionary.UIPreferences `json:"ui_preferences,omitempty"`
 	DefaultLocale       string                              `json:"default_locale"`
-	Locales             []localization.Language             `json:"locales"`
-	EmailEnabled        bool                                `json:"email_enabled"`
-	TOTPEnabled         bool                                `json:"totp_enabled"`
+	Locales                []localization.Language             `json:"locales"`
+	EmailEnabled           bool                                `json:"email_enabled"`
+	TOTPEnabled            bool                                `json:"totp_enabled"`
+	MsgBroadcastExpiryDays int                                 `json:"msg_broadcast_expiry_days"`
 }
 
 func (m *Module) systemProperties(w http.ResponseWriter, r *http.Request) {
@@ -77,11 +77,13 @@ func (m *Module) systemProperties(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	server.WriteOK(w, SystemProperties{
-		RegistrationEnabled: m.registrationEnabled,
-		UIPreferences:       ui,
-		DefaultLocale:       catalog.DefaultLocale, Locales: locales,
-		EmailEnabled: m.emailCodes != nil && m.emailCodes.sender.Ready(),
-		TOTPEnabled:  m.totpEnabled(),
+		RegistrationEnabled:    m.registrationEnabled,
+		UIPreferences:          ui,
+		DefaultLocale:          catalog.DefaultLocale,
+		Locales:                locales,
+		EmailEnabled:           m.emailCodes != nil && m.emailCodes.sender.Ready(),
+		TOTPEnabled:            m.totpEnabled(),
+		MsgBroadcastExpiryDays: m.broadcastExpiryDays(),
 	})
 }
 
@@ -96,13 +98,9 @@ func (m *Module) timezoneOptions(w http.ResponseWriter, r *http.Request) {
 }
 
 func PermissionTargetFromRequest(r *http.Request) PermissionTarget {
-	requestPath := strings.TrimSpace(r.Header.Get(permissionHeaderPath))
-	if requestPath == "" {
-		requestPath = strings.TrimSpace(r.Header.Get(permissionHeaderURI))
-	}
 	return normalizePermissionTarget(PermissionTarget{
 		Method:   r.Header.Get(permissionHeaderMethod),
-		Path:     requestPath,
+		Path:     strings.TrimSpace(r.Header.Get(permissionHeaderPath)),
 		Resource: r.Header.Get(permissionHeaderResource),
 	})
 }
@@ -115,13 +113,43 @@ func (m *Module) AllowAnonymousHTTP(r *http.Request) bool {
 	if target.Resource != "" || target.Method == "" || !strings.HasPrefix(target.Path, "/") || strings.HasPrefix(target.Path, "//") {
 		return false
 	}
+	lowerRaw := strings.ToLower(target.Path)
+	if strings.ContainsAny(target.Path, "\\;") || strings.Contains(lowerRaw, "%2f") || strings.Contains(lowerRaw, "%5c") {
+		return false
+	}
 	parsed, err := url.ParseRequestURI(target.Path)
 	if err != nil {
 		return false
 	}
 	requestPath := path.Clean(parsed.Path)
-	return target.Method == http.MethodHead || target.Method == http.MethodOptions ||
-		strings.Contains(requestPath, "/pub/") || strings.HasSuffix(requestPath, "/pub")
+	if target.Method == http.MethodOptions {
+		return true
+	}
+	if target.Method != http.MethodGet && target.Method != http.MethodPost {
+		return false
+	}
+	if resolved, registered := m.resolveHTTPRoute(PermissionTarget{Method: target.Method, Path: requestPath}); registered && !isPublicPathPrefix(resolved) {
+		return false
+	}
+	return isPublicPathPrefix(requestPath)
+}
+
+func isPublicPathPrefix(cleaned string) bool {
+	parts := strings.Split(strings.TrimPrefix(cleaned, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		return false
+	}
+	// Match /pub, /<service>/pub, or /api/<service>/pub (and any path beneath them).
+	if parts[0] == "pub" {
+		return true
+	}
+	if len(parts) >= 2 && parts[1] == "pub" {
+		return true
+	}
+	if len(parts) >= 3 && parts[0] == "api" && parts[2] == "pub" {
+		return true
+	}
+	return false
 }
 
 func (m *Module) HTTP() http.Handler {
@@ -140,7 +168,6 @@ func (m *Module) HTTP() http.Handler {
 	r.Post("/pub/register", m.register)
 	r.Post("/pub/slider/challenge", m.sliderChallenge)
 	r.Post("/pub/slider/verify", m.verifySlider)
-	r.Get("/pub/login/verification", m.loginVerification)
 	r.Post("/pub/captcha", m.refreshLoginCaptcha)
 	r.Post("/pub/captcha/verify", m.verifyLoginCaptcha)
 	r.Post("/pub/login/email-code", m.sendLoginEmailCode)
@@ -149,30 +176,30 @@ func (m *Module) HTTP() http.Handler {
 	r.Post("/email/code", m.sendBindEmailCode)
 	r.Post("/email/sensitive-code", m.sendSensitiveCode)
 	r.Post("/email/bind", m.bindEmail)
-	r.Get("/email/unbind/status", m.unlinkStatus)
+	r.Post("/email/change/verify", m.verifyEmailChange)
+	r.Post("/email/change/code", m.sendChangeEmailCode)
+	r.Post("/email/change", m.changeEmail)
 	r.Post("/email/unbind/request", m.requestUnlink)
 	r.Post("/email/unbind", m.verifyUnlink)
+	r.Post("/pub/email/unbind/inspect", m.inspectUnlink)
 	r.Post("/pub/email/unbind", m.confirmUnlink)
+	r.Post("/pub/email/recovery/inspect", m.inspectEmailRecovery)
+	r.Post("/pub/email/recovery/confirm", m.confirmEmailRecovery)
 	r.Post("/pub/login", m.login)
 	r.Post("/pub/refresh", m.refresh)
 	r.Post("/pub/logout", m.logout)
 	r.Get("/permission", m.checkPermission)
-	r.Post("/logout", m.logout)
 	r.Post("/challenge", m.passwordChangeChallenge)
 	r.Post("/captcha", m.refreshPasswordChangeCaptcha)
 	r.Post("/captcha/verify", m.verifyPasswordChangeCaptcha)
 	r.Patch("/change/pwd", m.changePassword)
 	r.Patch("/reset/pwd", m.resetPassword)
-	r.Get("/totp", m.totpStatus)
-	r.Post("/totp/challenge", m.totpChallenge)
 	r.Post("/totp/setup", m.totpSetup)
 	r.Post("/totp/confirm", m.totpConfirm)
 	r.Post("/totp/test", m.totpTest)
 	r.Post("/totp/recovery/email-code", m.sendAccountResetCode)
 	r.Post("/totp/recovery/confirm", m.confirmAccountReset)
 	r.Post("/totp/reset/{id}", m.totpReset)
-	r.Get("/pub/login/email-code/status", m.loginEmailCodeStatus)
-	r.Get("/email/code/status", m.bindEmailCodeStatus)
 	r.Get("/info", m.info)
 	r.Patch("/info", m.updateInfo)
 	return r
@@ -206,11 +233,16 @@ func (m *Module) checkPermission(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := PermissionTargetFromRequest(r)
-	if err := m.checkEmailTarget(r.Context(), target.Method, target.Path); err != nil {
-		server.WriteHTTPSecurityError(w, r, err)
-		return
-	}
-	if target.Resource == "" {
+	if target.Resource != "" {
+		if err := m.checkEmailBindingRequired(r.Context()); err != nil {
+			server.WriteHTTPSecurityError(w, r, err)
+			return
+		}
+	} else {
+		if err := m.checkEmailTarget(r.Context(), target.Method, target.Path); err != nil {
+			server.WriteHTTPSecurityError(w, r, err)
+			return
+		}
 		if err := m.checkSensitiveRequest(r, target.Method, target.Path); err != nil {
 			server.WriteHTTPSecurityError(w, r, err)
 			return

@@ -7,10 +7,14 @@ import (
 	"github.com/knadh/koanf/v2"
 )
 
-// Defaults preserve older configuration directories and programmatic routers.
+// Defaults supply baseline values for omitted keys and programmatic routers.
 // The generated conf files declare the same defaults for new services.
 func DefaultAudit() AuditConfig {
-	return AuditConfig{Stream: "audit:events", DefaultWindow: 168 * time.Hour, MaxWindow: 2160 * time.Hour, ExportMaxRows: 10000, RecordTimeout: time.Second, PayloadLimit: 64 << 10}
+	return AuditConfig{Stream: "audit:events", DefaultWindow: 168 * time.Hour, MaxWindow: 2160 * time.Hour, ExportMaxRows: 10000, RecordTimeout: time.Second, PayloadLimit: 64 << 10, RetentionDays: 180}
+}
+
+func DefaultMsg() MsgConfig {
+	return MsgConfig{BroadcastExpiryDays: 90, ExpiredRetentionDays: 90, WithdrawnRetentionDays: 7}
 }
 
 func DefaultHTTPBodyLimits() HTTPBodyLimitsConfig {
@@ -37,6 +41,9 @@ func ResolveAudit(c AuditConfig) (AuditConfig, error) {
 	if c.PayloadLimit == 0 {
 		c.PayloadLimit = d.PayloadLimit
 	}
+	if c.RetentionDays == 0 {
+		c.RetentionDays = d.RetentionDays
+	}
 	if c.DefaultWindow < time.Millisecond || c.DefaultWindow%time.Millisecond != 0 || c.MaxWindow < c.DefaultWindow || c.MaxWindow%time.Millisecond != 0 {
 		return c, fmt.Errorf("audit.defaultWindow and audit.maxWindow must be positive whole milliseconds with defaultWindow <= maxWindow")
 	}
@@ -48,6 +55,9 @@ func ResolveAudit(c AuditConfig) (AuditConfig, error) {
 	}
 	if c.PayloadLimit <= 0 {
 		return c, fmt.Errorf("audit.payloadLimit must be positive")
+	}
+	if c.RetentionDays < 1 || c.RetentionDays > 106751 {
+		return c, fmt.Errorf("audit.retentionDays must be between 1 and 106751")
 	}
 	return c, nil
 }
@@ -74,7 +84,7 @@ func ResolveHTTPBodyLimits(c HTTPBodyLimitsConfig) (HTTPBodyLimitsConfig, error)
 }
 
 func loadRuntimeLimits(c *Config, values *koanf.Koanf) error {
-	// Omitted leaves retain compatibility defaults; explicit zero never disables
+	// Omitted leaves use default values; explicit zero never disables
 	// limits or turns a ticket/cache entry into a non-expiring Redis value.
 	for _, item := range []struct {
 		key  string
@@ -82,7 +92,7 @@ func loadRuntimeLimits(c *Config, values *koanf.Koanf) error {
 	}{
 		{"dictionary.cacheTTL", c.Dictionary.CacheTTL == 0}, {"auth.mfa.loginTicketTTL", c.Auth.MFA.LoginTicketTTL == 0},
 		{"audit.defaultWindow", c.Audit.DefaultWindow == 0}, {"audit.maxWindow", c.Audit.MaxWindow == 0},
-		{"audit.exportMaxRows", c.Audit.ExportMaxRows == 0}, {"audit.recordTimeout", c.Audit.RecordTimeout == 0}, {"audit.payloadLimit", c.Audit.PayloadLimit == 0},
+		{"audit.exportMaxRows", c.Audit.ExportMaxRows == 0}, {"audit.recordTimeout", c.Audit.RecordTimeout == 0}, {"audit.payloadLimit", c.Audit.PayloadLimit == 0}, {"audit.retentionDays", c.Audit.RetentionDays == 0},
 		{"http.bodyLimits.authChallenge", c.HTTP.BodyLimits.AuthChallenge == 0}, {"http.bodyLimits.sliderChallenge", c.HTTP.BodyLimits.SliderChallenge == 0},
 		{"http.bodyLimits.authVerification", c.HTTP.BodyLimits.AuthVerification == 0}, {"http.bodyLimits.auth", c.HTTP.BodyLimits.Auth == 0},
 		{"http.bodyLimits.business", c.HTTP.BodyLimits.Business == 0}, {"http.bodyLimits.dictionary", c.HTTP.BodyLimits.Dictionary == 0},
@@ -102,6 +112,24 @@ func loadRuntimeLimits(c *Config, values *koanf.Koanf) error {
 	}
 	if c.Auth.MFA.LoginTicketTTL < time.Millisecond || c.Auth.MFA.LoginTicketTTL%time.Millisecond != 0 {
 		return fmt.Errorf("auth.mfa.loginTicketTTL must be a positive whole number of milliseconds")
+	}
+	if !values.Exists("msg.broadcastExpiryDays") {
+		c.Msg.BroadcastExpiryDays = DefaultMsg().BroadcastExpiryDays
+	}
+	if !values.Exists("msg.expiredRetentionDays") {
+		c.Msg.ExpiredRetentionDays = DefaultMsg().ExpiredRetentionDays
+	}
+	if !values.Exists("msg.withdrawnRetentionDays") {
+		c.Msg.WithdrawnRetentionDays = DefaultMsg().WithdrawnRetentionDays
+	}
+	if c.Msg.BroadcastExpiryDays < 1 || c.Msg.BroadcastExpiryDays > 106751 {
+		return fmt.Errorf("msg.broadcastExpiryDays must be between 1 and 106751")
+	}
+	if c.Msg.ExpiredRetentionDays < 0 || c.Msg.ExpiredRetentionDays > 106751 {
+		return fmt.Errorf("msg.expiredRetentionDays must be between 0 and 106751")
+	}
+	if c.Msg.WithdrawnRetentionDays < 0 || c.Msg.WithdrawnRetentionDays > 106751 {
+		return fmt.Errorf("msg.withdrawnRetentionDays must be between 0 and 106751")
 	}
 	var err error
 	c.Audit, err = ResolveAudit(c.Audit)

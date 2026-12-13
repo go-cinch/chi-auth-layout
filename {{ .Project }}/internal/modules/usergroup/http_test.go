@@ -1,19 +1,23 @@
 package usergroup
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/common/auditctx"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestUserGroupHTTP(t *testing.T) {
-	m, mock := newTestModule(t)
-	if m.Name() != "/user-group" {
-		t.Fatal(m.Name())
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	if m.Name() != "/user-group" || !m.Idempotent() {
+		t.Fatalf("module identity: name=%q idempotent=%v", m.Name(), m.Idempotent())
 	}
 	handler := m.HTTP()
 	request := func(method, target, body string, want int) string {
@@ -25,54 +29,99 @@ func TestUserGroupHTTP(t *testing.T) {
 		}
 		return recorder.Body.String()
 	}
+
+	// Validation & error paths.
 	request(http.MethodGet, "/bad", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(int64(1)).WillReturnError(pgconn.ErrConnClosed)
-	request(http.MethodGet, "/1", "", http.StatusInternalServerError)
-	expectGroupGet(mock, 1, "Read Only", "readonly")
-	request(http.MethodGet, "/1", "", http.StatusOK)
+	request(http.MethodGet, "/0", "", http.StatusBadRequest)
+	request(http.MethodGet, "/999999", "", http.StatusNotFound)
 	request(http.MethodPost, "/", `{}`, http.StatusBadRequest)
-	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(4))
-	mock.ExpectExec("DELETE FROM t_user_user_group_relation").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	expectGroupGet(mock, 4, "Auditors", "auditor")
-	mock.ExpectCommit()
-	request(http.MethodPost, "/", `{"name":"Auditors","word":"auditor","action_codes":[],"user_ids":[]}`, http.StatusOK)
+	request(http.MethodPost, "/", `{`, http.StatusBadRequest)
+	request(http.MethodPost, "/", `{"name":"Missing","word":"missing","user_ids":[999999]}`, http.StatusNotFound)
+	request(http.MethodPost, "/", `{"name":"MissingAction","word":"missing-action","action_codes":["NOEXIST1"]}`, http.StatusNotFound)
 	request(http.MethodPatch, "/bad", `{}`, http.StatusBadRequest)
+	request(http.MethodPatch, "/1", `{`, http.StatusBadRequest)
 	request(http.MethodPatch, "/1", `{}`, http.StatusBadRequest)
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user_group SET name").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectGroupGet(mock, 1, "Updated", "readonly")
-	mock.ExpectCommit()
-	request(http.MethodPatch, "/1", `{"name":"Updated"}`, http.StatusOK)
+	request(http.MethodPatch, "/999999", `{"name":"Missing"}`, http.StatusNotFound)
 	request(http.MethodDelete, "/bad", "", http.StatusBadRequest)
+	request(http.MethodDelete, "/999999", "", http.StatusNotFound)
 	request(http.MethodGet, "/?p=wrong", "", http.StatusBadRequest)
+	request(http.MethodGet, "/?p=1&p=2", "", http.StatusBadRequest)
+	request(http.MethodGet, "/?s=wrong", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?s=1&s=2", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?broken=%zz", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
+
+	// Empty list response uses compact pagination envelope.
 	listBody := request(http.MethodGet, "/", "", http.StatusOK)
 	if !strings.Contains(listBody, `"t":0`) || strings.Contains(listBody, `"total"`) {
 		t.Fatalf("list response: %s", listBody)
 	}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
+
+	// Create, Get, Update, List, Delete lifecycle.
+	createBody := request(http.MethodPost, "/", `{"name":"Auditors","word":"auditor","action_codes":["`+dbtest.ActionCode(t, store, testWordAdminDefault)+`"],"user_ids":[2]}`, http.StatusOK)
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(createBody), &created); err != nil || created.ID <= 0 {
+		t.Fatalf("decode created: %s %v", createBody, err)
+	}
+	idPath := "/" + strconv.FormatInt(created.ID, 10)
+
+	getBody := request(http.MethodGet, idPath, "", http.StatusOK)
+	if !strings.Contains(getBody, `"word":"auditor"`) {
+		t.Fatalf("get response: %s", getBody)
+	}
+	patchBody := request(http.MethodPatch, idPath, `{"name":"Updated"}`, http.StatusOK)
+	if !strings.Contains(patchBody, `"name":"Updated"`) {
+		t.Fatalf("patch response: %s", patchBody)
+	}
+	request(http.MethodPatch, idPath, `{"add_user_ids":[999999]}`, http.StatusNotFound)
+	request(http.MethodPatch, idPath, `{"action_codes":["NOEXIST1"]}`, http.StatusNotFound)
 	request(http.MethodGet, "/?p=1&s=2", "", http.StatusOK)
-	mock.ExpectExec("DELETE FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	request(http.MethodDelete, "/1", "", http.StatusOK)
-	mock.ExpectExec("DELETE FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	request(http.MethodDelete, "/99", "", http.StatusNotFound)
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(0))
-	mock.ExpectRollback()
-	request(http.MethodPost, "/", `{"name":"Missing","word":"missing","user_ids":[99]}`, http.StatusNotFound)
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user_group").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	mock.ExpectRollback()
-	request(http.MethodPatch, "/99", `{"name":"Missing"}`, http.StatusNotFound)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user_group").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	request(http.MethodGet, "/", "", http.StatusInternalServerError)
+
+	// Forbidden responses when permission policy rejects mutations.
+	m.SetPermissionAdministration(groupPermissionPolicy{})
+	request(http.MethodPost, "/", `{"name":"Denied","word":"denied","user_ids":[2]}`, http.StatusForbidden)
+	request(http.MethodPatch, idPath, `{"name":"Denied"}`, http.StatusForbidden)
+	request(http.MethodDelete, idPath, "", http.StatusForbidden)
+	m.SetPermissionAdministration(nil)
+
+	request(http.MethodDelete, idPath, "", http.StatusOK)
+
+	// Database errors map to 500 Internal Server Error.
+	rawHandler := newRawTestModule(t).HTTP()
+	for _, tc := range []struct {
+		method, target, body string
+	}{
+		{http.MethodGet, "/1", ""},
+		{http.MethodGet, "/", ""},
+		{http.MethodPost, "/", `{"name":"Err","word":"err"}`},
+		{http.MethodPatch, "/1", `{"name":"Err"}`},
+		{http.MethodDelete, "/1", ""},
+	} {
+		w := httptest.NewRecorder()
+		rawHandler.ServeHTTP(w, httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body)))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("%s %s on empty schema: got %d body %s", tc.method, tc.target, w.Code, w.Body.String())
+		}
+	}
 }
 
 func TestMemberAndSelectionHTTP(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearGroups(t, store)
+	var guestID, readonlyID int64
+	if err := store.DB.QueryRow(t.Context(), `SELECT id FROM t_user WHERE username='guest'`).Scan(&guestID); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DB.QueryRow(t.Context(), `SELECT id FROM t_user WHERE username='readonly'`).Scan(&readonlyID); err != nil {
+		t.Fatal(err)
+	}
+	group, err := m.Create(t.Context(), CreateUserGroupInput{Name: "Readers", Word: "readers", UserIDs: []int64{guestID, readonlyID}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idStr := strconv.FormatInt(group.ID, 10)
 	handler := m.HTTP()
 	request := func(method, target, body string, want int) string {
 		t.Helper()
@@ -83,50 +132,71 @@ func TestMemberAndSelectionHTTP(t *testing.T) {
 		}
 		return w.Body.String()
 	}
-	for _, path := range []string{"/", "/1"} {
+
+	for _, path := range []string{"/", "/" + idStr} {
 		for _, q := range []string{"f=", "f=unknown", "f=users,users", "f=users,,actions", "f=users&f=actions", "f=%zz"} {
-			request("GET", path+"?"+q, "", 400)
+			request(http.MethodGet, path+"?"+q, "", http.StatusBadRequest)
 		}
 	}
-	for _, method := range []string{"POST", "PATCH"} {
+	for _, method := range []string{http.MethodPost, http.MethodPatch} {
 		path := "/"
-		if method == "PATCH" {
-			path = "/1"
+		if method == http.MethodPatch {
+			path = "/" + idStr
 		}
 		for _, q := range []string{"f=unknown", "f=%zz"} {
-			request(method, path+"?"+q, `{}`, 400)
+			request(method, path+"?"+q, `{}`, http.StatusBadRequest)
 		}
 	}
-	for _, target := range []string{"/bad/member", "/0/member", "/1/member?q=a&q=b", "/1/member?p=", "/1/member?p=1&p=2", "/1/member?p=2147483648", "/1/member?s=x", "/1/member?s=1&s=2", "/1/member?x=%zz"} {
-		request("GET", target, "", 400)
+	for _, target := range []string{
+		"/bad/member", "/0/member",
+		"/" + idStr + "/member?q=a&q=b",
+		"/" + idStr + "/member?p=",
+		"/" + idStr + "/member?p=1&p=2",
+		"/" + idStr + "/member?p=2147483648",
+		"/" + idStr + "/member?s=x",
+		"/" + idStr + "/member?s=1&s=2",
+		"/" + idStr + "/member?x=%zz",
+	} {
+		request(http.MethodGet, target, "", http.StatusBadRequest)
 	}
-	request("GET", "/1/member?p=0", "", 200)
-	request("GET", "/1/member?s=-1", "", 200)
-	mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(1))
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"count"}).AddRow(1))
-	mock.ExpectQuery("SELECT u.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code"}).AddRow(3, "reader", "USER0003"))
-	body := request("GET", "/1/member?p=1&s=20&q=reader", "", 200)
-	if !strings.Contains(body, `"t":1`) || !strings.Contains(body, `"username":"reader"`) {
+
+	request(http.MethodGet, "/"+idStr+"/member?p=0", "", http.StatusOK)
+	request(http.MethodGet, "/"+idStr+"/member?s=-1", "", http.StatusOK)
+	body := request(http.MethodGet, "/"+idStr+"/member?p=1&s=20&q=readonly", "", http.StatusOK)
+	if !strings.Contains(body, `"t":1`) || !strings.Contains(body, `"username":"readonly"`) {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}))
-	request("GET", "/99/member", "", 404)
-	mock.ExpectQuery("SELECT id FROM").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	request("GET", "/1/member", "", 500)
-	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(groupRows(1, "Group", "group"))
-	mock.ExpectQuery("SELECT g.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "count"}).AddRow(1, 1000))
-	body = request("GET", "/1?f=member_count", "", 200)
-	if strings.Contains(body, `"users"`) || strings.Contains(body, `"actions"`) || !strings.Contains(body, `"member_count":1000`) {
+	request(http.MethodGet, "/999999/member", "", http.StatusNotFound)
+
+	rawHandler := newRawTestModule(t).HTTP()
+	w := httptest.NewRecorder()
+	rawHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/1/member", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("member 500: %d %s", w.Code, w.Body.String())
+	}
+
+	body = request(http.MethodGet, "/"+idStr+"?f=member_count", "", http.StatusOK)
+	if strings.Contains(body, `"users"`) || strings.Contains(body, `"actions"`) || !strings.Contains(body, `"member_count":2`) {
 		t.Fatal(body)
 	}
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user_group SET updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("DELETE FROM t_user_user_group_relation WHERE user_group_id = .* AND user_id = ANY").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectQuery("SELECT .* FROM t_user_group WHERE id").WithArgs(anySQLArgs{}).WillReturnRows(groupRows(1, "Group", "group"))
-	mock.ExpectQuery("SELECT g.id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "count"}).AddRow(1, 999))
-	mock.ExpectCommit()
-	body = request("PATCH", "/1?f=member_count", `{"remove_user_ids":[3]}`, 200)
-	if strings.Contains(body, `"users"`) || !strings.Contains(body, `"member_count":999`) {
+	body = request(http.MethodPatch, "/"+idStr+"?f=member_count", `{"remove_user_ids":[`+strconv.FormatInt(readonlyID, 10)+`]}`, http.StatusOK)
+	if strings.Contains(body, `"users"`) || !strings.Contains(body, `"member_count":1`) {
 		t.Fatal(body)
+	}
+
+	// POST /user-group?f=name omits id from response JSON yet still records the real created ID in audit context.
+	auditCtx, auditState := auditctx.WithState(t.Context())
+	createReq := httptest.NewRequest(http.MethodPost, "/?f=name", strings.NewReader(`{"name":"Auditors","word":"auditors"}`)).WithContext(auditCtx)
+	createRec := httptest.NewRecorder()
+	handler.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("POST /?f=name: got %d body %s", createRec.Code, createRec.Body.String())
+	}
+	if strings.Contains(createRec.Body.String(), `"id"`) || !strings.Contains(createRec.Body.String(), `"name":"Auditors"`) {
+		t.Fatalf("unexpected POST /?f=name body: %s", createRec.Body.String())
+	}
+	event := auditState.Snapshot()
+	if event.ResourceID == "" || event.ResourceID == "0" || event.Operation != "create" {
+		t.Fatalf("POST /?f=name audit event = %+v, want operation=create and non-zero resource_id", event)
 	}
 }

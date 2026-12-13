@@ -25,8 +25,6 @@ Options (all cleanup switches default to false):
   --dry-run                       Print the plan without stopping or changing anything.
   -h, --help                      Show this help.
 
-Aliases: --delete-old-sql, --delete-old-credentials, --reset-auth-db.
-
 Examples:
   ./local-debug.sh
   ./local-debug.sh --pc-template art-eleplus-vue3
@@ -74,12 +72,12 @@ while [ "$#" -gt 0 ]; do
         shift
       fi
       ;;
-    --clean-sql|--delete-old-sql) clean_sql=true ;;
-    --clean-credentials|--delete-old-credentials) clean_credentials=true ;;
-    --clean-auth|--reset-auth-db) clean_auth=true ;;
-    --clean-sql=*|--delete-old-sql=*) clean_sql=${arg#*=} ;;
-    --clean-credentials=*|--delete-old-credentials=*) clean_credentials=${arg#*=} ;;
-    --clean-auth=*|--reset-auth-db=*) clean_auth=${arg#*=} ;;
+    --clean-sql) clean_sql=true ;;
+    --clean-credentials) clean_credentials=true ;;
+    --clean-auth) clean_auth=true ;;
+    --clean-sql=*) clean_sql=${arg#*=} ;;
+    --clean-credentials=*) clean_credentials=${arg#*=} ;;
+    --clean-auth=*) clean_auth=${arg#*=} ;;
     --login-animation-duration-ms|--login-animation-duration-ms=*)
       if [[ "$arg" == *=* ]]; then
         login_animation_duration_ms=${arg#*=}
@@ -122,41 +120,35 @@ auth_port=8081
 auth_url="http://127.0.0.1:$auth_port"
 auth_start=(env "SERVICE_HTTP_ADDR=:$auth_port" ./bin/auth -c ./conf)
 frontend_env="$FRONTEND_DIR/.env.development.local"
+frontend_build=()
 frontend_start=(env "AUTH_PROXY_TARGET=$auth_url")
 case "$pc_template" in
   vben-antd-vue3)
     frontend_port=5666
     frontend_log=vben
-    frontend_pm=pnpm
     frontend_env="$FRONTEND_DIR/apps/web-antd/.env.development.local"
     frontend_start+=("LOCAL_DEBUG_AUTH_FAULTS_DIR=$AUTH_FAULTS_DIR" pnpm dev --port "$frontend_port" --strictPort)
     ;;
   tail-react)
     frontend_port=5667
     frontend_log=tail
-    frontend_pm=npm
-    frontend_start+=(npm run dev -- --port "$frontend_port" --strictPort)
+    frontend_start+=(pnpm dev --port "$frontend_port" --strictPort)
     ;;
   art-eleplus-vue3)
     frontend_port=5668
     frontend_log=art
-    frontend_pm=pnpm
     frontend_start+=(BROWSER=none pnpm dev --port "$frontend_port" --strictPort)
     ;;
   shadcn-react)
     frontend_port=5669
     frontend_log=shadcn
-    frontend_pm=npm
-    frontend_start+=(npm run dev -- --port "$frontend_port")
+    frontend_build=(env "AUTH_PROXY_TARGET=$auth_url" "NEXT_PUBLIC_APP_URL=http://localhost:$frontend_port" pnpm build)
+    frontend_start+=("NEXT_PUBLIC_APP_URL=http://localhost:$frontend_port" pnpm exec next start -p "$frontend_port")
     ;;
   *) fail "Unknown PC template '$pc_template' (use --help)" ;;
 esac
 frontend_url="http://127.0.0.1:$frontend_port"
-if [ "$frontend_pm" = npm ]; then
-  frontend_install=(npm ci)
-else
-  frontend_install=(pnpm install --frozen-lockfile)
-fi
+frontend_install=(pnpm install --frozen-lockfile)
 
 if [ -n "$endpoint_action" ]; then
   [ "$pc_template" = vben-antd-vue3 ] || fail 'Endpoint controls are available for vben-antd-vue3 only'
@@ -236,7 +228,7 @@ auth_make=(env "SCAFFOLD_SKIP_TESTS=$skip_tests" make -C "$BACKEND_TEMPLATE" loc
   "HTTP_PORT=$auth_port"
   "DELETE_OLD_SQL=$clean_sql" "DELETE_OLD_CREDENTIALS=$clean_credentials"
   "LOCAL_EMAIL_UNLINK_URL=${LOCAL_EMAIL_UNLINK_URL-$frontend_url/auth/unbind-email}"
-  "LOCAL_EMAIL_AUDIT_URL=${LOCAL_EMAIL_AUDIT_URL-$frontend_url/audit/operation}")
+  "LOCAL_EMAIL_RECOVERY_URL=${LOCAL_EMAIL_RECOVERY_URL-$frontend_url/auth/recover-email}")
 frontend_make=(make -C "$FRONTEND_TEMPLATE" local "DEMO=$pc_template" "UI=$pc_template"
   "HTTP_PORT=$frontend_port" "AUTH_PROXY_TARGET=$auth_url")
 if [ -n "$login_animation_duration_ms" ]; then
@@ -254,6 +246,9 @@ if [ "$dry_run" = true ]; then
   print_command '2.' "${auth_make[@]}"
   print_command '3.' "${frontend_make[@]}"
   print_command "4. Install dependencies in $FRONTEND_DIR:" "${frontend_install[@]}"
+  if [ "${#frontend_build[@]}" -gt 0 ]; then
+    print_command "   Build $pc_template in $FRONTEND_DIR:" "${frontend_build[@]}"
+  fi
   if [ "$clean_auth" = true ]; then
     printf '5. Verify loopback auth DSN; docker exec pg dropdb -U root --force --if-exists auth\n'
     printf '   docker exec pg createdb -U root auth\n'
@@ -266,7 +261,7 @@ if [ "$dry_run" = true ]; then
   exit 0
 fi
 
-for command in make scaffold go "$frontend_pm" python3 lsof curl git; do
+for command in make scaffold go pnpm python3 lsof curl git; do
   command -v "$command" >/dev/null || fail "Missing command: $command"
 done
 python3 -c 'import yaml' || fail 'Install PyYAML using scripts/requirements-local.txt'
@@ -345,6 +340,9 @@ PY
 (
   cd -- "$FRONTEND_DIR"
   run_step "Installing $pc_template dependencies" "$LOG_DIR/$frontend_log-install.log" "${frontend_install[@]}"
+  if [ "${#frontend_build[@]}" -gt 0 ]; then
+    run_step "Building $pc_template" "$LOG_DIR/$frontend_log-build.log" "${frontend_build[@]}"
+  fi
 )
 
 if [ "$clean_auth" = true ]; then

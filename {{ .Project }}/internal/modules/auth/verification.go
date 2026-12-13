@@ -5,6 +5,7 @@ import (
 	"crypto/cipher"
 	"encoding/json"
 	"errors"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -61,6 +62,13 @@ func NewVerification(store *db.Store, state VerificationStateStore, cfg Verifica
 	return newVerification(store, state, cfg)
 }
 
+func (m *Verification) Cipher() cipher.AEAD {
+	if m == nil {
+		return nil
+	}
+	return m.cipher
+}
+
 func newVerification(store *db.Store, state VerificationStateStore, cfg VerificationConfig) (*Verification, error) {
 	if store == nil || strings.TrimSpace(cfg.Issuer) == "" {
 		return nil, errors.New("invalid verification configuration")
@@ -68,8 +76,8 @@ func newVerification(store *db.Store, state VerificationStateStore, cfg Verifica
 	if cfg.LoginTicketTTL < time.Millisecond || cfg.LoginTicketTTL%time.Millisecond != 0 {
 		return nil, errors.New("auth.mfa.loginTicketTTL must be a positive whole number of milliseconds")
 	}
-	if cfg.TOTPPeriod <= 0 || cfg.TOTPPeriod%time.Second != 0 {
-		return nil, errors.New("auth.totp.period must be a positive whole number of seconds")
+	if cfg.TOTPPeriod <= 0 || cfg.TOTPPeriod%time.Second != 0 || cfg.TOTPPeriod > math.MaxInt16*time.Second {
+		return nil, errors.New("auth.totp.period must be a positive whole number of seconds up to 32767")
 	}
 	if cfg.TOTPEnrollmentTTL < time.Millisecond || cfg.TOTPEnrollmentTTL%time.Millisecond != 0 {
 		return nil, errors.New("auth.totp.enrollmentTTL must be a positive whole number of milliseconds")
@@ -159,7 +167,7 @@ func (m *Verification) attempt(ctx context.Context, identity authn.Identity) err
 func (m *Verification) lockIdentity(ctx context.Context, identity authn.Identity) error {
 	var version int64
 	var status int16
-	err := m.db.SQL(ctx).QueryRow(ctx, `SELECT credential_version, status FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&version, &status)
+	err := m.db.SQL(ctx).QueryRow(ctx, `SELECT s.credential_version, u.status FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1 AND u.code = $2 FOR NO KEY UPDATE OF u, s`, identity.UserID, identity.Code).Scan(&version, &status)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrUnauthorized
 	}

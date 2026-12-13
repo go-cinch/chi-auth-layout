@@ -187,7 +187,7 @@ func (idx *sourceIndex) walkStmt(out *staticObs, sc *callScope, stmt ast.Stmt, d
 					sc.localTypes[name.Name] = typeExprRef{pkg: sc.pkg, file: sc.file, expr: vs.Type}
 				}
 				if i < len(vs.Values) {
-					idx.recordVarAssignment(out, sc, name.Name, vs.Values[i], depth, visited)
+					idx.recordVarAssignment(out, sc, name.Name, vs.Values[i])
 				}
 			}
 		}
@@ -226,7 +226,7 @@ func (idx *sourceIndex) walkStmt(out *staticObs, sc *callScope, stmt ast.Stmt, d
 			if !ok || ident.Name == "_" || i >= len(s.Rhs) {
 				continue
 			}
-			idx.recordVarAssignment(out, sc, ident.Name, s.Rhs[i], depth, visited)
+			idx.recordVarAssignment(out, sc, ident.Name, s.Rhs[i])
 		}
 	case *ast.IfStmt:
 		branchScope := sc.clone()
@@ -315,7 +315,7 @@ func (idx *sourceIndex) walkStmt(out *staticObs, sc *callScope, stmt ast.Stmt, d
 	}
 }
 
-func (idx *sourceIndex) recordVarAssignment(out *staticObs, sc *callScope, name string, rhs ast.Expr, depth int, visited map[string]bool) {
+func (idx *sourceIndex) recordVarAssignment(out *staticObs, sc *callScope, name string, rhs ast.Expr) {
 	if isQueryValuesCall(rhs) {
 		sc.queryVars[name] = true
 	}
@@ -416,8 +416,6 @@ func (idx *sourceIndex) inspectCall(out *staticObs, sc *callScope, call *ast.Cal
 				}
 			}
 		}
-	case "WriteNoContent":
-		_ = out.ensureResponse(http.StatusNoContent)
 	case "WriteError":
 		if len(call.Args) >= 3 {
 			offset := 0

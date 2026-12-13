@@ -53,16 +53,13 @@ func (m *Module) CanonicalCatalog(raw []byte) ([]byte, error) {
 	return json.Marshal(document)
 }
 
-func rewriteHTTPPaths(catalog *ResourceCatalog, paths map[string]string) bool {
-	changed := false
+func rewriteHTTPPaths(catalog *ResourceCatalog, paths map[string]string) {
 	for key, feature := range catalog.Buttons {
 		for index := range feature.HTTP {
 			if path, ok := paths[feature.HTTP[index].Path]; ok && path != feature.HTTP[index].Path {
 				feature.HTTP[index].Path = path
-				changed = true
 			}
 		}
 		catalog.Buttons[key] = feature
 	}
-	return changed
 }

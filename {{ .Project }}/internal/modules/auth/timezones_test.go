@@ -23,6 +23,7 @@ func (s timezoneStub) TimezoneOptions(context.Context) (dictionary.TimezoneCatal
 }
 
 func TestPublicTimezoneOptions(t *testing.T) {
+	t.Parallel()
 	m, _, _ := newAuthTestModule(t)
 	if _, err := m.TimezoneOptions(t.Context()); err == nil {
 		t.Fatal("missing source")

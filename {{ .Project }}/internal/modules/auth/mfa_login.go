@@ -18,6 +18,7 @@ type mfaPending struct {
 }
 
 func (m *Module) beginMFALogin(ctx context.Context, identity authn.Identity, remember bool) (*LoginResult, error) {
+	auditctx.Identity(ctx, identity.UserID, identity.Username)
 	ticket, err := randomSessionValue()
 	if err != nil {
 		return nil, err

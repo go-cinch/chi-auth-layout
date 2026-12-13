@@ -1,13 +1,12 @@
 # Scoped permission catalog
 
 `t_action` stores stable assignment codes, `scope:operation:module:resource` words,
-groups based on the selected resource, explicit `config.bindings` entries with
-`resource_key`, `operation` and `feature_keys`, and generated
-display projections (`ui,endpoints`). Permission words are editable identities;
+groups based on the selected resource, and explicit `config.bindings` entries with
+`resource_key`, `operation` and `feature_keys`. Permission words are editable identities;
 renaming a word does not change its resource, operation, features or group.
-`I18N_CATALOG.resource_catalog` is the mapping authority. Reads and request
-authorization resolve the current snapshot; stored transport projections are never
-used to enlarge access. An omitted feature selection means the operation's complete
+`t_system_metadata.resource_catalog` is the mapping authority. Reads and request
+authorization resolve `ui` and `endpoints` projections dynamically from the current
+snapshot; derived projections are never persisted in `t_action.config`. An omitted feature selection means the operation's complete
 registered set; explicit `[]` selects none and remains empty after JSON persistence.
 The four-file initialization baseline stores these associations directly. Runtime
 reads, writes and authorization require explicit bindings and never derive an
@@ -65,7 +64,7 @@ duplicate selectors and repeated `f` parameters return HTTP 400; an empty select
 
 Create and update accept optional `names: {"<registered-locale>": "<name>"}`.
 Details return the explicit names for every registered catalog language. Names
-are stored only in `I18N_CATALOG.messages.<locale>.frontend.actions[word]`;
+are stored only in `t_system_locale.messages.frontend.actions[word]`;
 an empty name removes that language's override. Unknown languages are rejected.
 Word changes move existing name keys, including translations omitted from the
 request. The action and name changes commit in one permission-locked transaction,
@@ -97,7 +96,7 @@ so changes take effect without renewing a session. Assignment management follows
 
 Resources contain menus, reusable page/button references, transport mappings, and optional `permission_scope: "*"`. Actions select resources through `config.bindings`; resource definitions never reference action words. Selecting a wildcard resource with operation `*` grants the current authentication scope, including newly registered endpoints. Action words remain identifiers and can be renamed without changing authorization. Maintaining default or wildcard definitions requires catalog publishing authority as well as the specific action CRUD capability; existing wildcard authority satisfies both. The developer action explicitly references the current user, role, action and user-group CRUD bindings plus catalog publishing. It can maintain those definitions and assignments without receiving global wildcard authority.
 
-The resource-scope migrations preserve action codes and existing assignments while converting historical built-in-all and named-management rows to explicit bindings. The legacy built-in-all marker remains read-compatible during upgrades; no action word grants authority. Default rules remain explicit assignments and are never injected during authorization.
+The resource-scope baseline stores wildcard and named-management rows as explicit bindings (`permission_scope: "*"` on wildcard rows); no action word grants authority. Default rules use `builtin: "default"` with explicit `resource_keys` and `feature_keys`, remain explicit assignments, and are never injected during authorization.
 
 Features may reference canonical same-scope page entries with `entry_keys` and their button IDs with `btn`. Shared references reuse existing menu definitions without associating a resource with an action.
 
@@ -109,12 +108,12 @@ The owner mutation checks its existing permission-management capability, then re
 
 The resource editor expands existing action definitions for display. Permissions that cannot be represented by the current catalog block editing rather than being silently dropped. Backend authorization continues to resolve the stored action definitions against the current catalog.
 
-Deleting an action removes its exact code from user, role and user-group assignments atomically with the definition. Other codes and their order are preserved. Legacy missing codes do not block the resource editor: it shows the remaining valid selections and marks the stale references for removal on save. Failed catalog or action requests still block editing; missing records are distinguished from failed requests.
+Deleting an action cascades removal of its user, role and user-group assignment rows via foreign keys atomically with the definition. Other assignments are preserved. Failed catalog or action requests still block editing; missing records are distinguished from failed requests.
 
 ### Default permission groups
 
-`I18N_CATALOG.group_defaults` maps registered group words to Boolean switches.
-Only `true` groups supply default permissions. Catalog publishing controls these
+`t_system_metadata.group_defaults` maps registered group words to Boolean switches.
+Only `true` groups in enabled scopes (`t_system_scope.enabled = true`) supply default permissions. Catalog publishing controls these
 switches; group-name/order-only authority cannot change them. User creation and
 public registration resolve every current code in these groups under the shared
 permission mutation lock and persist the deduplicated union with selected codes.
@@ -122,7 +121,7 @@ Explicit selections retain their normal grant checks. Account updates never call
 this resolver, and authorization no longer injects built-in defaults. Direct
 permissions can therefore be removed later; role/group grants remain independent.
 Renames move the switch and deletions remove it. Existing users are unaffected by
-later default-group changes. The baseline stores initial users’ default grants as explicit assignments in migration 02.
+later default-group changes. The baseline stores initial users’ default grants as explicit assignments in migration 05.
 
 The current catalog protocol retires `resource_catalog.defaults` and resource `collection`.
 New writes reject both fields. Existing hidden navigation and read references are

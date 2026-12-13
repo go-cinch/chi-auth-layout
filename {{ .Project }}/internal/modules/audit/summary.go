@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
@@ -64,91 +63,104 @@ func (m *Module) Summary(ctx context.Context, f Filter, fields ...string) (*Summ
 		return nil, err
 	}
 	clause, args := where(f)
-	chartFilter := f
-	if selection.Has("trend") || selection.Has("heatmap") {
-		chartFilter, err = m.summaryChartFilter(ctx, f, clause, args)
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	result := &Summary{fields: selection, Accounts: []Breakdown{}, Sources: []Breakdown{}, From: f.From, To: f.To, Trend: []Bucket{}, Heatmap: []HeatCell{}, Modules: []Breakdown{}, RepeatedFailures: []Breakdown{}}
-	if selection.Has("metrics") {
-		if err := m.loadSummaryMetrics(ctx, clause, args, result); err != nil {
-			return nil, err
+	run := func(queryCtx context.Context) error {
+		if selection.Has("metrics") {
+			if err := m.loadSummaryMetrics(queryCtx, clause, args, result); err != nil {
+				return err
+			}
 		}
+		if selection.Has("trend") {
+			if err := m.loadSummaryTrend(queryCtx, f, clause, args, result); err != nil {
+				return err
+			}
+		}
+		if selection.Has("heatmap") {
+			if err := m.loadSummaryHeatmap(queryCtx, f, clause, args, result); err != nil {
+				return err
+			}
+		}
+		if selection.Has("modules") {
+			var err error
+			result.Modules, err = m.breakdown(queryCtx, clause, args, "module", 0)
+			if err != nil {
+				return err
+			}
+		}
+		if selection.Has("accounts") {
+			var err error
+			result.Accounts, err = m.breakdown(queryCtx, clause, args, "username", 0)
+			if err != nil {
+				return err
+			}
+			// Both rankings order by failed DESC, total DESC, username ASC LIMIT 10,
+			// so accounts with failed >= 5 are an exact prefix of result.Accounts.
+			if selection.Has("repeated_failures") {
+				repeated := make([]Breakdown, 0, len(result.Accounts))
+				for _, item := range result.Accounts {
+					if item.Failed >= 5 {
+						repeated = append(repeated, item)
+					}
+				}
+				result.RepeatedFailures = repeated
+			}
+		} else if selection.Has("repeated_failures") {
+			var err error
+			result.RepeatedFailures, err = m.breakdown(queryCtx, clause, args, "username", 5)
+			if err != nil {
+				return err
+			}
+		}
+		if selection.Has("sources") {
+			var err error
+			result.Sources, err = m.breakdown(queryCtx, clause, args, "ip", 0)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	}
-	if selection.Has("trend") {
-		if err := m.loadSummaryTrend(ctx, chartFilter, clause, args, result); err != nil {
-			return nil, err
-		}
+	if summaryQueryCount(selection) > 1 && !m.store.InTx(ctx) {
+		err = m.store.Tx(ctx, func(txCtx context.Context) error {
+			if _, err := m.store.SQL(txCtx).Exec(txCtx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`); err != nil {
+				return err
+			}
+			return run(txCtx)
+		})
+	} else {
+		err = run(ctx)
 	}
-	if selection.Has("heatmap") {
-		if err := m.loadSummaryHeatmap(ctx, chartFilter, clause, args, result); err != nil {
-			return nil, err
-		}
-	}
-	if selection.Has("modules") {
-		result.Modules, err = m.breakdown(ctx, clause, args, "module", 0)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if selection.Has("repeated_failures") {
-		result.RepeatedFailures, err = m.breakdown(ctx, clause, args, "username", 5)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if selection.Has("accounts") {
-		result.Accounts, err = m.breakdown(ctx, clause, args, "username", 0)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if selection.Has("sources") {
-		result.Sources, err = m.breakdown(ctx, clause, args, "ip", 0)
-		if err != nil {
-			return nil, err
-		}
+	if err != nil {
+		return nil, err
 	}
 	return result, nil
 }
 
-func (m *Module) summaryChartFilter(ctx context.Context, f Filter, clause string, args []any) (Filter, error) {
-	if f.From != nil && f.To != nil {
-		return f, nil
+func summaryQueryCount(selection report.Fields) int {
+	count := 0
+	if selection.Has("metrics") {
+		count++
 	}
-	chartFilter := f
-	var first, last pgtype.Int8
-	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT MIN(occurred_at), MAX(occurred_at) FROM t_audit_event"+clause, args...).Scan(&first, &last); err != nil {
-		return f, err
+	if selection.Has("trend") {
+		count++
 	}
-	// Missing public bounds remain absent. Only chart allocation uses data extents.
-	if chartFilter.From == nil {
-		from := last.Int64
-		if first.Valid {
-			from = first.Int64
-		} else if f.To != nil {
-			from = *f.To - 1
-		}
-		chartFilter.From = &from
+	if selection.Has("heatmap") {
+		count++
 	}
-	if chartFilter.To == nil {
-		to := *chartFilter.From + 1
-		if last.Valid {
-			to = last.Int64 + 1
-		}
-		chartFilter.To = &to
+	if selection.Has("modules") {
+		count++
 	}
-	if *chartFilter.To-*chartFilter.From > m.settings.MaxWindow.Milliseconds() {
-		return f, ErrFilter
+	if selection.Has("accounts") || selection.Has("repeated_failures") {
+		count++
 	}
-	return chartFilter, nil
+	if selection.Has("sources") {
+		count++
+	}
+	return count
 }
 
 func (m *Module) loadSummaryMetrics(ctx context.Context, clause string, args []any, result *Summary) error {
-	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE `+successSQL+`),COUNT(*) FILTER (WHERE `+failureSQL+`),COUNT(DISTINCT NULLIF(username,'')),COUNT(DISTINCT NULLIF(ip,'')),COALESCE(AVG(duration_ms),0),COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms),0) FROM t_audit_event`+clause, args...).Scan(&result.Total, &result.Success, &result.Failed, &result.UniqueUsers, &result.UniqueIPs, &result.AverageMS, &result.P95MS)
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT COUNT(*),COUNT(*) FILTER (WHERE `+successSQL+`),COUNT(*) FILTER (WHERE `+failureSQL+`),COUNT(DISTINCT NULLIF(username,'')),COUNT(DISTINCT ip),COALESCE(AVG(duration_ms),0),COALESCE(percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms),0) FROM t_audit_event`+clause, args...).Scan(&result.Total, &result.Success, &result.Failed, &result.UniqueUsers, &result.UniqueIPs, &result.AverageMS, &result.P95MS)
 	if err != nil {
 		return err
 	}
@@ -190,7 +202,7 @@ func (m *Module) loadSummaryTrend(ctx context.Context, f Filter, clause string, 
 	// Use the exclusive end as a sentinel so those rows cannot enter the last bin.
 	starts = append(starts, *f.To)
 	bucketArgs := append(append([]any{}, args...), starts)
-	query := fmt.Sprintf(`SELECT width_bucket(occurred_at,$%d::bigint[]),COUNT(*) FILTER (WHERE `+successSQL+`),COUNT(*) FILTER (WHERE `+failureSQL+`),COUNT(*) FILTER (WHERE `+challengeSQL+`) FROM t_audit_event`, len(bucketArgs))
+	query := fmt.Sprintf(`SELECT width_bucket(created_at,$%d::bigint[]),COUNT(*) FILTER (WHERE `+successSQL+`),COUNT(*) FILTER (WHERE `+failureSQL+`),COUNT(*) FILTER (WHERE `+challengeSQL+`) FROM t_audit_event`, len(bucketArgs))
 	rows, err := m.store.SQL(ctx).Query(ctx, query+clause+" GROUP BY 1", bucketArgs...)
 	if err != nil {
 		return err
@@ -212,12 +224,15 @@ func (m *Module) loadSummaryTrend(ctx context.Context, f Filter, clause string, 
 
 func (m *Module) loadSummaryHeatmap(ctx context.Context, f Filter, clause string, args []any, result *Summary) error {
 	result.Heatmap, result.HeatmapGranularity = heatCells(f)
-	thresholds := make([]int64, len(result.Heatmap))
+	thresholds := make([]int64, len(result.Heatmap), len(result.Heatmap)+1)
 	for i, cell := range result.Heatmap {
 		thresholds[i] = cell.StartedAt
 	}
+	// A one-sided filter may gain newer rows after we read its matching extents.
+	// Use the exclusive end as a sentinel so those rows cannot enter the last cell.
+	thresholds = append(thresholds, *f.To)
 	heatArgs := append(append([]any{}, args...), thresholds)
-	rows, err := m.store.SQL(ctx).Query(ctx, fmt.Sprintf("SELECT width_bucket(occurred_at,$%d::bigint[]),COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+"),COUNT(*) FILTER (WHERE "+challengeSQL+") FROM t_audit_event", len(heatArgs))+clause+" GROUP BY 1", heatArgs...)
+	rows, err := m.store.SQL(ctx).Query(ctx, fmt.Sprintf("SELECT width_bucket(created_at,$%d::bigint[]),COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+"),COUNT(*) FILTER (WHERE "+challengeSQL+") FROM t_audit_event", len(heatArgs))+clause+" GROUP BY 1", heatArgs...)
 	if err != nil {
 		return err
 	}
@@ -241,7 +256,13 @@ func (m *Module) breakdown(ctx context.Context, clause string, args []any, field
 	if field != "module" && field != "username" && field != "ip" {
 		return nil, ErrFilter
 	}
-	clause += " AND " + field + " <> ''"
+	selectExpr := field
+	if field == "ip" {
+		clause += " AND ip IS NOT NULL"
+		selectExpr = "HOST(ip)"
+	} else {
+		clause += " AND " + field + " <> ''"
+	}
 	extra := ""
 	if minimum > 0 {
 		args = append(append([]any{}, args...), minimum)
@@ -251,7 +272,7 @@ func (m *Module) breakdown(ctx context.Context, clause string, args []any, field
 	if field == "username" {
 		ranking = "3 DESC,2 DESC,1"
 	}
-	rows, err := m.store.SQL(ctx).Query(ctx, "SELECT "+field+",COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+") FROM t_audit_event"+clause+" GROUP BY "+field+extra+" ORDER BY "+ranking+" LIMIT 10", args...)
+	rows, err := m.store.SQL(ctx).Query(ctx, "SELECT "+selectExpr+",COUNT(*),COUNT(*) FILTER (WHERE "+failureSQL+") FROM t_audit_event"+clause+" GROUP BY "+field+extra+" ORDER BY "+ranking+" LIMIT 10", args...)
 	if err != nil {
 		return nil, err
 	}

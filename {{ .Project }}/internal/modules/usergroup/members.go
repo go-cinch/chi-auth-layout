@@ -14,16 +14,6 @@ import (
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
-func groupFields(fields report.Fields) (report.Fields, error) {
-	if err := fields.Validate("actions", "users", "member_count", "member_preview"); err != nil {
-		return nil, err
-	}
-	if fields == nil {
-		return report.Fields{"actions", "users"}, nil
-	}
-	return fields, nil
-}
-
 func (m *Module) enrich(ctx context.Context, executor db.SQLExecutor, items []UserGroup, fields report.Fields) error {
 	if len(items) == 0 {
 		return nil
@@ -31,7 +21,6 @@ func (m *Module) enrich(ctx context.Context, executor db.SQLExecutor, items []Us
 	ids := make([]int64, 0, len(items))
 	codes := []string{}
 	for i := range items {
-		items[i].fields = fields
 		ids = append(ids, items[i].ID)
 		codes = append(codes, items[i].ActionCodes...)
 	}
@@ -173,22 +162,7 @@ func (m *Module) ListMembers(ctx context.Context, id int64, input ListMembersInp
 	return result, rows.Err()
 }
 
-func replaceUsers(ctx context.Context, executor db.SQLExecutor, groupID int64, users []int64) error {
-	if _, err := executor.Exec(ctx, `DELETE FROM t_user_user_group_relation WHERE user_group_id = $1`, groupID); err != nil {
-		return fmt.Errorf("replace user group members: %w", err)
-	}
-	for _, userID := range users {
-		if _, err := executor.Exec(ctx, `INSERT INTO t_user_user_group_relation (user_id, user_group_id) VALUES ($1, $2)`, userID, groupID); err != nil {
-			return fmt.Errorf("add user group member: %w", err)
-		}
-	}
-	return nil
-}
-
 func memberDelta(input UpdateUserGroupInput) ([]int64, []int64, error) {
-	if input.UserIDs != nil && (input.AddUserIDs != nil || input.RemoveUserIDs != nil) {
-		return nil, nil, ErrInvalid
-	}
 	normalize := func(values *[]int64) ([]int64, error) {
 		result := []int64{}
 		if values == nil {
@@ -234,9 +208,11 @@ func applyMemberDelta(ctx context.Context, executor db.SQLExecutor, id int64, ad
 		}
 	}
 	if len(added) > 0 {
+		ordered := append([]int64(nil), added...)
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
 		_, err := executor.Exec(ctx, `INSERT INTO t_user_user_group_relation (user_group_id, user_id)
    SELECT $1, user_id FROM unnest($2::bigint[]) AS users(user_id)
-   ON CONFLICT (user_id, user_group_id) DO NOTHING`, id, added)
+   ON CONFLICT (user_id, user_group_id) DO NOTHING`, id, ordered)
 		if err != nil {
 			var pgError *pgconn.PgError
 			if errors.As(err, &pgError) && pgError.Code == "23503" {

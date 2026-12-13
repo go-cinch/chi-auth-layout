@@ -34,7 +34,7 @@ func TestOpenAPIServersUseRuntimeEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	module, err := New(cfg.HTTP.Docs.Servers)
+	module, err := New(cfg.HTTP.Docs.Servers, pagination.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +73,7 @@ func TestOpenAPIServersUseRuntimeEnvironment(t *testing.T) {
 	if !reflect.DeepEqual(original["paths"], document["paths"]) || !reflect.DeepEqual(original["components"], document["components"]) {
 		t.Fatal("runtime rendering changed API definitions")
 	}
-	empty, err := renderOpenAPI(embedded, nil)
+	empty, err := renderOpenAPI(embedded, nil, pagination.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -81,7 +81,7 @@ func TestOpenAPIServersUseRuntimeEnvironment(t *testing.T) {
 	if err != nil || len(cleared["servers"].([]any)) != 0 {
 		t.Fatalf("empty server list: %s, %v", empty, err)
 	}
-	if _, err := renderOpenAPI([]byte("openapi: ["), nil); err == nil {
+	if _, err := renderOpenAPI([]byte("openapi: ["), nil, pagination.Limits{}); err == nil {
 		t.Fatal("malformed document accepted")
 	}
 }

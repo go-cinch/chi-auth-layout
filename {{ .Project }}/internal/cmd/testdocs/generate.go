@@ -52,7 +52,6 @@ type opKey struct {
 
 type operationObs struct {
 	tag               string
-	module            string
 	handlerFunc       string
 	handlerFile       string
 	handlerLine       int
@@ -257,7 +256,6 @@ func buildOpenAPI(records []trafficRecord, sourceIdx *sourceIndex, cfgMeta *conf
 		if !ok {
 			obs = &operationObs{
 				tag:               titleTag(rec.Tag),
-				module:            rec.Module,
 				public:            rec.Public,
 				idempotent:        rec.Idempotent,
 				staticPathParams:  make(map[string]map[string]any),

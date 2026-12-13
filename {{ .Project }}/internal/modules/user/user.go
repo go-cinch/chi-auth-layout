@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -19,6 +19,7 @@ import (
 
 	"{{ .Computed.module_name_final }}/internal/common/code"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
+	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 	actionmodule "{{ .Computed.module_name_final }}/internal/modules/action"
 	authmodule "{{ .Computed.module_name_final }}/internal/modules/auth"
@@ -42,7 +43,7 @@ const (
 
 type User struct {
 	selectedFields    report.Fields
-	selectedActions   string
+	selectedActions   []string
 	selectedMetadata  []byte
 	LoginCount        int64               `json:"login_count"`
 	ID                int64               `json:"id"`
@@ -61,6 +62,7 @@ type User struct {
 	ActionCodes       []string            `json:"action_codes"`
 	Actions           []ActionView        `json:"actions"`
 	PermissionSources *[]PermissionSource `json:"permission_sources,omitempty"`
+	Manageable        *bool               `json:"manageable,omitempty"`
 }
 
 type ActionView struct {
@@ -71,9 +73,6 @@ type ActionView struct {
 	Name      string `json:"name"`
 	Group     string `json:"group"`
 	Word      string `json:"word"`
-	Resource  string `json:"resource"`
-	Menu      string `json:"menu"`
-	Button    string `json:"button"`
 }
 
 type RoleView struct {
@@ -151,7 +150,6 @@ type PasswordFailureClearer interface {
 
 type Actions interface {
 	DefaultUserCodes(context.Context, []string) ([]string, error)
-	SplitCodes(string) []string
 	Lookup(context.Context, db.SQLExecutor, []string) ([]actionmodule.Action, error)
 	ValidateCodes(context.Context, db.SQLExecutor, []string) ([]string, error)
 }
@@ -175,18 +173,19 @@ func (m *Module) Get(ctx context.Context, id int64) (*User, error) {
 	if id <= 0 {
 		return nil, ErrInvalid
 	}
-	return m.lookup(ctx, m.store.SQL(ctx), id, true)
+	value, err := m.lookup(ctx, m.store.SQL(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.enrichManageable(ctx, []*User{value}); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
-func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, effectiveStatus bool) (*User, error) {
-	args := []any{id}
-	now := ""
-	if effectiveStatus {
-		now = "$2"
-		args = append(args, time.Now().UnixMilli())
-	}
-	query := "SELECT " + userReadColumns(now) + " FROM t_user WHERE id = $1"
-	value, err := m.scan(executor.QueryRow(ctx, query, args...))
+func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64) (*User, error) {
+	query := "SELECT " + userReadColumns(db.NowMSExpr) + " FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1"
+	value, err := m.scan(executor.QueryRow(ctx, query, id))
 	if err != nil {
 		return nil, err
 	}
@@ -197,11 +196,13 @@ func (m *Module) lookup(ctx context.Context, executor db.SQLExecutor, id int64, 
 	value.Actions = actionViews(actions)
 	if value.RoleID != nil {
 		found, lookupErr := m.roles.Lookup(ctx, executor, *value.RoleID)
-		err = lookupErr
-		if err != nil {
-			return nil, err
+		if errors.Is(lookupErr, rolemodule.ErrNotFound) {
+			value.RoleID = nil
+		} else if lookupErr != nil {
+			return nil, lookupErr
+		} else {
+			value.Role = roleView(found)
 		}
-		value.Role = roleView(found)
 	}
 	return value, nil
 }
@@ -210,11 +211,12 @@ func (m *Module) scan(row interface{ Scan(...any) error }) (*User, error) {
 	var value User
 	var createdAt, updatedAt int64
 	var roleID pgtype.Int8
-	var codes string
+	var codes []string
+	var email pgtype.Text
 	var lastLoggedInAt pgtype.Int8
 	var metadata []byte
 	err := row.Scan(
-		&value.ID, &createdAt, &updatedAt, &roleID, &codes, &value.Username,
+		&value.ID, &createdAt, &updatedAt, &roleID, &codes, &value.Username, &email,
 		&value.Code, &lastLoggedInAt, &value.Status, &metadata, &value.Wrong, &value.LoginCount,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -225,6 +227,10 @@ func (m *Module) scan(row interface{ Scan(...any) error }) (*User, error) {
 	}
 	value.CreatedAt = createdAt
 	value.UpdatedAt = updatedAt
+	if email.Valid {
+		addr := email.String
+		value.Email = &addr
+	}
 	if err := json.Unmarshal(metadata, &value.Metadata); err != nil {
 		return nil, fmt.Errorf("decode user metadata: %w", err)
 	}
@@ -235,7 +241,7 @@ func (m *Module) scan(row interface{ Scan(...any) error }) (*User, error) {
 		milliseconds := lastLoggedInAt.Int64
 		value.LastLoggedInAt = &milliseconds
 	}
-	value.ActionCodes = m.actions.SplitCodes(codes)
+	value.ActionCodes = actionmodule.NormalizeCodes(codes)
 	if roleID.Valid {
 		value.RoleID = &roleID.Int64
 	}
@@ -246,17 +252,37 @@ func (m *Module) Create(ctx context.Context, input CreateUserInput) (*User, erro
 	if input.ActionBindings != nil && len(input.ActionCodes) > 0 {
 		return nil, ErrInvalid
 	}
-	username := strings.TrimSpace(input.Username)
+	username := strings.ToLower(strings.TrimSpace(input.Username))
 	if !validUsername(username) || !validPassword(input.Password) {
 		return nil, ErrInvalid
 	}
 	input.Username = username
-	metadata, err := encodeMetadata(withoutLockMetadata(input.Metadata))
+	if hasReservedMetadataKey(input.Metadata) {
+		return nil, ErrInvalid
+	}
+	metadata, err := encodeMetadata(input.Metadata)
 	if err != nil {
 		return nil, ErrInvalid
 	}
+	password, err := authmodule.HashPassword(input.Password)
+	if err != nil {
+		return nil, fmt.Errorf("create user: %w", err)
+	}
 	var value *User
 	err = m.store.MutationTx(ctx, func(ctx context.Context) error {
+		if input.RoleID != nil || len(input.ActionCodes) > 0 || input.ActionBindings != nil {
+			if err := authn.RequirePermissionOperation(ctx, m.administration, "user", "create"); err != nil {
+				return err
+			}
+		}
+		if err := m.validateRole(ctx, m.store.SQL(ctx), input.RoleID); err != nil {
+			return err
+		}
+		if input.RoleID != nil && *input.RoleID > 0 {
+			if err := authn.RequireRoleAllowed(ctx, m.administration, *input.RoleID); err != nil {
+				return err
+			}
+		}
 		if input.ActionBindings != nil {
 			codes, err := actionmodule.ResolveAssignment(ctx, m.actions, "user", "create", *input.ActionBindings)
 			if errors.Is(err, actionmodule.ErrInvalid) {
@@ -267,15 +293,6 @@ func (m *Module) Create(ctx context.Context, input CreateUserInput) (*User, erro
 			}
 			input.ActionCodes = codes
 		}
-
-		if input.RoleID != nil || len(input.ActionCodes) > 0 {
-			if err := authn.RequirePermissionOperation(ctx, m.administration, "user", "create"); err != nil {
-				return err
-			}
-		}
-		if err := m.validateRole(ctx, m.store.SQL(ctx), input.RoleID); err != nil {
-			return err
-		}
 		codes, err := m.actions.ValidateCodes(ctx, m.store.SQL(ctx), input.ActionCodes)
 		if errors.Is(err, actionmodule.ErrNotFound) {
 			return ErrActionNotFound
@@ -283,11 +300,10 @@ func (m *Module) Create(ctx context.Context, input CreateUserInput) (*User, erro
 		if err != nil {
 			return err
 		}
-		codes, err = m.actions.DefaultUserCodes(ctx, codes)
-		if err != nil {
+		if err := authn.RequireActionCodesAllowed(ctx, m.administration, codes); err != nil {
 			return err
 		}
-		password, err := authmodule.HashPassword(input.Password)
+		codes, err = m.actions.DefaultUserCodes(ctx, codes)
 		if err != nil {
 			return err
 		}
@@ -302,8 +318,8 @@ func (m *Module) Create(ctx context.Context, input CreateUserInput) (*User, erro
 			if err != nil {
 				return err
 			}
-			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, action, username, code, password, status, metadata, wrong) VALUES ($1, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint, $2, $3, $4, $5, $6, $7, $8, 0) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
-				id, nullableRole(input.RoleID), strings.Join(codes, ","), input.Username, userCode, string(password), StatusActive, metadata)
+			result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user (id, created_at, updated_at, role_id, username, code, status, metadata) VALUES ($1, `+db.NowMSExpr+`, `+db.NowMSExpr+`, $2, $3, $4, $5, $6) ON CONFLICT ON CONSTRAINT uk_user_code DO NOTHING`,
+				id, nullableRole(input.RoleID), input.Username, userCode, StatusActive, metadata)
 			if err != nil {
 				return mapWriteError(err)
 			}
@@ -316,7 +332,13 @@ func (m *Module) Create(ctx context.Context, input CreateUserInput) (*User, erro
 		if !inserted {
 			return errors.New("generate unique user code")
 		}
-		value, err = m.lookup(ctx, m.store.SQL(ctx), id, false)
+		if _, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_user_security (user_id, password_hash) VALUES ($1, $2)`, id, string(password)); err != nil {
+			return err
+		}
+		if err := insertUserActions(ctx, m.store.SQL(ctx), id, codes); err != nil {
+			return err
+		}
+		value, err = m.lookup(ctx, m.store.SQL(ctx), id)
 		return err
 	})
 	if err != nil {
@@ -336,7 +358,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserInput) (*
 		return nil, ErrInvalid
 	}
 	if input.Username != nil {
-		value := strings.TrimSpace(*input.Username)
+		value := strings.ToLower(strings.TrimSpace(*input.Username))
 		if !validUsername(value) {
 			return nil, ErrInvalid
 		}
@@ -344,10 +366,8 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserInput) (*
 	}
 	var metadata string
 	if input.Metadata != nil {
-		for _, key := range userActionMetadataKeys {
-			if _, present := (*input.Metadata)[key]; present {
-				return nil, ErrInvalid
-			}
+		if hasReservedMetadataKey(*input.Metadata) {
+			return nil, ErrInvalid
 		}
 		var err error
 		metadata, err = encodeMetadata(*input.Metadata)
@@ -360,22 +380,14 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserInput) (*
 		if input.RoleID != nil || input.ActionCodes != nil || input.ActionBindings != nil {
 			actionmodule.MarkPermissionMutation(ctx)
 		}
-		if input.ActionBindings != nil {
-			codes, err := actionmodule.ResolveAssignment(ctx, m.actions, "user", "update", *input.ActionBindings)
-			if errors.Is(err, actionmodule.ErrInvalid) {
-				return ErrInvalid
-			}
-			if err != nil {
-				return err
-			}
-			input.ActionCodes = &codes
-		}
-
 		if err := m.requireEditControl(ctx, "edit"); err != nil {
 			return err
 		}
-		sets := make([]string, 0, 8)
-		args := make([]any, 0, 9)
+		if err := authn.RequireUserAllowed(ctx, m.administration, id); err != nil {
+			return err
+		}
+		sets := make([]string, 0, 7)
+		args := make([]any, 0, 8)
 		add := func(column string, field any) {
 			args = append(args, field)
 			sets = append(sets, column+" = $"+strconv.Itoa(len(args)))
@@ -387,24 +399,42 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserInput) (*
 			if err := m.validateRole(ctx, m.store.SQL(ctx), input.RoleID); err != nil {
 				return err
 			}
+			if *input.RoleID > 0 {
+				if err := authn.RequireRoleAllowed(ctx, m.administration, *input.RoleID); err != nil {
+					return err
+				}
+			}
 			add("role_id", nullableRole(input.RoleID))
 		}
+		if input.ActionBindings != nil {
+			codes, err := actionmodule.ResolveAssignment(ctx, m.actions, "user", "update", *input.ActionBindings)
+			if errors.Is(err, actionmodule.ErrInvalid) {
+				return ErrInvalid
+			}
+			if err != nil {
+				return err
+			}
+			input.ActionCodes = &codes
+		}
+		var validatedCodes []string
 		if input.ActionCodes != nil {
-			codes, err := m.actions.ValidateCodes(ctx, m.store.SQL(ctx), *input.ActionCodes)
+			var err error
+			validatedCodes, err = m.actions.ValidateCodes(ctx, m.store.SQL(ctx), *input.ActionCodes)
 			if errors.Is(err, actionmodule.ErrNotFound) {
 				return ErrActionNotFound
 			}
 			if err != nil {
 				return err
 			}
-			add("action", strings.Join(codes, ","))
+			if err := authn.RequireActionCodesAllowed(ctx, m.administration, validatedCodes); err != nil {
+				return err
+			}
 		}
 		if input.Metadata != nil {
-			args = append(args, metadata, userActionMetadataKeys)
-			// Replace editable keys and preserve action-owned values from the current row.
-			sets = append(sets, fmt.Sprintf("metadata = $%d::jsonb || COALESCE((SELECT jsonb_object_agg(key, value) FROM jsonb_each(t_user.metadata) WHERE key = ANY($%d::text[])), '{}'::jsonb)", len(args)-1, len(args)))
+			args = append(args, metadata)
+			sets = append(sets, fmt.Sprintf("metadata = $%d::jsonb", len(args)))
 		}
-		add("updated_at", time.Now().UnixMilli())
+		sets = append(sets, "updated_at = "+db.NowMSExpr)
 		args = append(args, id)
 		query := "UPDATE t_user SET " + strings.Join(sets, ", ") + " WHERE id = $" + strconv.Itoa(len(args))
 		result, err := m.store.SQL(ctx).Exec(ctx, query, args...)
@@ -415,7 +445,12 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateUserInput) (*
 		if count == 0 {
 			return ErrNotFound
 		}
-		value, err = m.lookup(ctx, m.store.SQL(ctx), id, false)
+		if input.ActionCodes != nil {
+			if err := replaceUserActions(ctx, m.store.SQL(ctx), id, validatedCodes); err != nil {
+				return err
+			}
+		}
+		value, err = m.lookup(ctx, m.store.SQL(ctx), id)
 		return err
 	})
 	if err != nil {
@@ -434,16 +469,35 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 	}
 
 	operation := func(ctx context.Context) error {
-		if err := authn.LockPermissionMutation(ctx, m.administration); err != nil {
+		if err := authn.RequirePermissionOperation(ctx, m.administration, "user", "delete"); err != nil {
 			return err
 		}
-		// Keep sender detachment and its timestamp in the same transaction as
-		// account deletion; parent locks also block concurrent message creation.
-		if _, err := m.store.SQL(ctx).Exec(ctx, `SELECT id FROM t_user WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids); err != nil {
+		if err := authn.RequireUsersAllowed(ctx, m.administration, ids); err != nil {
+			return err
+		}
+		// Lock t_user FOR NO KEY UPDATE first (compatible with FOR KEY SHARE in msg.DeleteSent),
+		// detach sent messages in ascending id order, then upgrade t_user to FOR UPDATE before
+		// cleaning child tables with independent concurrent writers in their global lock orders.
+		if _, err := m.store.SQL(ctx).Exec(ctx, `SELECT id FROM t_user WHERE id = ANY($1) ORDER BY id FOR NO KEY UPDATE`, ids); err != nil {
 			return fmt.Errorf("lock deleted users: %w", err)
 		}
-		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_msg SET sender_id = NULL, updated_at = $2 WHERE sender_id = ANY($1)`, ids, time.Now().UnixMilli()); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `WITH doomed AS (
+			SELECT id FROM t_msg WHERE sender_id = ANY($1) ORDER BY id FOR NO KEY UPDATE
+		) UPDATE t_msg m SET sender_id = NULL, updated_at = `+db.NowMSExpr+` FROM doomed WHERE m.id = doomed.id`, ids); err != nil {
 			return fmt.Errorf("detach deleted senders: %w", err)
+		}
+		if _, err := m.store.SQL(ctx).Exec(ctx, `SELECT id FROM t_user WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids); err != nil {
+			return fmt.Errorf("upgrade deleted user locks: %w", err)
+		}
+		if _, err := m.store.SQL(ctx).Exec(ctx, `WITH doomed AS (
+			SELECT msg_id, user_id FROM t_msg_recipient WHERE user_id = ANY($1) ORDER BY msg_id, user_id FOR UPDATE
+		) DELETE FROM t_msg_recipient r USING doomed WHERE r.msg_id = doomed.msg_id AND r.user_id = doomed.user_id`, ids); err != nil {
+			return fmt.Errorf("delete user message recipients: %w", err)
+		}
+		if _, err := m.store.SQL(ctx).Exec(ctx, `WITH doomed AS (
+			SELECT id FROM t_mail_template_version WHERE published_by = ANY($1) ORDER BY id FOR NO KEY UPDATE
+		) UPDATE t_mail_template_version v SET published_by = NULL FROM doomed WHERE v.id = doomed.id`, ids); err != nil {
+			return fmt.Errorf("detach deleted mail template publishers: %w", err)
 		}
 		result, err := m.store.SQL(ctx).Exec(ctx, `DELETE FROM t_user WHERE id = ANY($1)`, ids)
 		if err != nil {
@@ -473,6 +527,9 @@ func (m *Module) List(ctx context.Context, input ListUsersInput) (*ListUsersResu
 	if !validTimeRange(input.CreatedFrom, input.CreatedTo) || !validTimeRange(input.LastLoggedInFrom, input.LastLoggedInTo) {
 		return nil, ErrInvalid
 	}
+	if strings.ContainsRune(input.Q, 0) || strings.ContainsRune(input.Username, 0) || strings.ContainsRune(input.Code, 0) {
+		return nil, ErrInvalid
+	}
 	for _, status := range input.Statuses {
 		if !validStatus(status) {
 			return nil, ErrInvalid
@@ -483,9 +540,8 @@ func (m *Module) List(ctx context.Context, input ListUsersInput) (*ListUsersResu
 	if !inRange {
 		return value, nil
 	}
-	now := time.Now().UnixMilli()
-	where, args := filters(input, now)
-	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_user"+where, args...).Scan(&value.Total); err != nil {
+	where, args := filters(input)
+	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_user AS u"+where, args...).Scan(&value.Total); err != nil {
 		return nil, fmt.Errorf("count users: %w", err)
 	}
 	offset := int64(page-1) * int64(size)
@@ -493,14 +549,13 @@ func (m *Module) List(ctx context.Context, input ListUsersInput) (*ListUsersResu
 		return value, nil
 	}
 	if input.Fields != nil {
-		items, err := m.listSelected(ctx, input.Fields, where, args, now, size, offset)
+		items, err := m.listSelected(ctx, input.Fields, where, args, size, offset)
 		value.Items = items
 		return value, err
 	}
-	args = append(args, now)
-	columns := userReadColumns("$" + strconv.Itoa(len(args)))
+	columns := userReadColumns(db.NowMSExpr)
 	args = append(args, size, offset)
-	query := "SELECT " + columns + " FROM t_user" + where + " ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
+	query := "SELECT " + columns + " FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id" + where + " ORDER BY u.id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
 	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
@@ -520,27 +575,42 @@ func (m *Module) List(ctx context.Context, input ListUsersInput) (*ListUsersResu
 	if err := m.enrichList(ctx, value.Items, nil); err != nil {
 		return nil, err
 	}
+	if err := m.enrichManageableSlice(ctx, value.Items); err != nil {
+		return nil, err
+	}
 	return value, nil
 }
 
+const userActionsSelectSQL = `ARRAY(SELECT a.code FROM t_user_action_relation AS ua JOIN t_action AS a ON a.id = ua.action_id WHERE ua.user_id = u.id ORDER BY ua.action_id)`
+
 func userReadColumns(now string) string {
 	status, metadata := lockStatusColumns(now)
-	return "id, created_at, updated_at, role_id, action, username, code, last_logged_in_at, " + status + ", " + metadata + ", wrong, login_count"
+	return "u.id, u.created_at, u.updated_at, u.role_id, " + userActionsSelectSQL + ", u.username, u.email, u.code, u.last_logged_in_at, " + status + ", " + metadata + ", s.password_fail_count, s.login_count"
 }
 
 func lockStatusColumns(now string) (string, string) {
 	if now == "" {
-		return "status", "metadata"
+		return "u.status", projectedMetadataSQL("")
 	}
 	expired := expiredLockSQL(now)
-	return "CASE WHEN " + expired + " THEN 1 ELSE status END",
-		"CASE WHEN " + expired + " THEN metadata - 'lock_expired_at' ELSE metadata END"
+	return "CASE WHEN " + expired + " THEN 1 ELSE u.status END", projectedMetadataSQL(expired)
+}
+
+func projectedMetadataSQL(expired string) string {
+	lockCond := "u.status = 2 AND u.lock_expired_at IS NOT NULL"
+	if expired != "" {
+		lockCond += " AND NOT " + expired
+	}
+	return "(u.metadata || COALESCE(s.metadata, '{}'::jsonb)" +
+		" || CASE WHEN " + lockCond + " THEN jsonb_build_object('lock_expired_at', u.lock_expired_at) ELSE '{}'::jsonb END" +
+		" || CASE WHEN s.password_change_fail_count > 0 THEN jsonb_build_object('password_change_failures', s.password_change_fail_count) ELSE '{}'::jsonb END" +
+		" || CASE WHEN s.frozen_until IS NOT NULL THEN jsonb_build_object('security_frozen_until', s.frozen_until) ELSE '{}'::jsonb END)"
 }
 
 // User reads report effective status without writing. Authentication persists
 // expiration for the relevant user through auth.unlockExpiredUser.
 func expiredLockSQL(nowPlaceholder string) string {
-	return "(status = 2 AND CASE WHEN metadata ->> 'lock_expired_at' ~ '^[0-9]+$' THEN (metadata ->> 'lock_expired_at')::numeric ELSE 0 END BETWEEN 1 AND " + nowPlaceholder + ")"
+	return "(u.status = 2 AND u.lock_expired_at BETWEEN 1 AND " + nowPlaceholder + ")"
 }
 
 func (m *Module) SummariesByGroup(ctx context.Context, executor db.SQLExecutor, groupID int64) ([]Summary, error) {
@@ -630,18 +700,18 @@ func nullableRole(roleID *int64) any {
 	return *roleID
 }
 
-func filters(input ListUsersInput, now int64) (string, []any) {
+func filters(input ListUsersInput) (string, []any) {
 	parts := make([]string, 0, 3)
 	args := make([]any, 0, 3)
 	if strings.TrimSpace(input.Q) != "" {
 		args = append(args, like(input.Q))
-		parts = append(parts, "(LOWER(username) LIKE LOWER($1) ESCAPE '!' OR LOWER(code) LIKE LOWER($1) ESCAPE '!')")
+		parts = append(parts, "(LOWER(u.username) LIKE LOWER($1) ESCAPE '!' OR LOWER(u.code) LIKE LOWER($1) ESCAPE '!')")
 	}
 	for _, field := range []struct {
 		column, value string
 		multiple      bool
 	}{
-		{"username", input.Username, false}, {"code", input.Code, true},
+		{"u.username", input.Username, false}, {"u.code", input.Code, true},
 	} {
 		if strings.TrimSpace(field.value) == "" {
 			continue
@@ -653,46 +723,75 @@ func filters(input ListUsersInput, now int64) (string, []any) {
 		args = append(args, like(field.value))
 		parts = append(parts, "LOWER("+field.column+") LIKE LOWER($"+strconv.Itoa(len(args))+") ESCAPE '!'")
 	}
-	statusColumn := "status"
-	if len(input.Statuses) > 0 {
-		args = append(args, now)
-		statusColumn = "(CASE WHEN " + expiredLockSQL("$"+strconv.Itoa(len(args))) + " THEN 1 ELSE status END)"
-	}
-	if len(input.Statuses) == 1 {
-		args = append(args, input.Statuses[0])
-		parts = append(parts, statusColumn+" = $"+strconv.Itoa(len(args)))
-	} else if len(input.Statuses) > 1 {
-		args = append(args, input.Statuses)
-		parts = append(parts, statusColumn+" = ANY($"+strconv.Itoa(len(args))+")")
+	if clause := statusFilterSQL(input.Statuses); clause != "" {
+		parts = append(parts, clause)
 	}
 	if input.CreatedFrom != nil {
 		args = append(args, *input.CreatedFrom)
-		parts = append(parts, "created_at >= $"+strconv.Itoa(len(args)))
+		parts = append(parts, "u.created_at >= $"+strconv.Itoa(len(args)))
 	}
 	if input.CreatedTo != nil {
 		args = append(args, *input.CreatedTo)
-		parts = append(parts, "created_at < $"+strconv.Itoa(len(args)))
+		parts = append(parts, "u.created_at < $"+strconv.Itoa(len(args)))
 	}
 	// Missing and zero timestamps mean the account has never completed a login.
 	if input.LastLoggedInFrom != nil || input.LastLoggedInTo != nil {
-		parts = append(parts, "last_logged_in_at > 0")
+		parts = append(parts, "u.last_logged_in_at > 0")
 	}
 	if input.LastLoggedInFrom != nil {
 		args = append(args, *input.LastLoggedInFrom)
-		parts = append(parts, "last_logged_in_at >= $"+strconv.Itoa(len(args)))
+		parts = append(parts, "u.last_logged_in_at >= $"+strconv.Itoa(len(args)))
 	}
 	if input.LastLoggedInTo != nil {
 		args = append(args, *input.LastLoggedInTo)
-		parts = append(parts, "last_logged_in_at < $"+strconv.Itoa(len(args)))
+		parts = append(parts, "u.last_logged_in_at < $"+strconv.Itoa(len(args)))
 	}
 	if input.ExcludeUserGroupID != nil {
 		args = append(args, *input.ExcludeUserGroupID)
-		parts = append(parts, "NOT EXISTS (SELECT 1 FROM t_user_user_group_relation r WHERE r.user_id = t_user.id AND r.user_group_id = $"+strconv.Itoa(len(args))+")")
+		parts = append(parts, "NOT EXISTS (SELECT 1 FROM t_user_user_group_relation r WHERE r.user_id = u.id AND r.user_group_id = $"+strconv.Itoa(len(args))+")")
 	}
 	if len(parts) == 0 {
 		return "", args
 	}
 	return " WHERE " + strings.Join(parts, " AND "), args
+}
+
+// statusFilterSQL rewrites effective-status filtering into sargable predicates on
+// u.status so PostgreSQL can use idx_user_status instead of evaluating a CASE expression per row.
+func statusFilterSQL(statuses []int16) string {
+	var hasPending, hasActive, hasLocked bool
+	for _, status := range statuses {
+		switch status {
+		case StatusPending:
+			hasPending = true
+		case StatusActive:
+			hasActive = true
+		case StatusLocked:
+			hasLocked = true
+		}
+	}
+	switch {
+	case !hasPending && !hasActive && !hasLocked:
+		return ""
+	case hasPending && hasActive && hasLocked:
+		return "u.status IN (0, 1, 2)"
+	case hasPending && !hasActive && !hasLocked:
+		return "u.status = 0"
+	case !hasPending && hasActive && hasLocked:
+		return "u.status IN (1, 2)"
+	}
+	expiredLock := expiredLockSQL(db.NowMSExpr)
+	activeLock := "(u.status = 2 AND (u.lock_expired_at IS NULL OR u.lock_expired_at = 0 OR u.lock_expired_at > " + db.NowMSExpr + "))"
+	switch {
+	case hasPending && hasActive:
+		return "(u.status IN (0, 1) OR " + expiredLock + ")"
+	case hasPending && hasLocked:
+		return "(u.status = 0 OR " + activeLock + ")"
+	case hasActive:
+		return "(u.status = 1 OR " + expiredLock + ")"
+	default:
+		return activeLock
+	}
 }
 
 func like(value string) string {
@@ -736,7 +835,8 @@ func splitFilterValues(value string) []string {
 }
 
 func validUsername(value string) bool {
-	return strings.TrimSpace(value) != ""
+	trimmed := strings.TrimSpace(value)
+	return trimmed != "" && !strings.ContainsRune(trimmed, 0) && utf8.RuneCountInString(trimmed) <= 256
 }
 
 func validPassword(value string) bool { return strings.TrimSpace(value) != "" }
@@ -747,14 +847,13 @@ func allNil(input UpdateUserInput) bool {
 	return input.Username == nil && input.RoleID == nil && input.ActionCodes == nil && input.ActionBindings == nil && input.Metadata == nil
 }
 
-func withoutLockMetadata(value map[string]any) map[string]any {
-	result := make(map[string]any, len(value))
-	for key, item := range value {
-		if key != "lock_expired_at" {
-			result[key] = item
+func hasReservedMetadataKey(value map[string]any) bool {
+	for _, key := range userActionMetadataKeys {
+		if _, present := value[key]; present {
+			return true
 		}
 	}
-	return result
+	return false
 }
 
 func encodeMetadata(value map[string]any) (string, error) {
@@ -764,6 +863,9 @@ func encodeMetadata(value map[string]any) (string, error) {
 	encoded, err := json.Marshal(value)
 	if err != nil {
 		return "", err
+	}
+	if server.JSONContainsNUL(encoded) {
+		return "", errors.New("metadata contains NUL byte")
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(encoded, &decoded); err != nil {
@@ -827,10 +929,50 @@ func normalizeReferenceIDs(ids []int64) ([]int64, error) {
 	return result, nil
 }
 
+func insertUserActions(ctx context.Context, executor db.SQLExecutor, userID int64, codes []string) error {
+	codes = actionmodule.NormalizeCodes(codes)
+	if len(codes) == 0 {
+		return nil
+	}
+	result, err := executor.Exec(ctx, `INSERT INTO t_user_action_relation (user_id, action_id) SELECT $1, a.id FROM t_action AS a WHERE a.code = ANY($2) ORDER BY a.id ON CONFLICT (user_id, action_id) DO NOTHING`, userID, codes)
+	if err != nil {
+		return mapWriteError(err)
+	}
+	if result.RowsAffected() != int64(len(codes)) {
+		return ErrActionNotFound
+	}
+	return nil
+}
+
+func replaceUserActions(ctx context.Context, executor db.SQLExecutor, userID int64, codes []string) error {
+	codes = actionmodule.NormalizeCodes(codes)
+	if len(codes) == 0 {
+		_, err := executor.Exec(ctx, `DELETE FROM t_user_action_relation WHERE user_id = $1`, userID)
+		return err
+	}
+	if _, err := executor.Exec(ctx, `DELETE FROM t_user_action_relation WHERE user_id = $1 AND action_id NOT IN (SELECT id FROM t_action WHERE code = ANY($2))`, userID, codes); err != nil {
+		return err
+	}
+	if _, err := executor.Exec(ctx, `INSERT INTO t_user_action_relation (user_id, action_id) SELECT $1, a.id FROM t_action AS a WHERE a.code = ANY($2) ORDER BY a.id ON CONFLICT (user_id, action_id) DO NOTHING`, userID, codes); err != nil {
+		return mapWriteError(err)
+	}
+	return nil
+}
+
 func mapWriteError(err error) error {
 	var target *pgconn.PgError
-	if errors.As(err, &target) && target.Code == "23505" {
-		return ErrConflict
+	if errors.As(err, &target) {
+		switch target.Code {
+		case "23505":
+			return ErrConflict
+		case "23503":
+			switch target.ConstraintName {
+			case "fk_user_role":
+				return ErrRoleNotFound
+			case "fk_user_action_relation_action":
+				return ErrActionNotFound
+			}
+		}
 	}
 	return err
 }
@@ -841,7 +983,6 @@ func actionViews(values []actionmodule.Action) []ActionView {
 		result = append(result, ActionView{
 			ID: value.ID, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 			Code: value.Code, Name: value.Name, Group: value.Group, Word: value.Word,
-			Resource: value.Resource, Menu: value.Menu, Button: value.Button,
 		})
 	}
 	return result
@@ -861,7 +1002,6 @@ func actionViewsFromRole(values []rolemodule.ActionView) []ActionView {
 		result = append(result, ActionView{
 			ID: value.ID, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 			Code: value.Code, Name: value.Name, Group: value.Group, Word: value.Word,
-			Resource: value.Resource, Menu: value.Menu, Button: value.Button,
 		})
 	}
 	return result
@@ -880,7 +1020,6 @@ func orderedActions(codes []string, byCode map[string]ActionView) []ActionView {
 type PermissionAdministration interface {
 	RequireUserEditControl(context.Context, string) error
 	RequirePermissionEndpoint(context.Context, string, string) error
-	RequireAllPermissions(context.Context) error
 	RequirePermissionOperation(context.Context, string, string) error
 	LockPermissionMutation(context.Context) error
 }

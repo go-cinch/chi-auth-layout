@@ -23,40 +23,32 @@ func TestJSONHelpers(t *testing.T) {
 		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
 	}
 	recorder = httptest.NewRecorder()
-	WriteNoContent(recorder)
-	if recorder.Code != http.StatusNoContent || recorder.Body.Len() != 0 {
-		t.Fatalf("no content response = %d %q", recorder.Code, recorder.Body.String())
-	}
-	recorder = httptest.NewRecorder()
 	WriteJSON(recorder, http.StatusOK, func() {})
 	if recorder.Code != http.StatusInternalServerError {
 		t.Fatalf("encoding failure status = %d", recorder.Code)
 	}
 }
 
-func TestPasswordResetErrorHeader(t *testing.T) {
+func TestPasswordResetErrorCacheControl(t *testing.T) {
 	for _, test := range []struct {
-		name   string
-		err    error
-		status int
-		want   string
+		name      string
+		err       error
+		status    int
+		noStore   bool
 	}{
-		{"required", authn.ErrPasswordResetRequired, http.StatusForbidden, ""},
-		{"wrapped", fmt.Errorf("restricted: %w", authn.ErrPasswordResetRequired), http.StatusForbidden, ""},
-		{"unauthorized", apperror.Unauthorized, http.StatusUnauthorized, ""},
-		{"forbidden", apperror.Forbidden, http.StatusForbidden, ""},
+		{"required", authn.ErrPasswordResetRequired, http.StatusForbidden, true},
+		{"wrapped", fmt.Errorf("restricted: %w", authn.ErrPasswordResetRequired), http.StatusForbidden, true},
+		{"unauthorized", apperror.Unauthorized, http.StatusUnauthorized, false},
+		{"forbidden", apperror.Forbidden, http.StatusForbidden, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			response := httptest.NewRecorder()
 			WriteError(response, httptest.NewRequest("GET", "/msg/unread-count", nil), test.status, test.err)
-			if got := response.Header().Get("X-Password-Reset-Required"); got != test.want {
-				t.Fatalf("reset header = %q, want %q", got, test.want)
-			}
 			var body ErrorResponse
 			if response.Code != test.status || json.Unmarshal(response.Body.Bytes(), &body) != nil || body.ErrorCode != apperror.Code(test.err) {
 				t.Fatal("error response contract changed")
 			}
-			if test.want != "" && response.Header().Get("Cache-Control") != "no-store" {
+			if test.noStore && response.Header().Get("Cache-Control") != "no-store" {
 				t.Fatal("reset requirement response must not be cached")
 			}
 		})

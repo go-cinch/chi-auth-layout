@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 	"{{ .Computed.module_name_final }}/internal/common/config"
+	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 )
 
@@ -14,7 +15,7 @@ func TestModule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	module, err := New(cfg.HTTP.Docs.Servers)
+	module, err := New(cfg.HTTP.Docs.Servers, pagination.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}

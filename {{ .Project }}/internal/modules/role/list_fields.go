@@ -3,12 +3,13 @@ package role
 import (
 	"context"
 	"fmt"
+	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 	actionmodule "{{ .Computed.module_name_final }}/internal/modules/action"
 )
 
-var listFields = []string{"id", "created_at", "updated_at", "name", "word", "action_codes", "actions", "action_summaries"}
+var listFields = []string{"id", "created_at", "updated_at", "name", "word", "action_codes", "actions", "action_summaries", "manageable"}
 
 func listProjection(value *Role, fields report.Fields) report.Projection {
 	value.selectedFields = fields
@@ -19,7 +20,10 @@ func listProjection(value *Role, fields report.Fields) report.Projection {
 	p.Add("name", "name", &value.Name)
 	p.Add("word", "word", &value.Word)
 	if fields.Has("action_codes") || fields.Has("actions") || fields.Has("action_summaries") {
-		p.Require("action", &value.selectedActions)
+		p.Require(roleActionsSelectSQL, &value.selectedActions)
+	}
+	if !fields.Has("id") && fields.Has("manageable") {
+		p.Require("id", &value.ID)
 	}
 	return p
 }
@@ -32,7 +36,7 @@ func (value Role) MarshalJSON() ([]byte, error) {
 func (m *Module) enrichSelected(ctx context.Context, items []Role, fields report.Fields) error {
 	if fields.Has("action_codes") || fields.Has("actions") || fields.Has("action_summaries") {
 		for i := range items {
-			items[i].ActionCodes = m.actions.SplitCodes(items[i].selectedActions)
+			items[i].ActionCodes = actionmodule.NormalizeCodes(items[i].selectedActions)
 		}
 	}
 	if fields.Has("actions") {
@@ -41,9 +45,41 @@ func (m *Module) enrichSelected(ctx context.Context, items []Role, fields report
 		}
 	}
 	if fields.Has("action_summaries") {
-		return m.enrichSummaries(ctx, items, fields.Has("actions"))
+		if err := m.enrichSummaries(ctx, items, fields.Has("actions")); err != nil {
+			return err
+		}
+	}
+	if fields.Has("manageable") {
+		return m.enrichManageableSlice(ctx, items)
 	}
 	return nil
+}
+
+func (m *Module) enrichManageable(ctx context.Context, items []*Role) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	allowed, err := authn.ManageableRoles(ctx, m.administration, ids)
+	if err != nil || allowed == nil {
+		return err
+	}
+	for _, item := range items {
+		v := allowed[item.ID]
+		item.Manageable = &v
+	}
+	return nil
+}
+
+func (m *Module) enrichManageableSlice(ctx context.Context, items []Role) error {
+	ptrs := make([]*Role, len(items))
+	for i := range items {
+		ptrs[i] = &items[i]
+	}
+	return m.enrichManageable(ctx, ptrs)
 }
 
 func (m *Module) enrichList(ctx context.Context, items []Role) error {
@@ -102,7 +138,7 @@ func (m *Module) LookupSummaries(ctx context.Context, executor db.SQLExecutor, i
 		return nil, err
 	}
 	if len(result) != len(unique) {
-		return nil, ErrNotFound
+		return result, ErrNotFound
 	}
 	return result, nil
 }

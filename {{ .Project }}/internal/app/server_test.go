@@ -14,6 +14,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/idempotency"
 {{- if .Computed.enable_grpc_final }}
+	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/docs"
 	"{{ .Computed.module_name_final }}/internal/modules"
 {{- end }}
@@ -43,7 +44,8 @@ func TestNewRouter(t *testing.T) {
 	cfg.Idempotency.TTL = time.Hour
 
 	cfg.HTTP.Docs.Enabled = true
-	handler, err := application.NewRouter(&cfg)
+	mounted {{ if .Computed.enable_grpc_final }}, _ {{ end }} := application.generatedModules()
+	handler, err := application.newRouter(&cfg, mounted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +90,7 @@ func TestConfigureOptionalTransports(t *testing.T) {
 		var httpModules []modules.HTTPModule
 		var grpcModules []modules.GRPCModule
 		if test.http {
-			h, err := docs.New(nil)
+			h, err := docs.New(nil, pagination.Limits{})
 			if err != nil {
 				t.Fatal(err)
 			}

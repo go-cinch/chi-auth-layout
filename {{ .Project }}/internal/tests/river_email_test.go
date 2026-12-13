@@ -21,6 +21,7 @@ import (
 )
 
 func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	exec := func(query string) {
@@ -30,9 +31,11 @@ func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
 		}
 	}
 
-	exec(`INSERT INTO t_auth_email_code
-        (verification_id, client_ip, purpose, identifier, user_id, recipient, credential_version, code_hash, expired_at, delivery_attempts)
-        VALUES ('pending-notice','','totp_bound','',1,'test@example.test',1,'',9999999999999,0)`)
+	exec(`INSERT INTO t_auth_email_outbox
+        (ticket_id, purpose, user_id, recipient, credential_version, expired_at, delivery_mac)
+        VALUES ('pending-notice',8,1,'test@example.test',1,9999999999999,decode(repeat('00',32),'hex'))`)
+	exec(`INSERT INTO river_job (kind, queue, args, max_attempts)
+        VALUES ('auth_email_deliver', 'auth_email_notice', jsonb_build_object('ticket_id', 'pending-notice'::text), 25)`)
 	sink := &emailSink{}
 	codes, err := newTemplateEmailCodes(store, sink, auth.EmailConfig{
 		CodeTTL: time.Minute, ResendInterval: time.Minute, SendLimit: 3, MaxAttempts: 3,
@@ -44,10 +47,14 @@ func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
 		return codes.Send(ctx, "836be6df-8db4-4890-a888-a6c02b371b2c", "127.0.0.1", "bind",
 			"test@example.test", "test@example.test", 1, 1)
 	}
-	// A rejected River insert must also roll back the ticket and cooldown.
+	// A rejected River insert must also roll back the challenge, outbox and cooldown.
 	exec(`ALTER TABLE river_job ADD CONSTRAINT reject_test_job CHECK (queue <> 'auth_email_interactive')`)
 	if _, err := send(); !errors.Is(err, auth.ErrEmailUnavailable) {
 		t.Fatalf("failed enqueue: %v", err)
+	}
+	var rolledBack int
+	if err := store.DB.QueryRow(ctx, `SELECT (SELECT count(*) FROM t_auth_email_challenge) + (SELECT count(*) FROM t_auth_email_outbox WHERE ticket_id <> 'pending-notice') + (SELECT count(*) FROM t_auth_email_cooldown)`).Scan(&rolledBack); err != nil || rolledBack != 0 {
+		t.Fatalf("failed River InsertTx left partial rows: count=%d err=%v", rolledBack, err)
 	}
 	exec(`ALTER TABLE river_job DROP CONSTRAINT reject_test_job`)
 	otp, err := send()
@@ -71,13 +78,13 @@ func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 		var sent, scans int
 		if err := store.DB.QueryRow(ctx, `SELECT
-			(SELECT count(*) FROM t_auth_email_code WHERE delivered),
+			(SELECT count(*) FROM t_auth_email_outbox WHERE status = 2),
 			(SELECT count(*) FROM river_job WHERE kind='auth_sensitive_activity_scan' AND queue='email_sensitive_activity_notification' AND state='completed')`).Scan(&sent, &scans); err != nil {
 			t.Fatal(err)
 		}
 		if sent == 1 && scans >= 1 {
 			var skipped bool
-			if err := store.DB.QueryRow(ctx, `SELECT consumed AND NOT delivered FROM t_auth_email_code WHERE verification_id='pending-notice'`).Scan(&skipped); err != nil || !skipped {
+			if err := store.DB.QueryRow(ctx, `SELECT status = 3 FROM t_auth_email_outbox WHERE ticket_id='pending-notice'`).Scan(&skipped); err != nil || !skipped {
 				t.Fatal("unsigned legacy notice not rejected", err)
 			}
 			return
@@ -88,6 +95,7 @@ func TestRiverEmailAdmissionAndDelivery(t *testing.T) {
 }
 
 func TestRiverEmailDebugAdmissionDeliveryAndConsumption(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	sender, err := email.New(email.SMTPConfig{Enabled: true, Debug: true})
@@ -184,7 +192,7 @@ func TestRiverEmailDebugAdmissionDeliveryAndConsumption(t *testing.T) {
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 		var delivered bool
 		var attempts int
-		if err := store.DB.QueryRow(ctx, `SELECT delivered, delivery_attempts FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&delivered, &attempts); err != nil {
+		if err := store.DB.QueryRow(ctx, `SELECT status = 2, attempts FROM t_auth_email_outbox WHERE ticket_id=$1`, ticket.VerificationID).Scan(&delivered, &attempts); err != nil {
 			t.Fatal(err)
 		}
 		if delivered && len(poll()) > 0 {
@@ -231,6 +239,7 @@ func (s *retryEmailSink) SendHTML(context.Context, string, string, string, strin
 }
 
 func TestRiverEmailFifthAttemptAndIndependentKeys(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	ctx := t.Context()
 	sink := &retryEmailSink{}
@@ -245,18 +254,47 @@ func TestRiverEmailFifthAttemptAndIndependentKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	var rowID int64
-	if err = store.DB.QueryRow(ctx, `SELECT id FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&rowID); err != nil || rowID <= 0 {
-		t.Fatal("ticket must have an independent numeric primary key", rowID, err)
+	if err = store.DB.QueryRow(ctx, `SELECT id FROM t_auth_email_challenge WHERE verification_id=$1`, ticket.VerificationID).Scan(&rowID); err != nil || rowID <= 0 {
+		t.Fatal("challenge must have an independent numeric primary key", rowID, err)
+	}
+	var outboxID int64
+	if err = store.DB.QueryRow(ctx, `SELECT id FROM t_auth_email_outbox WHERE ticket_id=$1`, ticket.VerificationID).Scan(&outboxID); err != nil || outboxID <= 0 {
+		t.Fatal("outbox must have an independent numeric primary key", outboxID, err)
 	}
 	var cooldownID int64
 	if err = store.DB.QueryRow(ctx, `SELECT id FROM t_auth_email_cooldown WHERE cooldown_key=$1`, "ip:127.0.0.1").Scan(&cooldownID); err != nil || cooldownID <= 0 {
 		t.Fatal("cooldown must have an independent numeric primary key", cooldownID, err)
 	}
 	for _, check := range []struct{ query, code, constraint string }{
-		{`UPDATE t_auth_email_code SET delivery_attempts=-1 WHERE verification_id=$1`, "23514", "ck_auth_email_code_delivery_attempts"},
-		{`INSERT INTO t_auth_email_code(verification_id,client_ip,purpose,identifier,recipient,credential_version,code_hash,expired_at)
-            SELECT verification_id,client_ip,purpose,identifier,recipient,credential_version,code_hash,expired_at FROM t_auth_email_code WHERE verification_id=$1`, "23505", "uk_auth_email_code_verification_id"},
+		{`UPDATE t_auth_email_outbox SET attempts=-1 WHERE ticket_id=$1`, "23514", "ck_auth_email_outbox_attempts"},
+		{`UPDATE t_auth_email_outbox SET delivery_after=0 WHERE ticket_id=$1`, "23514", "ck_auth_email_outbox_delivery_after"},
+		{`UPDATE t_auth_email_outbox SET delivery_after=-1 WHERE ticket_id=$1`, "23514", "ck_auth_email_outbox_delivery_after"},
+		{`UPDATE t_auth_email_outbox SET credential_version=0 WHERE ticket_id=$1`, "23514", "ck_auth_email_outbox_credential_version"},
+		{`UPDATE t_auth_email_outbox SET status=4 WHERE ticket_id=$1`, "23514", "ck_auth_email_outbox_status"},
+		{`UPDATE t_auth_email_outbox SET delivery_mac=decode('abcd','hex') WHERE ticket_id=$1`, "23514", "ck_auth_email_outbox_delivery_mac"},
+		{`UPDATE t_auth_email_outbox SET delivery_mac=NULL WHERE ticket_id=$1`, "23502", ""},
+		{`UPDATE t_auth_email_outbox SET recipient='` + strings.Repeat("a", 245) + `@example.com' WHERE ticket_id=$1`, "23514", "ck_auth_email_outbox_recipient"},
+		{`UPDATE t_auth_email_challenge SET credential_version=-1 WHERE verification_id=$1`, "23514", "ck_auth_email_challenge_credential_version"},
+		{`UPDATE t_auth_email_challenge SET unlink_confirmed=TRUE WHERE verification_id=$1`, "23514", "ck_auth_email_challenge_unlink_confirmed"},
+		{`INSERT INTO t_auth_email_challenge(verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at)
+            VALUES ($1||'-bad-purpose','836be6df-8db4-4890-a888-a6c02b371b2c',7,'retry@example.test',1,'retry@example.test',1,decode(repeat('ab',32),'hex'),9999999999999)`, "23514", "ck_auth_email_challenge_purpose"},
+		{`INSERT INTO t_auth_email_challenge(verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at)
+            VALUES ($1||'-short-hash','836be6df-8db4-4890-a888-a6c02b371b2c',1,'retry@example.test',1,'retry@example.test',1,decode('abcd','hex'),9999999999999)`, "23514", "ck_auth_email_challenge_hash"},
+		{`INSERT INTO t_auth_email_challenge(verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at)
+            VALUES ($1||'-bad-recipient','836be6df-8db4-4890-a888-a6c02b371b2c',2,'retry@example.test',1,'UPPER@example.test',1,decode(repeat('ab',32),'hex'),9999999999999)`, "23514", "ck_auth_email_challenge_target"},
+		{`INSERT INTO t_auth_email_challenge(verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at)
+            VALUES ($1||'-long-recipient','836be6df-8db4-4890-a888-a6c02b371b2c',2,'retry@example.test',1,'` + strings.Repeat("a", 245) + `@example.com',1,decode(repeat('ab',32),'hex'),9999999999999)`, "23514", "ck_auth_email_challenge_target"},
+		{`INSERT INTO t_auth_email_outbox(ticket_id,purpose,user_id,challenge_id,recipient,credential_version,expired_at,delivery_mac)
+            VALUES ($1||'-missing-challenge',1,1,NULL,'retry@example.test',1,9999999999999,decode(repeat('ab',32),'hex'))`, "23514", "ck_auth_email_outbox_challenge"},
+		{`INSERT INTO t_auth_email_outbox(ticket_id,purpose,user_id,challenge_id,recipient,credential_version,expired_at,delivery_mac)
+            SELECT $1||'-notice-challenge',8,1,id,'retry@example.test',1,9999999999999,decode(repeat('ab',32),'hex') FROM t_auth_email_challenge WHERE verification_id=$1`, "23514", "ck_auth_email_outbox_challenge"},
+		{`INSERT INTO t_auth_email_challenge(verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at)
+            SELECT verification_id,browser_uuid,purpose,identifier,user_id,recipient,credential_version,code_hash,expired_at FROM t_auth_email_challenge WHERE verification_id=$1`, "23505", "uk_auth_email_challenge_verification_id"},
+		{`INSERT INTO t_auth_email_outbox(ticket_id,purpose,user_id,challenge_id,recipient,credential_version,expired_at,delivery_mac)
+            SELECT ticket_id,purpose,user_id,challenge_id,recipient,credential_version,expired_at,delivery_mac FROM t_auth_email_outbox WHERE ticket_id=$1`, "23505", "uk_auth_email_outbox_ticket_id"},
 		{`INSERT INTO t_auth_email_cooldown(cooldown_key,retry_at) SELECT cooldown_key,retry_at FROM t_auth_email_cooldown WHERE $1 <> '' LIMIT 1`, "23505", "uk_auth_email_cooldown_key"},
+		{`INSERT INTO t_auth_email_cooldown(cooldown_key,retry_at) SELECT '   ', 1000 WHERE $1 <> ''`, "23514", "ck_auth_email_cooldown_key"},
+		{`INSERT INTO t_auth_email_cooldown(cooldown_key,retry_at) SELECT 'zero-retry', 0 WHERE $1 <> ''`, "23514", "ck_auth_email_cooldown_retry_at"},
 	} {
 		_, err = store.DB.Exec(ctx, check.query, ticket.VerificationID)
 		var constraint *pgconn.PgError
@@ -269,15 +307,15 @@ func TestRiverEmailFifthAttemptAndIndependentKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(stop)
-	for deadline := time.Now().Add(25 * time.Second); time.Now().Before(deadline); {
-		var delivered, consumed bool
+	for deadline := time.Now().Add(45 * time.Second); time.Now().Before(deadline); {
+		var status int16
 		var attempts int
-		if err = store.DB.QueryRow(ctx, `SELECT delivered,consumed,delivery_attempts FROM t_auth_email_code WHERE verification_id=$1`, ticket.VerificationID).Scan(&delivered, &consumed, &attempts); err != nil {
+		if err = store.DB.QueryRow(ctx, `SELECT status, attempts FROM t_auth_email_outbox WHERE ticket_id=$1`, ticket.VerificationID).Scan(&status, &attempts); err != nil {
 			t.Fatal(err)
 		}
-		if delivered {
-			if consumed || attempts != 5 || sink.attempts.Load() != 5 {
-				t.Fatal("wrong retry outcome", delivered, consumed, attempts)
+		if status == 2 {
+			if attempts != 5 || sink.attempts.Load() != 5 {
+				t.Fatal("wrong retry outcome", status, attempts)
 			}
 			return
 		}

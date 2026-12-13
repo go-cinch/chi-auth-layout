@@ -5,6 +5,7 @@ import (
 )
 
 func TestAuthHTTPPathsAndResetAllowlist(t *testing.T) {
+	t.Parallel()
 	for _, prefix := range []string{"", "/auth", "/identity/v2"} {
 		paths := AuthHTTPPaths(prefix)
 		if paths["/auth/info"] != prefix+"/info" {
@@ -19,7 +20,7 @@ func TestAuthHTTPPathsAndResetAllowlist(t *testing.T) {
 		if PasswordResetAllowedHTTP("POST", prefix+"/totp/test", prefix) {
 			t.Fatal("test endpoint bypassed required password reset", prefix)
 		}
-		for _, relative := range []string{"/reset/pwd", "/totp/challenge", "/totp/setup", "/totp/confirm", "/challenge", "/logout", "/pub/logout", "/pub/refresh"} {
+		for _, relative := range []string{"/reset/pwd", "/totp/setup", "/totp/confirm", "/challenge", "/pub/logout", "/pub/refresh"} {
 			method := "POST"
 			if relative == "/reset/pwd" {
 				method = "PATCH"
@@ -44,6 +45,7 @@ func TestAuthHTTPPathsAndResetAllowlist(t *testing.T) {
 }
 
 func TestAuthHTTPMethodRejectsUnknownPaths(t *testing.T) {
+	t.Parallel()
 	for _, path := range []string{"/other", "/totp/reset", "/totp/reset/1/other", "/totp/reset/..", "/totp/setup/other"} {
 		if ownsAuthHTTPMethod(path, "POST") {
 			t.Fatalf("unknown route %s accepted", path)

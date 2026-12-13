@@ -24,6 +24,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/modules/audit"
 	"{{ .Computed.module_name_final }}/internal/modules/auth"
 	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
+	"{{ .Computed.module_name_final }}/internal/modules/metadata"
 	"{{ .Computed.module_name_final }}/internal/modules/msg"
 	"{{ .Computed.module_name_final }}/internal/modules/role"
 	"{{ .Computed.module_name_final }}/internal/modules/user"
@@ -33,9 +34,8 @@ import (
 )
 
 func TestAuditAggregationsAndIsolation(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
 	ctx := t.Context()
@@ -62,7 +62,7 @@ func TestAuditAggregationsAndIsolation(t *testing.T) {
 	if err != nil || p.Total != 5 || len(p.Items) != 1 {
 		t.Fatal(p, err)
 	}
-	if _, err := m.Get(ctx, "operation", p.Items[0].ID); !errors.Is(err, audit.ErrNotFound) {
+	if _, err := m.GetSelected(ctx, "operation", p.Items[0].ID, nil); !errors.Is(err, audit.ErrNotFound) {
 		t.Fatal("cross-kind detail", err)
 	}
 	options, err := m.Options(ctx, f)
@@ -80,45 +80,54 @@ func TestAuditAggregationsAndIsolation(t *testing.T) {
 	}
 }
 
-func TestHistoricalLogoutBelongsToLoginLog(t *testing.T) {
+func TestAuditInetIPv4AndIPv6(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
 	ctx := t.Context()
-	at := time.Now().UnixMilli()
-	e := auditctx.Event{OccurredAt: at, Kind: "operation", Module: "auth", Method: "POST", Path: "/custom/pub/logout", Operation: "logout", Username: "historical_logout", Status: 200}
-	if err := m.RecordHTTP(ctx, e); err != nil {
+	at := time.Date(2026, 10, 13, 0, 0, 0, 0, time.UTC).UnixMilli()
+	for i, ip := range []string{"127.0.0.1", "::ffff:127.0.0.1", "2001:0db8::1", "fe80::1%en0", "", "not-an-ip"} {
+		if err := m.RecordHTTP(ctx, auditctx.Event{
+			Kind: "login", Username: fmt.Sprintf("inet_%d", i), Module: "auth",
+			Method: "POST", Path: "/pub/login", Status: 200, IP: ip, OccurredAt: at + int64(i),
+		}); err != nil {
+			t.Fatalf("record ip=%q: %v", ip, err)
+		}
+	}
+	base := audit.Filter{Kind: "login", From: auditTime(at), To: auditTime(at + 1000)}
+	summary, err := m.Summary(ctx, base, "metrics", "sources")
+	if err != nil {
 		t.Fatal(err)
 	}
-	for _, kind := range []string{"login", "operation"} {
-		filter := audit.Filter{Kind: kind, Username: e.Username, From: auditTime(at), To: auditTime(at + 1)}
-		events, err := m.Export(ctx, filter)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if kind == "operation" {
-			if len(events) != 0 {
-				t.Fatal("logout leaked into operation export", events)
-			}
-			continue
-		}
-		if len(events) != 1 || events[0].Kind != "login" || events[0].Operation != "logout" {
-			t.Fatal("missing historical logout", events)
-		}
-		id := events[0].ID
-		if detail, err := m.Get(ctx, "login", id); err != nil || detail.Kind != "login" || detail.Path != e.Path {
-			t.Fatal("login detail", detail, err)
-		}
-		if _, err := m.Get(ctx, "operation", id); !errors.Is(err, audit.ErrNotFound) {
-			t.Fatal("operation detail", err)
-		}
+	if summary.UniqueIPs != 3 || len(summary.Sources) != 3 {
+		t.Fatalf("expected 3 unique normalized IPs, got unique=%d sources=%+v", summary.UniqueIPs, summary.Sources)
+	}
+	if summary.Sources[0].Name != "127.0.0.1" || summary.Sources[0].Total != 2 {
+		t.Fatalf("expected 127.0.0.1 to aggregate IPv4 + IPv4-mapped IPv6: %+v", summary.Sources)
+	}
+	byIPv6 := base
+	byIPv6.IP = "2001:0db8:0000::1"
+	page, err := m.List(ctx, byIPv6)
+	if err != nil || page.Total != 1 || page.Items[0].IP != "2001:db8::1" {
+		t.Fatalf("IPv6 filter = %+v, %v", page, err)
+	}
+	byQuery := base
+	byQuery.Query = "2001:db8"
+	page, err = m.List(ctx, byQuery)
+	if err != nil || page.Total != 1 || page.Items[0].IP != "2001:db8::1" {
+		t.Fatalf("IPv6 substring query = %+v, %v", page, err)
+	}
+	invalid := base
+	invalid.IP = "not-an-ip"
+	if _, err := m.List(ctx, invalid); !errors.Is(err, audit.ErrFilter) {
+		t.Fatalf("invalid IP filter = %v, want ErrFilter", err)
 	}
 }
 
 func TestAuditSelectedCellAndSort(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
 	ctx := t.Context()
@@ -177,20 +186,28 @@ func TestAuditSelectedCellAndSort(t *testing.T) {
 }
 
 func TestAuditReadExportPermissions(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	if _, err := store.DB.Exec(t.Context(), `UPDATE t_action SET config=JSONB_SET(config,'{bindings,0,feature_keys}',(config #> '{bindings,0,feature_keys}') - 'admin:audit:login:export-report') WHERE word='admin:read:audit:login'`); err != nil {
 		t.Fatal(err)
 	}
 
 	limits, _ := pagination.New(100, 100)
-	_, err := store.DB.Exec(t.Context(), `UPDATE t_user SET role_id=NULL, action=(SELECT code FROM t_action WHERE word='admin:read:audit:login'),login_count=1 WHERE id=2`)
-	if err != nil {
+	if _, err := store.DB.Exec(t.Context(), `UPDATE t_user SET role_id=NULL WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(t.Context(), `DELETE FROM t_user_action_relation WHERE user_id=2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(t.Context(), `INSERT INTO t_user_action_relation (user_id, action_id) SELECT 2, id FROM t_action WHERE word='admin:read:audit:login'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(t.Context(), `UPDATE t_user_security SET login_count=1 WHERE user_id=2`); err != nil {
 		t.Fatal(err)
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRow(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `SELECT u.id,u.username,u.code,s.credential_version FROM t_user AS u JOIN t_user_security AS s ON s.user_id=u.id WHERE u.id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	memorySessions := auth.NewMemorySessionStore()
@@ -243,15 +260,14 @@ func TestAuditReadExportPermissions(t *testing.T) {
 }
 
 func TestAuditHeatmapCalendarBuckets(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
 	location, _ := time.LoadLocation("Asia/Shanghai")
 	now := time.Date(2026, 10, 12, 14, 30, 0, 0, location)
 	for _, at := range []time.Time{now.Add(-time.Minute), now.AddDate(0, 0, -7), now.AddDate(0, 0, -14)} {
-		if err := m.RecordHTTP(t.Context(), auditctx.Event{Kind: "login", Username: "calendar", Status: 200, OccurredAt: at.UnixMilli()}); err != nil {
+		if err := m.RecordHTTP(t.Context(), auditctx.Event{Kind: "login", Module: "auth", Path: "/pub/login", Username: "calendar", Status: 200, OccurredAt: at.UnixMilli()}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -286,9 +302,8 @@ func TestAuditHeatmapCalendarBuckets(t *testing.T) {
 }
 
 func TestAuditEpochStorageAndActorConstraint(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	conn, err := store.DB.(*pgxpool.Pool).Acquire(t.Context())
 	if err != nil {
 		t.Fatal(err)
@@ -299,15 +314,18 @@ func TestAuditEpochStorageAndActorConstraint(t *testing.T) {
 			t.Fatal(err)
 		}
 		before := time.Now().UnixMilli()
-		var created, occurred, databaseNow int64
-		if err := conn.QueryRow(t.Context(), `INSERT INTO t_audit_event(occurred_at,kind,module,method,path,status,duration_ms) VALUES ($1,'operation','user','PATCH','/user/1',200,0) RETURNING created_at,occurred_at,FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint`, before).Scan(&created, &occurred, &databaseNow); err != nil {
+		var created, explicit, databaseNow int64
+		if err := conn.QueryRow(t.Context(), `INSERT INTO t_audit_event(kind,module,method,path,status,duration_ms) VALUES (2,'user',4,'/user/1',200,0) RETURNING created_at,FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint`).Scan(&created, &databaseNow); err != nil {
 			t.Fatal(err)
 		}
-		if occurred != before || created != databaseNow {
-			t.Fatalf("%s: timestamps depend on zone: %d %d", zone, created, occurred)
+		if err := conn.QueryRow(t.Context(), `INSERT INTO t_audit_event(created_at,kind,module,method,path,status,duration_ms) VALUES ($1,2,'user',4,'/user/1',200,0) RETURNING created_at`, before).Scan(&explicit); err != nil {
+			t.Fatal(err)
+		}
+		if explicit != before || created != databaseNow {
+			t.Fatalf("%s: timestamps depend on zone: %d %d", zone, created, explicit)
 		}
 	}
-	if _, err := conn.Exec(t.Context(), `INSERT INTO t_audit_event(occurred_at,kind,user_id,module,method,path,status,duration_ms) VALUES (1,'login',-1,'auth','POST','/pub/login',401,0)`); err == nil {
+	if _, err := conn.Exec(t.Context(), `INSERT INTO t_audit_event(created_at,kind,user_id,module,method,path,status,duration_ms) VALUES (1,1,-1,'auth',2,'/pub/login',401,0)`); err == nil {
 		t.Fatal("negative actor accepted")
 	}
 	limits, _ := pagination.New(100, 100)
@@ -319,15 +337,14 @@ func TestAuditEpochStorageAndActorConstraint(t *testing.T) {
 }
 
 func TestAuditPayloadPersistenceAndHistory(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
 	at := time.Now().UnixMilli()
 	request := json.RawMessage(`{"query":null,"body":{"name":"safe","password":"[redacted]"}}`)
 	response := json.RawMessage(`{"id":25,"name":"safe"}`)
-	if err := m.RecordHTTP(t.Context(), auditctx.Event{Kind: "operation", Module: "user", UserID: 2, Username: "guest", Operation: "create", ResourceType: "user", Method: "POST", Path: "/user", Status: 200, OccurredAt: at, RequestParams: request, ResponseParams: response}); err != nil {
+	if err := m.RecordHTTP(t.Context(), auditctx.Event{Kind: "operation", Module: "user", UserID: 2, Username: "guest", Operation: "create", ResourceType: "user", ResourceID: "25", Method: "POST", Path: "/user", Status: 200, OccurredAt: at, RequestParams: request, ResponseParams: response}); err != nil {
 		t.Fatal(err)
 	}
 	page, err := m.List(t.Context(), audit.Filter{Kind: "operation", From: auditTime(at), To: auditTime(at + 1000)})
@@ -338,23 +355,22 @@ func TestAuditPayloadPersistenceAndHistory(t *testing.T) {
 	if item.ResourceID != "25" || string(item.RequestParams) != "null" || string(item.ResponseParams) != "null" {
 		t.Fatal(item)
 	}
-	detail, err := m.Get(t.Context(), "operation", item.ID)
+	detail, err := m.GetSelected(t.Context(), "operation", item.ID, nil)
 	if err != nil || !strings.Contains(string(detail.RequestParams), "[redacted]") || !strings.Contains(string(detail.ResponseParams), "safe") {
 		t.Fatal(detail, err)
 	}
 	if _, err := store.DB.Exec(t.Context(), `DELETE FROM t_user WHERE id=2`); err != nil {
 		t.Fatal(err)
 	}
-	detail, err = m.Get(t.Context(), "operation", item.ID)
+	detail, err = m.GetSelected(t.Context(), "operation", item.ID, nil)
 	if err != nil || detail.UserID != 2 || detail.Username != "guest" {
 		t.Fatal("audit history must survive actor deletion", detail, err)
 	}
 }
 
 func TestAuditHeaderPersistenceAndHistory(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
 	at := time.Now().UnixMilli()
@@ -367,7 +383,7 @@ func TestAuditHeaderPersistenceAndHistory(t *testing.T) {
 		if err != nil || page.Total != 1 || string(page.Items[0].Header) != "null" {
 			t.Fatalf("list must not load headers: %+v, %v", page, err)
 		}
-		detail, err := m.Get(t.Context(), kind, page.Items[0].ID)
+		detail, err := m.GetSelected(t.Context(), kind, page.Items[0].ID, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -384,10 +400,10 @@ func TestAuditHeaderPersistenceAndHistory(t *testing.T) {
 		}
 	}
 	var legacyID int64
-	if err := store.DB.QueryRow(t.Context(), `INSERT INTO t_audit_event(occurred_at,kind,module,method,path,status,duration_ms) VALUES ($1,'login','auth','POST','/pub/login',200,0) RETURNING id`, at).Scan(&legacyID); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `INSERT INTO t_audit_event(created_at,kind,module,method,path,status,duration_ms) VALUES ($1,1,'auth',2,'/pub/login',200,0) RETURNING id`, at).Scan(&legacyID); err != nil {
 		t.Fatal(err)
 	}
-	legacy, err := m.Get(t.Context(), "login", legacyID)
+	legacy, err := m.GetSelected(t.Context(), "login", legacyID, nil)
 	if err != nil || string(legacy.Header) != "null" {
 		t.Fatalf("legacy header default: %+v, %v", legacy, err)
 	}
@@ -396,6 +412,7 @@ func TestAuditHeaderPersistenceAndHistory(t *testing.T) {
 func auditTime(value int64) *int64 { return &value }
 
 func TestAuditOneSidedBoundsAndSelectedPayloadsPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
@@ -419,7 +436,7 @@ func TestAuditOneSidedBoundsAndSelectedPayloadsPostgres(t *testing.T) {
 			t.Fatal(page, err)
 		}
 		summary, err := m.Summary(ctx, f, "metrics", "trend", "heatmap")
-		if err != nil || summary.Total != c.want || (summary.From == nil) != (c.from == nil) || (summary.To == nil) != (c.to == nil) {
+		if err != nil || summary.Total != c.want || summary.From == nil || summary.To == nil || *summary.To-*summary.From > config.DefaultAudit().MaxWindow.Milliseconds() {
 			t.Fatal(summary, err)
 		}
 		detail, err := m.GetSelected(ctx, "login", page.Items[0].ID, []string{"id", "header"})
@@ -435,6 +452,7 @@ func TestAuditOneSidedBoundsAndSelectedPayloadsPostgres(t *testing.T) {
 }
 
 func TestLoginRankingTopTenAndTieBreakers(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
@@ -480,6 +498,7 @@ func TestLoginRankingTopTenAndTieBreakers(t *testing.T) {
 }
 
 func TestLoginHistorySurvivesActorDeletion(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	limits, _ := pagination.New(100, 100)
 	m := audit.New(store, limits, config.DefaultAudit())
@@ -531,7 +550,7 @@ func TestLoginHistorySurvivesActorDeletion(t *testing.T) {
 		t.Fatal(exported, err)
 	}
 	for i, record := range before {
-		detail, err := m.Get(t.Context(), "login", record.ID)
+		detail, err := m.GetSelected(t.Context(), "login", record.ID, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -550,6 +569,7 @@ func (auditTestRegistrationCredentials) OpenRegistrationPassword(context.Context
 }
 
 func TestAuditCreatedResourceIDsWithOmittedResponse(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
 	limits, _ := pagination.New(100, 100)
@@ -561,12 +581,16 @@ func TestAuditCreatedResourceIDsWithOmittedResponse(t *testing.T) {
 		t.Fatal(err)
 	}
 	policy := auth.New(store, manager, nil, nil, nil, nil, nil, localizer, nil, &auth.Verification{})
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), testDictionaryCacheTTL, limits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	metaModule, err := metadata.New(store, localizer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	actions := action.New(store, limits, localizer)
-	actions.SetDefinitionCatalog(dictionaries)
+	actions.SetDefinitionCatalog(metaModule)
 	actions.SetPermissionAdministration(policy)
 	roles := role.New(store, limits, actions)
 	users := user.New(store, limits, auditTestRegistrationCredentials{}, nil, actions, roles)
@@ -578,11 +602,22 @@ func TestAuditCreatedResourceIDsWithOmittedResponse(t *testing.T) {
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
 	// Keep the actor distinct from the newly allocated IDs in every resource table.
-	if err := store.DB.QueryRow(t.Context(), `INSERT INTO t_user (id, username, code, password, status, action)
-		SELECT 9001, 'audit_creator', 'AUDITUSR', 'unused', 1, STRING_AGG(code, ',') FROM t_action
-		WHERE word IN ('admin:create:system:user','admin:create:system:role','admin:create:system:action',
+	if err := store.DB.QueryRow(t.Context(), `WITH inserted AS (
+		INSERT INTO t_user (id, username, code, status)
+		VALUES (9001, 'audit_creator', 'AUDITUSR', 1)
+		RETURNING id, username, code
+	), actions AS (
+		INSERT INTO t_user_action_relation (user_id, action_id)
+		SELECT inserted.id, a.id FROM inserted JOIN t_action a
+		ON a.word IN ('admin:create:system:user','admin:read:system:user','admin:create:system:role','admin:create:system:action',
 			'admin:create:system:user-group','admin:create:system:dictionary','admin:create:system:msg')
-		RETURNING id, username, code, credential_version`).
+	), sec AS (
+		INSERT INTO t_user_security (user_id, password_hash)
+		SELECT id, 'unused' FROM inserted
+		RETURNING user_id, credential_version
+	)
+	SELECT inserted.id, inserted.username, inserted.code, sec.credential_version
+	FROM inserted JOIN sec ON sec.user_id = inserted.id`).
 		Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
@@ -618,11 +653,11 @@ func TestAuditCreatedResourceIDsWithOmittedResponse(t *testing.T) {
 			if err := json.Unmarshal(res.Body.Bytes(), &created); err != nil || created.ID <= 0 {
 				t.Fatalf("invalid created ID %d, err=%v", created.ID, err)
 			}
-			list, err := recorder.List(t.Context(), audit.Filter{Kind: "operation", Path: path, From: auditTime(0)})
+			list, err := recorder.List(t.Context(), audit.Filter{Kind: "operation", Path: path})
 			if err != nil || list.Total != 1 || len(list.Items) != 1 {
 				t.Fatalf("expected one operation for %s: %+v, err=%v", path, list, err)
 			}
-			event, err := recorder.Get(t.Context(), "operation", list.Items[0].ID)
+			event, err := recorder.GetSelected(t.Context(), "operation", list.Items[0].ID, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -633,5 +668,152 @@ func TestAuditCreatedResourceIDsWithOmittedResponse(t *testing.T) {
 				t.Fatalf("operation=%q type=%q target=%q (want %d) actor=%d", event.Operation, event.ResourceType, event.ResourceID, created.ID, event.UserID)
 			}
 		})
+	}
+}
+
+func TestSelfAuditIsolationAndDefaultPermissions(t *testing.T) {
+	t.Parallel()
+	store := permissionDatabase(t)
+	localizer := testLocalization(t, store)
+	limits, _ := pagination.New(100, 100)
+	recorder := audit.New(store, limits, config.DefaultAudit())
+	manager, err := authn.New("audit-self", strings.Repeat("k", 64), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := auth.New(store, manager, nil, nil, nil, nil, nil, localizer, nil, &auth.Verification{})
+	cfg := &config.Config{Audit: config.DefaultAudit()}
+	cfg.Auth.Authorization.Enabled = true
+	router, err := server.NewRouter(cfg, manager, idempotency.NewMemoryStore(), policy, recorder)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var selfIdentity authn.Identity
+	selfIdentity.Methods = authn.Methods{Primary: authn.Password}
+	if err := store.DB.QueryRow(t.Context(), `WITH inserted AS (
+		INSERT INTO t_user (id, username, code, status)
+		VALUES (9101, 'self_only', 'SELF9101', 1)
+		RETURNING id, username, code
+	), actions AS (
+		INSERT INTO t_user_action_relation (user_id, action_id)
+		SELECT inserted.id, a.id FROM inserted JOIN t_action a
+		ON a.word = 'admin:default:system:default'
+	), sec AS (
+		INSERT INTO t_user_security (user_id, password_hash)
+		SELECT id, 'unused' FROM inserted
+		RETURNING user_id, credential_version
+	)
+	SELECT inserted.id, inserted.username, inserted.code, sec.credential_version
+	FROM inserted JOIN sec ON sec.user_id = inserted.id`).
+		Scan(&selfIdentity.UserID, &selfIdentity.Username, &selfIdentity.Code, &selfIdentity.CredentialVersion); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now().UnixMilli()
+	for _, ev := range []auditctx.Event{
+		{Kind: "login", UserID: selfIdentity.UserID, Username: selfIdentity.Username, Module: "auth", Method: "POST", Path: "/pub/login", Status: 200, OccurredAt: at - 3000},
+		{Kind: "login", UserID: 1, Username: "super", Module: "auth", Method: "POST", Path: "/pub/login", Status: 200, OccurredAt: at - 2000},
+		{Kind: "login", UserID: 0, Username: selfIdentity.Username, Module: "auth", Method: "POST", Path: "/pub/login", Status: 401, OccurredAt: at - 1000},
+		{Kind: "operation", UserID: selfIdentity.UserID, Username: selfIdentity.Username, Module: "auth", Method: "PATCH", Path: "/change/pwd", Operation: "change_password", Status: 200, OccurredAt: at - 3000},
+		{Kind: "operation", UserID: 1, Username: "super", Module: "user", Method: "PATCH", Path: "/user/1", Operation: "update", Status: 200, OccurredAt: at - 2000},
+	} {
+		if err := recorder.RecordHTTP(t.Context(), ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	token, _, err := manager.Issue(selfIdentity)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-Auth-Scope", "admin")
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		return res
+	}
+	for _, forbidden := range []string{"/audit/login", "/audit/operation"} {
+		if res := call(forbidden); res.Code != http.StatusForbidden {
+			t.Fatalf("GET %s = %d, want 403: %s", forbidden, res.Code, res.Body.String())
+		}
+	}
+	for _, kind := range []string{"login", "operation"} {
+		if res := call("/audit/self/" + kind + "?username=super"); res.Code != http.StatusBadRequest {
+			t.Fatalf("GET /audit/self/%s?username=super = %d, want 400", kind, res.Code)
+		}
+		res := call(fmt.Sprintf("/audit/self/%s?from=%d&to=%d&p=1&s=10", kind, at-10000, at+1000))
+		if res.Code != http.StatusOK {
+			t.Fatalf("GET /audit/self/%s = %d: %s", kind, res.Code, res.Body.String())
+		}
+		var page audit.Page
+		if err := json.Unmarshal(res.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+		if page.Total != 1 || len(page.Items) != 1 || page.Items[0].UserID != selfIdentity.UserID {
+			t.Fatalf("GET /audit/self/%s returned %+v", kind, page)
+		}
+	}
+	infoRes := call("/info?f=permission")
+	if infoRes.Code != http.StatusOK {
+		t.Fatalf("GET /info = %d: %s", infoRes.Code, infoRes.Body.String())
+	}
+	var info struct {
+		Permission struct {
+			ProfileActions []string `json:"profile_actions"`
+		} `json:"permission"`
+	}
+	if err := json.Unmarshal(infoRes.Body.Bytes(), &info); err != nil {
+		t.Fatal(err)
+	}
+	for _, action := range []string{"self_login_audit", "self_operation_audit"} {
+		if !slices.Contains(info.Permission.ProfileActions, action) {
+			t.Fatalf("default permission missing profile action %q: %v", action, info.Permission.ProfileActions)
+		}
+	}
+}
+
+func TestAuditNullBytePayloadsPersistToPostgres(t *testing.T) {
+	t.Parallel()
+	store := permissionDatabase(t)
+	limits, _ := pagination.New(100, 100)
+	m := audit.New(store, limits, config.DefaultAudit())
+	ctx := t.Context()
+	at := time.Date(2026, 10, 14, 0, 0, 0, 0, time.UTC).UnixMilli()
+	if err := m.RecordHTTP(ctx, auditctx.Event{
+		Kind:           "operation",
+		Username:       "null_test",
+		Module:         "user",
+		Method:         "DELETE",
+		Path:           "/user/1",
+		Status:         200,
+		OccurredAt:     at,
+		Header:         json.RawMessage(`{"X-Any":{"a":"\u0000"},"Literal":"\\u0000"}`),
+		RequestParams:  json.RawMessage(`{"query":{"x":"\u0000"},"body":{"k\u0000":"v\u0000","lone":"\uD800"}}`),
+		ResponseParams: json.RawMessage(`{"msg":"ok\u0000"}`),
+	}); err != nil {
+		t.Fatalf("RecordHTTP with \\u0000 failed: %v", err)
+	}
+	page, err := m.List(ctx, audit.Filter{Kind: "operation", Username: "null_test", From: auditTime(at - 1), To: auditTime(at + 1000)})
+	if err != nil || page.Total != 1 || len(page.Items) != 1 {
+		t.Fatalf("List = %+v, %v", page, err)
+	}
+	detail, err := m.GetSelected(ctx, "operation", page.Items[0].ID, nil)
+	if err != nil {
+		t.Fatalf("Get = %v", err)
+	}
+	for _, raw := range []json.RawMessage{detail.RequestParams, detail.ResponseParams} {
+		if strings.Contains(string(raw), `\u0000`) {
+			t.Fatalf("unexpected \\u0000 in persisted payload: %s", raw)
+		}
+	}
+	var header map[string]any
+	if err := json.Unmarshal(detail.Header, &header); err != nil {
+		t.Fatalf("decode persisted header: %v", err)
+	}
+	if xAny, ok := header["X-Any"].(map[string]any); !ok || xAny["a"] != "" {
+		t.Fatalf("expected NUL byte stripped from header X-Any: %s", detail.Header)
+	}
+	if header["Literal"] != `\u0000` {
+		t.Fatalf("expected literal backslash sequence preserved in header: %s", detail.Header)
 	}
 }

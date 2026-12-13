@@ -4,10 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 var detailFields = append(append([]string{}, listFields...), "permission_sources")
@@ -24,17 +24,19 @@ func (m *Module) GetSelected(ctx context.Context, id int64, fields report.Fields
 		return nil, ErrInvalid
 	}
 	var value User
-	args := []any{id}
 	now := ""
 	if fields.Has("status") || fields.Has("metadata") {
-		now = "$2"
-		args = append(args, time.Now().UnixMilli())
+		now = db.NowMSExpr
 	}
 	projection := listProjection(&value, fields, now)
 	if fields.Has("permission_sources") && !fields.Has("id") {
-		projection.Require("id", &value.ID)
+		projection.Require("u.id", &value.ID)
 	}
-	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL("t_user")+" WHERE id = $1", args...).Scan(projection.Targets...)
+	from := "t_user AS u"
+	if needsUserSecurityJoin(fields) {
+		from += " JOIN t_user_security AS s ON s.user_id = u.id"
+	}
+	err := m.store.SQL(ctx).QueryRow(ctx, projection.SQL(from)+" WHERE u.id = $1", id).Scan(projection.Targets...)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

@@ -103,10 +103,6 @@ func (m *Module) SendHTML(ctx context.Context, recipient, subject, plain, html s
 	return m.send(ctx, recipient, subject, plain, html)
 }
 
-func (m *Module) Send(ctx context.Context, recipient, subject, body string) error {
-	return m.send(ctx, recipient, subject, body, "")
-}
-
 func (m *Module) send(ctx context.Context, recipient, subject, body, html string) error {
 	if !m.Ready() {
 		return ErrUnavailable

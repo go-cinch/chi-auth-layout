@@ -198,6 +198,7 @@ func encryptedPasswordChangeInput(t *testing.T, credentials *Credentials, userID
 }
 
 func TestCredentialsRoundTripAndReplay(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	challenge, err := credentials.Challenge(t.Context())
 	if err != nil {
@@ -226,6 +227,7 @@ func TestCredentialsRoundTripAndReplay(t *testing.T) {
 }
 
 func TestRegistrationCredentialsRoundTripAndPurpose(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	input := encryptedRegisterInput(t, credentials, "new-user", "secret1")
 	plain, err := credentials.OpenRegistration(t.Context(), input)
@@ -263,6 +265,7 @@ func TestRegistrationCredentialsRoundTripAndPurpose(t *testing.T) {
 }
 
 func TestPasswordChangeCredentialsRoundTripReplayAndUserBinding(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	input := encryptedPasswordChangeInput(t, credentials, 7, "current-password", "new-password", PasswordChangeInput{
 		CaptchaID: "captcha-id", CaptchaPoints: []CaptchaPoint{CaptchaPoint{X: 42, Y: 84}},
@@ -285,6 +288,7 @@ func TestPasswordChangeCredentialsRoundTripReplayAndUserBinding(t *testing.T) {
 }
 
 func TestCredentialsRejectInvalidInput(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	for _, input := range []EncryptedLoginInput{
 		{},
@@ -314,6 +318,7 @@ func TestCredentialsRejectInvalidInput(t *testing.T) {
 }
 
 func TestRegistrationCredentialsRejectInvalidInput(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	for _, input := range []EncryptedRegisterInput{
 		{},
@@ -341,6 +346,7 @@ func TestRegistrationCredentialsRejectInvalidInput(t *testing.T) {
 }
 
 func TestPasswordChangeCredentialsRejectInvalidInput(t *testing.T) {
+	t.Parallel()
 	credentials := newCredentialTestManager(t, time.Minute)
 	for _, input := range []EncryptedPasswordChangeInput{
 		{},
@@ -358,6 +364,7 @@ func TestPasswordChangeCredentialsRejectInvalidInput(t *testing.T) {
 }
 
 func TestMemoryChallengeStore(t *testing.T) {
+	t.Parallel()
 	store := NewMemoryChallengeStore()
 	if err := store.Put(t.Context(), "valid", "key-1", time.Minute); err != nil {
 		t.Fatal(err)
@@ -377,6 +384,7 @@ func TestMemoryChallengeStore(t *testing.T) {
 }
 
 func TestNewCredentialsAndPrivateKeyFiles(t *testing.T) {
+	t.Parallel()
 	if _, err := NewCredentials("", "", time.Minute, NewMemoryChallengeStore()); err == nil {
 		t.Fatal("empty key id was accepted")
 	}
@@ -415,6 +423,27 @@ func TestNewCredentialsAndPrivateKeyFiles(t *testing.T) {
 		if err != nil || credentials.publicKey.Modulus == "" {
 			t.Fatalf("load %s: %#v, %v", name, credentials, err)
 		}
+	}
+}
+
+func TestMemoryChallengeStoreCapacityCap(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)
+	challenges := NewMemoryChallengeStore().(*memoryChallengeStore)
+	challenges.capacity = 2
+	challenges.now = func() time.Time { return now }
+	if err := challenges.Put(t.Context(), "c1", "k1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := challenges.Put(t.Context(), "c2", "k2", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := challenges.Put(t.Context(), "c3", "k3", time.Minute); !errors.Is(err, ErrChallengeCapacityExceeded) {
+		t.Fatalf("challenge capacity exceeded = %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if err := challenges.Put(t.Context(), "c3", "k3", time.Minute); err != nil {
+		t.Fatalf("challenge put after expiry = %v", err)
 	}
 }
 
@@ -484,6 +513,7 @@ func (f *fakeRedisChallengeClient) Del(ctx context.Context, keys ...string) *red
 }
 
 func TestRedisChallengeStore(t *testing.T) {
+	t.Parallel()
 	client := &fakeRedisChallengeClient{values: make(map[string]string)}
 	store := NewRedisChallengeStore(client)
 	if err := store.Put(t.Context(), "abc", "key-1", time.Minute); err != nil {

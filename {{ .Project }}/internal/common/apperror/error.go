@@ -24,7 +24,6 @@ func Public(err error) *Error {
 func Code(err error) string { return Public(err).code }
 
 var (
-	KeywordQuery       = New("HTTP_INVALID_KEYWORD_QUERY", "keyword must be one value")
 	InvalidBody        = New("HTTP_INVALID_BODY", "invalid request body")
 	InvalidQuery       = New("HTTP_INVALID_QUERY", "invalid query parameters")
 	UsernameQuery      = New("HTTP_INVALID_USERNAME_QUERY", "username must be one value")

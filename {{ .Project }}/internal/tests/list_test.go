@@ -13,31 +13,24 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
-	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
+	"{{ .Computed.module_name_final }}/internal/modules/metadata"
 	"{{ .Computed.module_name_final }}/internal/modules/role"
 	"{{ .Computed.module_name_final }}/internal/modules/user"
 	"{{ .Computed.module_name_final }}/internal/modules/usergroup"
 )
 
 func TestActionGRPCStorageAndListProjection(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
-	for _, endpoints := range []string{
-		`[{"protocol":"grpc","path":"/auth.v1.Dictionary/GetDictionary"}]`,
-		`[{"protocol":"grpc","method":"","path":"/auth.v1.Dictionary/GetDictionary"}]`,
-		`[{"protocol":"grpc","method":"GET","path":"/auth.v1.Dictionary/GetDictionary"}]`,
-		`[{"protocol":"grpc","method":null,"path":"/auth.v1.Dictionary/GetDictionary"}]`,
-		`[{"protocol":"grpc","method":[],"path":"/auth.v1.Dictionary/GetDictionary"}]`,
+	for _, patch := range []string{
+		`JSONB_SET(config, '{endpoints}', '[]'::JSONB)`,
+		`JSONB_SET(config, '{ui}', '[]'::JSONB)`,
 	} {
-		if _, err := store.DB.Exec(ctx, `UPDATE t_action SET config = JSONB_SET(config, '{endpoints}', $1::JSONB) WHERE word = 'admin:read:system:dictionary'`, endpoints); err == nil {
-			t.Fatalf("accepted invalid persisted gRPC method: %s", endpoints)
+		if _, err := store.DB.Exec(ctx, `UPDATE t_action SET config = `+patch+` WHERE word = 'admin:read:system:dictionary'`); err == nil {
+			t.Fatalf("accepted persisted derived projection: %s", patch)
 		}
-	}
-	endpoints := `[{"protocol":"http","method":"GET","path":"/dictionary/{id}"},{"protocol":"grpc","method":"GRPC","path":"/auth.v1.Dictionary/GetDictionary"}]`
-	if _, err := store.DB.Exec(ctx, `UPDATE t_action SET config = JSONB_SET(config, '{endpoints}', $1::JSONB) WHERE word = 'admin:read:system:dictionary'`, endpoints); err != nil {
-		t.Fatal(err)
 	}
 	catalog := localizer.Current()
 	for _, key := range catalog.ResourceCatalog.Resources["admin:system:dictionary"].Operations["read"].ButtonKeys {
@@ -52,19 +45,23 @@ func TestActionGRPCStorageAndListProjection(t *testing.T) {
 	}
 	limits, _ := pagination.New(100, 100)
 	actions := action.New(store, limits, localizer)
-	result, err := actions.List(ctx, action.ListActionsInput{Word: "admin:read:system:dictionary", Fields: report.Fields{"resource"}})
+	result, err := actions.List(ctx, action.ListActionsInput{Word: "admin:read:system:dictionary", Fields: report.Fields{"config"}})
 	if err != nil || len(result.Items) != 1 {
 		t.Fatalf("list: %+v %v", result, err)
 	}
-	if got := result.Items[0].Resource; got != "GET|/dictionary/{id}\nGRPC|/auth.v1.Dictionary/GetDictionary" {
-		t.Fatalf("resource projection: %q", got)
+	wantEndpoints := []action.Endpoint{
+		{Protocol: "http", Method: "GET", Path: "/dictionary/{id}"},
+		{Protocol: "grpc", Method: "GRPC", Path: "/auth.v1.Dictionary/GetDictionary"},
+	}
+	if !reflect.DeepEqual(result.Items[0].Config.Endpoints, wantEndpoints) {
+		t.Fatalf("config projection: %+v", result.Items[0].Config.Endpoints)
 	}
 }
 
 func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -72,20 +69,27 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	exec(`INSERT INTO t_action (id,action_group,code,word,config) VALUES (101,'admin:batch:record','BATCHRD1','admin:read:batch:record','{"bindings":[],"ui":[],"endpoints":[]}'),(102,'admin:batch:record','BATCHWR1','admin:update:batch:record','{"bindings":[],"ui":[],"endpoints":[]}')`)
-	exec(`INSERT INTO t_role (id,name,word,action) VALUES (101,'Batch editor','batch.editor','BATCHRD1,BATCHWR1'),(102,'Batch empty','batch.empty','')`)
+	exec(`INSERT INTO t_action (id,action_group,code,word,config) VALUES (101,'admin:batch:record','BATCHRD1','admin:read:batch:record','{"bindings":[]}'),(102,'admin:batch:record','BATCHWR1','admin:update:batch:record','{"bindings":[]}')`)
+	exec(`INSERT INTO t_role (id,name,word) VALUES (101,'Batch editor','batch.editor'),(102,'Batch empty','batch.empty')`)
+	exec(`INSERT INTO t_role_action_relation (role_id,action_id) VALUES (101,101),(101,102)`)
 	past, future := time.Now().Add(-time.Hour).UnixMilli(), time.Now().Add(time.Hour).UnixMilli()
-	for i, metadata := range []string{fmt.Sprintf(`{"lock_expired_at":%d,"source":"test"}`, past), `{"lock_expired_at":0}`, fmt.Sprintf(`{"lock_expired_at":%d}`, future), `{}`, `{}`} {
-		status := user.StatusLocked
-		if i == 3 {
-			status = user.StatusActive
-		}
-		if i == 4 {
-			status = user.StatusPending
-		}
-		exec(`INSERT INTO t_user (id,username,code,password,role_id,action,status,metadata) VALUES ($1,$2,$3,'test-hash',101,'BATCHWR1,BATCHRD1,MISSING1',$4,$5)`, 101+i, fmt.Sprintf("batch_user_%d", i), fmt.Sprintf("BATCHU%02d", i), status, metadata)
+	for i, tc := range []struct {
+		status        int16
+		lockExpiredAt *int64
+		metadata      string
+	}{
+		{user.StatusLocked, &past, `{"source":"test"}`},
+		{user.StatusLocked, new(int64), `{}`},
+		{user.StatusLocked, &future, `{}`},
+		{user.StatusActive, nil, `{}`},
+		{user.StatusPending, nil, `{}`},
+	} {
+		exec(`INSERT INTO t_user (id,username,code,role_id,status,lock_expired_at,metadata) VALUES ($1,$2,$3,101,$4,$5,$6)`, 101+i, fmt.Sprintf("batch_user_%d", i), fmt.Sprintf("BATCHU%02d", i), tc.status, tc.lockExpiredAt, tc.metadata)
+		exec(`INSERT INTO t_user_security (user_id,password_hash) VALUES ($1,'test-hash')`, 101+i)
+		exec(`INSERT INTO t_user_action_relation (user_id,action_id) VALUES ($1,101),($1,102)`, 101+i)
 	}
-	exec(`INSERT INTO t_user_group (id,name,word,action) VALUES (101,'Batch first','batch.first','BATCHWR1,BATCHRD1'),(102,'Batch second','batch.second','BATCHRD1'),(103,'Batch empty','batch.empty','')`)
+	exec(`INSERT INTO t_user_group (id,name,word) VALUES (101,'Batch first','batch.first'),(102,'Batch second','batch.second'),(103,'Batch empty','batch.empty')`)
+	exec(`INSERT INTO t_user_group_action_relation (user_group_id,action_id) VALUES (101,101),(101,102),(102,101)`)
 	exec(`INSERT INTO t_user_user_group_relation (user_id,user_group_id) VALUES (103,101),(101,101),(101,102)`)
 	limits, _ := pagination.New(100, 100)
 	actions := action.New(store, limits, localizer)
@@ -116,7 +120,7 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 			got := make([]int64, 0, len(result.Items))
 			for _, item := range result.Items {
 				got = append(got, item.ID)
-				if len(item.Actions) != 2 || item.Actions[0].Code != "BATCHWR1" || item.Actions[1].Code != "BATCHRD1" || item.Role == nil || len(item.Role.Actions) != 2 || item.Role.Actions[0].Code != "BATCHRD1" {
+				if len(item.Actions) != 2 || item.Actions[0].Code != "BATCHRD1" || item.Actions[1].Code != "BATCHWR1" || item.Role == nil || len(item.Role.Actions) != 2 || item.Role.Actions[0].Code != "BATCHRD1" {
 					t.Fatalf("user relations: %#v", item)
 				}
 				if item.ID == 101 {
@@ -174,8 +178,19 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if gs.Total != 3 || len(gs.Items) != 3 || gs.Items[0].Users == nil || len(gs.Items[0].Users) != 0 || len(gs.Items[1].Users) != 1 || len(gs.Items[2].Users) != 2 || gs.Items[2].Users[0].ID != 101 || gs.Items[2].Users[1].ID != 103 || gs.Items[2].Actions[0].Code != "BATCHWR1" {
+		if gs.Total != 3 || len(gs.Items) != 3 ||
+			gs.Items[0].Users != nil || gs.Items[0].MemberCount == nil || *gs.Items[0].MemberCount != 0 || gs.Items[0].MemberPreview == nil || len(*gs.Items[0].MemberPreview) != 0 ||
+			gs.Items[1].MemberCount == nil || *gs.Items[1].MemberCount != 1 || gs.Items[1].MemberPreview == nil || len(*gs.Items[1].MemberPreview) != 1 || (*gs.Items[1].MemberPreview)[0].ID != 101 ||
+			gs.Items[2].MemberCount == nil || *gs.Items[2].MemberCount != 2 || gs.Items[2].MemberPreview == nil || len(*gs.Items[2].MemberPreview) != 2 || (*gs.Items[2].MemberPreview)[0].ID != 101 || (*gs.Items[2].MemberPreview)[1].ID != 103 ||
+			len(gs.Items[2].Actions) != 2 || gs.Items[2].Actions[0].Code != "BATCHRD1" {
 			t.Fatalf("groups: %#v", gs)
+		}
+		gsWithUsers, err := groups.List(ctx, usergroup.ListUserGroupsInput{Word: "batch.", PageSize: &size, Fields: report.Fields{"id", "actions", "users"}})
+		if err != nil {
+			return err
+		}
+		if gsWithUsers.Total != 3 || len(gsWithUsers.Items) != 3 || gsWithUsers.Items[0].Users == nil || len(gsWithUsers.Items[0].Users) != 0 || len(gsWithUsers.Items[1].Users) != 1 || len(gsWithUsers.Items[2].Users) != 2 || gsWithUsers.Items[2].Users[0].ID != 101 || gsWithUsers.Items[2].Users[1].ID != 103 || gsWithUsers.Items[2].Actions[0].Code != "BATCHRD1" {
+			t.Fatalf("groups with users: %#v", gsWithUsers)
 		}
 		return nil
 	})
@@ -184,7 +199,7 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 	}
 	var status int16
 	var hasLock bool
-	if err := store.DB.QueryRow(ctx, `SELECT status,metadata ? 'lock_expired_at' FROM t_user WHERE id=101`).Scan(&status, &hasLock); err != nil {
+	if err := store.DB.QueryRow(ctx, `SELECT status,lock_expired_at IS NOT NULL FROM t_user WHERE id=101`).Scan(&status, &hasLock); err != nil {
 		t.Fatal(err)
 	}
 	if status != user.StatusLocked || !hasLock {
@@ -193,9 +208,9 @@ func TestListsBatchRelationsAndEffectiveLockStatus(t *testing.T) {
 }
 
 func TestRoleExactPermissionGroupPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -205,15 +220,17 @@ func TestRoleExactPermissionGroupPostgres(t *testing.T) {
 	}
 	exact := "admin:finance:report_100"
 	exec(`INSERT INTO t_action (id,action_group,code,word,config) VALUES
- (101,$1,'GROUPRD1','admin:read:group:record','{"bindings":[],"ui":[],"endpoints":[]}'),(102,$1,'GROUPWR1','admin:update:group:record','{"bindings":[],"ui":[],"endpoints":[]}'),
- (103,$2,'GROUPSM1','admin:read:group:similar','{"bindings":[],"ui":[],"endpoints":[]}'),(104,'admin:group:other','GROUPUN1','admin:read:group:other','{"bindings":[],"ui":[],"endpoints":[]}')`, exact, exact+"_extra")
-	exec(`INSERT INTO t_role (id,name,word,action) VALUES
-		(101,'Group editor','group.editor',' GROUPWR1, GROUPRD1, GROUPRD1, MISSING1 '),
-		(102,'Group reader','group.reader','GROUPRD1'),
-		(103,'Group similar','group.similar','GROUPSM1'),
-		(104,'Group other','group.other','GROUPUN1'),
-		(105,'Group orphan','group.orphan','MISSING1'),
-		(106,'Group empty','group.empty','')`)
+ (101,$1,'GROUPRD1','admin:read:group:record','{"bindings":[]}'),(102,$1,'GROUPWR1','admin:update:group:record','{"bindings":[]}'),
+ (103,$2,'GROUPSM1','admin:read:group:similar','{"bindings":[]}'),(104,'admin:group:other','GROUPUN1','admin:read:group:other','{"bindings":[]}')`, exact, exact+"_extra")
+	exec(`INSERT INTO t_role (id,name,word) VALUES
+		(101,'Group editor','group.editor'),
+		(102,'Group reader','group.reader'),
+		(103,'Group similar','group.similar'),
+		(104,'Group other','group.other'),
+		(105,'Group orphan','group.orphan'),
+		(106,'Group empty','group.empty')`)
+	exec(`INSERT INTO t_role_action_relation (role_id,action_id) VALUES
+		(101,101),(101,102),(102,101),(103,103),(104,104)`)
 	limits, _ := pagination.New(100, 100)
 	actions := action.New(store, limits, localizer)
 	roles := role.New(store, limits, actions)
@@ -227,16 +244,16 @@ func TestRoleExactPermissionGroupPostgres(t *testing.T) {
 		ids   []int64
 	}{
 		{"all", role.ListRolesInput{}, 6, []int64{106, 105, 104, 103, 102, 101}},
-		{"exact, duplicate codes and multiple matching actions", role.ListRolesInput{GroupExact: &exact}, 2, []int64{102, 101}},
-		{"explicit empty does not clear filter", role.ListRolesInput{GroupExact: &empty}, 0, []int64{}},
-		{"partial group does not match", role.ListRolesInput{GroupExact: &partial}, 0, []int64{}},
-		{"unknown group", role.ListRolesInput{GroupExact: &unknown}, 0, []int64{}},
-		{"name and action code", role.ListRolesInput{GroupExact: &exact, Name: "editor", ActionCode: "GROUPWR1"}, 1, []int64{101}},
-		{"assigned group", role.ListRolesInput{GroupExact: &exact, HasPermissions: &assigned}, 2, []int64{102, 101}},
-		{"unassigned cannot match group", role.ListRolesInput{GroupExact: &exact, HasPermissions: &unassigned}, 0, []int64{}},
+		{"exact, duplicate codes and multiple matching actions", role.ListRolesInput{GroupsAll: []string{exact}}, 2, []int64{102, 101}},
+		{"explicit empty does not clear filter", role.ListRolesInput{GroupsAll: []string{empty}}, 0, []int64{}},
+		{"partial group does not match", role.ListRolesInput{GroupsAll: []string{partial}}, 0, []int64{}},
+		{"unknown group", role.ListRolesInput{GroupsAll: []string{unknown}}, 0, []int64{}},
+		{"name and action code", role.ListRolesInput{GroupsAll: []string{exact}, Name: "editor", ActionCode: "GROUPWR1"}, 1, []int64{101}},
+		{"assigned group", role.ListRolesInput{GroupsAll: []string{exact}, HasPermissions: &assigned}, 2, []int64{102, 101}},
+		{"unassigned cannot match group", role.ListRolesInput{GroupsAll: []string{exact}, HasPermissions: &unassigned}, 0, []int64{}},
 		{"unassigned includes orphan and empty", role.ListRolesInput{HasPermissions: &unassigned}, 2, []int64{106, 105}},
-		{"second page", role.ListRolesInput{GroupExact: &exact, Page: &two, PageSize: &one}, 2, []int64{101}},
-		{"past last page", role.ListRolesInput{GroupExact: &exact, Page: &three, PageSize: &one}, 2, []int64{}},
+		{"second page", role.ListRolesInput{GroupsAll: []string{exact}, Page: &two, PageSize: &one}, 2, []int64{101}},
+		{"past last page", role.ListRolesInput{GroupsAll: []string{exact}, Page: &three, PageSize: &one}, 2, []int64{}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,7 +269,7 @@ func TestRoleExactPermissionGroupPostgres(t *testing.T) {
 			ids := make([]int64, 0, len(result.Items))
 			for _, item := range result.Items {
 				ids = append(ids, item.ID)
-				if item.ID == 101 && (len(item.Actions) != 2 || item.Actions[0].Code != "GROUPWR1" || item.Actions[1].Code != "GROUPRD1") {
+				if item.ID == 101 && (len(item.Actions) != 2 || item.Actions[0].Code != "GROUPRD1" || item.Actions[1].Code != "GROUPWR1") {
 					t.Fatalf("complete ordered role permissions: %#v", item)
 				}
 			}
@@ -264,9 +281,9 @@ func TestRoleExactPermissionGroupPostgres(t *testing.T) {
 }
 
 func TestRoleAllPermissionGroupsPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	exec := func(query string, args ...any) {
 		t.Helper()
@@ -276,20 +293,29 @@ func TestRoleAllPermissionGroupsPostgres(t *testing.T) {
 	}
 	finance, operations, audit := "admin:finance:report_100", "admin:operations:record", "admin:audit:record"
 	exec(`INSERT INTO t_action(id,action_group,code,word,config) VALUES
- (101,$1,'ALLFINR1','admin:read:all:finance','{"bindings":[],"ui":[],"endpoints":[]}'),(102,$1,'ALLFINW1','admin:update:all:finance','{"bindings":[],"ui":[],"endpoints":[]}'),
- (103,$2,'ALLOPSR1','admin:read:all:operations','{"bindings":[],"ui":[],"endpoints":[]}'),(104,$3,'ALLAUDR1','admin:read:all:audit','{"bindings":[],"ui":[],"endpoints":[]}'),
- (105,'admin:extra:record','ALLEXT01','admin:read:all:extra','{"bindings":[],"ui":[],"endpoints":[]}'),(106,'admin:operations:extra','ALLSPA01','admin:read:all:spaced','{"bindings":[],"ui":[],"endpoints":[]}'),
- (107,'admin:finance:record','ALLPAR01','admin:read:all:partial','{"bindings":[],"ui":[],"endpoints":[]}')`, finance, operations, audit)
-	exec(`INSERT INTO t_role (id,name,word,action) VALUES
-		(101,'All three first','all.first',' ALLFINW1, ALLOPSR1, ALLAUDR1, ALLFINR1, ALLFINW1, ALLEXT01, MISSING1 '),
-		(102,'All three second','all.second','ALLFINR1,ALLOPSR1,ALLAUDR1'),
-		(103,'Finance operations','all.finance.operations','ALLFINR1,ALLOPSR1'),
-		(104,'Finance audit','all.finance.audit','ALLFINR1,ALLAUDR1'),
-		(105,'Operations audit','all.operations.audit','ALLOPSR1,ALLAUDR1'),
-		(106,'Finance only','all.finance.only','ALLFINR1'),
-		(107,'Empty role','all.empty',''),(108,'Orphan role','all.orphan','MISSING1'),
-		(109,'Spaced group','all.spaced','ALLFINR1,ALLSPA01,ALLAUDR1'),
-		(110,'Partial finance','all.partial','ALLPAR01,ALLOPSR1,ALLAUDR1')`)
+ (101,$1,'ALLFINR1','admin:read:all:finance','{"bindings":[]}'),(102,$1,'ALLFINW1','admin:update:all:finance','{"bindings":[]}'),
+ (103,$2,'ALLOPSR1','admin:read:all:operations','{"bindings":[]}'),(104,$3,'ALLAUDR1','admin:read:all:audit','{"bindings":[]}'),
+ (105,'admin:extra:record','ALLEXT01','admin:read:all:extra','{"bindings":[]}'),(106,'admin:operations:extra','ALLSPA01','admin:read:all:spaced','{"bindings":[]}'),
+ (107,'admin:finance:record','ALLPAR01','admin:read:all:partial','{"bindings":[]}')`, finance, operations, audit)
+	exec(`INSERT INTO t_role (id,name,word) VALUES
+		(101,'All three first','all.first'),
+		(102,'All three second','all.second'),
+		(103,'Finance operations','all.finance.operations'),
+		(104,'Finance audit','all.finance.audit'),
+		(105,'Operations audit','all.operations.audit'),
+		(106,'Finance only','all.finance.only'),
+		(107,'Empty role','all.empty'),(108,'Orphan role','all.orphan'),
+		(109,'Spaced group','all.spaced'),
+		(110,'Partial finance','all.partial')`)
+	exec(`INSERT INTO t_role_action_relation (role_id,action_id) VALUES
+		(101,101),(101,102),(101,103),(101,104),(101,105),
+		(102,101),(102,103),(102,104),
+		(103,101),(103,103),
+		(104,101),(104,104),
+		(105,103),(105,104),
+		(106,101),
+		(109,101),(109,106),(109,104),
+		(110,107),(110,103),(110,104)`)
 	limits, _ := pagination.New(100, 100)
 	actions := action.New(store, limits, localizer)
 	roles := role.New(store, limits, actions)
@@ -314,8 +340,8 @@ func TestRoleAllPermissionGroupsPostgres(t *testing.T) {
 		{"different group keys remain independent", role.ListRolesInput{GroupsAll: []string{finance, "admin:operations:extra", audit}}, 1, []int64{109}},
 		{"case sensitive", role.ListRolesInput{GroupsAll: []string{finance, "operations", audit}}, 0, []int64{}},
 		{"unknown group excludes all", role.ListRolesInput{GroupsAll: []string{finance, operations, "Missing"}}, 0, []int64{}},
-		{"legacy condition also required", role.ListRolesInput{GroupExact: &extra, GroupsAll: []string{finance, operations, audit}}, 1, []int64{101}},
-		{"empty legacy condition is retained", role.ListRolesInput{GroupExact: &empty, GroupsAll: []string{finance, operations, audit}}, 0, []int64{}},
+		{"four groups condition", role.ListRolesInput{GroupsAll: []string{extra, finance, operations, audit}}, 1, []int64{101}},
+		{"empty condition is retained", role.ListRolesInput{GroupsAll: []string{empty, finance, operations, audit}}, 0, []int64{}},
 		{"all other filters compose", role.ListRolesInput{GroupsAll: []string{finance, operations, audit}, Name: "first", ActionCode: "ALLFINW1", HasPermissions: &assigned}, 1, []int64{101}},
 		{"unassigned cannot match groups", role.ListRolesInput{GroupsAll: []string{finance, operations, audit}, HasPermissions: &unassigned}, 0, []int64{}},
 		{"unassigned includes empty and orphan roles", role.ListRolesInput{GroupsAll: []string{}, HasPermissions: &unassigned}, 2, []int64{108, 107}},
@@ -336,7 +362,7 @@ func TestRoleAllPermissionGroupsPostgres(t *testing.T) {
 			ids := make([]int64, 0, len(result.Items))
 			for _, item := range result.Items {
 				ids = append(ids, item.ID)
-				if item.ID == 101 && (len(item.Actions) != 5 || item.Actions[0].Code != "ALLFINW1" || item.Actions[4].Code != "ALLEXT01") {
+				if item.ID == 101 && (len(item.Actions) != 5 || item.Actions[0].Code != "ALLFINR1" || item.Actions[4].Code != "ALLEXT01") {
 					t.Fatalf("complete ordered role permissions: %#v", item)
 				}
 			}
@@ -348,17 +374,17 @@ func TestRoleAllPermissionGroupsPostgres(t *testing.T) {
 }
 
 func TestRoleKeywordPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
-	_, err := store.DB.Exec(ctx, `INSERT INTO t_role (id,name,word,action) VALUES
-		(101,'Needle name','keyword.first',''),
-		(102,'Other','keyword.needle',''),
-		(103,'Needle both','keyword.needle.both',''),
-		(104,'Literal 100%_!','keyword.literal',''),
-		(105,'Literal 100xyz','keyword.decoy',''),
-		(106,'Comma a,b','keyword.comma','')`)
+	_, err := store.DB.Exec(ctx, `INSERT INTO t_role (id,name,word) VALUES
+		(101,'Needle name','keyword.first'),
+		(102,'Other','keyword.needle'),
+		(103,'Needle both','keyword.needle.both'),
+		(104,'Literal 100%_!','keyword.literal'),
+		(105,'Literal 100xyz','keyword.decoy'),
+		(106,'Comma a,b','keyword.comma')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -403,17 +429,17 @@ func TestRoleKeywordPostgres(t *testing.T) {
 }
 
 func TestActionKeywordPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	_, err := store.DB.Exec(ctx, `INSERT INTO t_action(id,word,code,action_group,config) VALUES
- (101,'admin:read:qtest:qmatch-first','QKEY0001','admin:keyword:record','{"bindings":[],"ui":[],"endpoints":[]}'),
- (102,'admin:read:qtest:qmatch-other','QKEY0002','admin:keyword:record','{"bindings":[],"ui":[],"endpoints":[]}'),
- (103,'admin:read:qtest:third','QMATCH03','admin:other:record','{"bindings":[],"ui":[],"endpoints":[]}'),
- (104,'admin:read:qtest:qmatch-both','QMATCH04','admin:keyword:record','{"bindings":[],"ui":[],"endpoints":[]}'),
- (105,'admin:read:qtest:literal_100','QKEY0005','admin:keyword:record','{"bindings":[],"ui":[],"endpoints":[]}'),
- (106,'admin:read:qtest:literalx100','QKEY0006','admin:keyword:record','{"bindings":[],"ui":[],"endpoints":[]}')`)
+ (101,'admin:read:qtest:qmatch-first','QKEY0001','admin:keyword:record','{"bindings":[]}'),
+ (102,'admin:read:qtest:qmatch-other','QKEY0002','admin:keyword:record','{"bindings":[]}'),
+ (103,'admin:read:qtest:third','QMATCH03','admin:other:record','{"bindings":[]}'),
+ (104,'admin:read:qtest:qmatch-both','QMATCH04','admin:keyword:record','{"bindings":[]}'),
+ (105,'admin:read:qtest:literal_100','QKEY0005','admin:keyword:record','{"bindings":[]}'),
+ (106,'admin:read:qtest:literalx100','QKEY0006','admin:keyword:record','{"bindings":[]}')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,7 +454,7 @@ func TestActionKeywordPostgres(t *testing.T) {
 		ids   []int64
 	}{
 		{"name OR word OR code", action.ListActionsInput{Q: "  qMaTcH  "}, 4, []int64{104, 103, 102, 101}},
-		{"AND group", action.ListActionsInput{Q: "qmatch", GroupExact: &group}, 3, []int64{104, 102, 101}},
+		{"AND group", action.ListActionsInput{Q: "qmatch", GroupsExact: []string{group}}, 3, []int64{104, 102, 101}},
 		{"AND name", action.ListActionsInput{Q: "qmatch", Name: "Other"}, 1, []int64{102}},
 		{"AND code", action.ListActionsInput{Q: "qmatch", Code: "QKEY0001"}, 1, []int64{101}},
 		{"literal wildcards", action.ListActionsInput{Q: "literal_100"}, 1, []int64{105}},
@@ -460,16 +486,20 @@ func TestActionKeywordPostgres(t *testing.T) {
 }
 
 func TestUserKeywordPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
-	_, err := store.DB.Exec(ctx, `INSERT INTO t_user (id,username,code,password,status) VALUES
-		(101,'qtest_qmatch','UKEY0001','hash',1),
-		(102,'qtest_other','QMATCH02','hash',0),
-		(103,'qtest_qmatch_both','QMATCH03','hash',1),
-		(104,'qtest_100%_!','UKEY0004','hash',1),
-		(105,'qtest_100xyz','UKEY0005','hash',1)`)
+	_, err := store.DB.Exec(ctx, `INSERT INTO t_user (id,username,code,status) VALUES
+		(101,'qtest_qmatch','UKEY0001',1),
+		(102,'qtest_other','QMATCH02',0),
+		(103,'qtest_qmatch_both','QMATCH03',1),
+		(104,'qtest_100%_!','UKEY0004',1),
+		(105,'qtest_100xyz','UKEY0005',1)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.DB.Exec(ctx, `INSERT INTO t_user_security (user_id,password_hash) VALUES (101,'hash'),(102,'hash'),(103,'hash'),(104,'hash'),(105,'hash')`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,15 +548,15 @@ func TestUserKeywordPostgres(t *testing.T) {
 }
 
 func TestActionLocalizedCatalogPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	limits, _ := pagination.New(100, 100)
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	metaModule, err := metadata.New(store, localizer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := dictionaries.LoadLocalization(t.Context()); err != nil {
+	if err := metaModule.LoadLocalization(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(localizer.Reset)
@@ -541,7 +571,7 @@ func TestActionLocalizedCatalogPostgres(t *testing.T) {
 			input.PageSize = &size
 		}
 		input.Scope = "admin"
-		input.GroupExact = &group
+		input.GroupsExact = []string{group}
 		value, err := actions.List(ctx, input)
 		if err != nil || value.Total != total {
 			t.Fatalf("localized list %+v: %+v %v", input, value, err)
@@ -568,18 +598,24 @@ func TestActionLocalizedCatalogPostgres(t *testing.T) {
 	if len(value.Items) != 1 || value.Items[0].Name != "Send message" {
 		t.Fatalf("localized pagination: %+v", value)
 	}
-	current := localizer.Current()
-	current.Messages["en-US"].Frontend["actions"].(map[string]any)[readAction.Word] = "Inspect inbox 100%_!"
-	encoded, err := json.Marshal(current)
+	beforeSnapshot, err := metaModule.Get(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := json.RawMessage(encoded)
-	var before json.RawMessage
-	if err := store.DB.QueryRow(t.Context(), `SELECT value FROM t_dictionary WHERE dictionary_key='I18N_CATALOG'`).Scan(&before); err != nil {
+	actionPatch, err := json.Marshal(map[string]any{
+		"frontend": map[string]any{
+			"actions": map[string]any{
+				readAction.Word: "Inspect inbox 100%_!",
+			},
+		},
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dictionaries.PublishCatalog(t.Context(), dictionary.PublishCatalogInput{ExpectedValue: before, Value: raw}); err != nil {
+	if _, err := metaModule.Publish(t.Context(), metadata.PublishInput{
+		ExpectedRevisions: &beforeSnapshot.Revisions,
+		MessagesPatch:     map[string]json.RawMessage{"en-US": actionPatch},
+	}); err != nil {
 		t.Fatal(err)
 	}
 	// The committed dictionary update changes both the search predicate and labels without a build/restart.
@@ -599,19 +635,28 @@ func TestActionLocalizedCatalogPostgres(t *testing.T) {
 }
 
 func TestActionBindingNameFallbackPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
 	limits, _ := pagination.New(100, 100)
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	metaModule, err := metadata.New(store, localizer)
 	if err != nil {
 		t.Fatal(err)
 	}
 	actions := action.New(store, limits, localizer)
-	actions.SetDefinitionCatalog(dictionaries)
+	actions.SetDefinitionCatalog(metaModule)
 	ctx := i18n.WithLocale(t.Context(), "en-US")
 	value, err := actions.Create(ctx, action.CreateActionInput{
-		Word:   "admin:read:custom:users",
-		Config: action.Config{ResourceKey: "admin:system:user", Operation: "update", UI: []action.UIBinding{}, Endpoints: []action.Endpoint{}},
+		Word: "admin:read:custom:users",
+		Config: action.Config{
+			Bindings: &[]action.ResourceBinding{
+				{
+					ResourceKey: "admin:system:user",
+					Operation:   "update",
+					FeatureKeys: []string{"admin:system:user:edit"},
+				},
+			},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)

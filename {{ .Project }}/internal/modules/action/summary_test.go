@@ -2,59 +2,57 @@ package action
 
 import (
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
 	"strings"
 	"testing"
-
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
-	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
-func newSummaryTestModule(t *testing.T) (*Module, pgxmock.PgxPoolIface) {
-	t.Helper()
-	mock, err := pgxmock.NewPool()
+func TestManagementSummary(t *testing.T) {
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
+	ctx := t.Context()
+
+	insertActionRow(t, store, "SUMACT01", "admin:system:user", "admin:read:system:user", `{"bindings":[{"resource_key":"admin:system:user","operation":"read","feature_keys":["admin:system:user:query"]}]}`)
+	insertActionRow(t, store, "SUMACT02", "admin:system:user", "admin:read:demo:record", `{"bindings":[{"resource_key":"admin:demo:record","operation":"read","feature_keys":[]}]}`)
+	insertActionRow(t, store, "SUMACT03", "admin:demo:record", "admin:read:demo:empty", `{"bindings":[]}`)
+
+	value, err := m.Summary(ctx)
+	if err != nil || value.Total != 3 || len(value.Counts) != 3 ||
+		value.Counts["resource"] != 1 || value.Counts["menu"] != 1 || value.Counts["button"] != 1 ||
+		value.Trend == nil || len(value.Groups) != 2 {
+		t.Fatalf("summary: %#v %v", value, err)
+	}
+	if value.Groups[0].Name != "admin:system:user" || value.Groups[0].Count != 2 || value.Groups[1].Name != "admin:demo:record" || value.Groups[1].Count != 1 {
+		t.Fatalf("groups: %#v", value.Groups)
+	}
+
+	// Selected projections: total only, groups only, unknown field.
+	totalOnly, err := m.Summary(ctx, "total")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
-	return &Module{store: &db.Store{DB: mock}}, mock
-}
-
-func TestManagementSummary(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "resource", "menu", "button", "groups"}).AddRow(int64(3), int64(1), int64(1), int64(1), `[{"id":2,"name":"group","count":2}]`))
-	value, err := m.Summary(t.Context())
-	if err != nil || value.Total != 3 || len(value.Counts) != 3 || value.Counts["resource"] != 1 || value.Trend == nil || value.Groups == nil {
-		t.Fatalf("summary: %#v %v", value, err)
+	data, err := json.Marshal(totalOnly)
+	if err != nil || string(data) != `{"total":3}` {
+		t.Fatalf("total only: %s %v", data, err)
 	}
-	if len(value.Groups) != 1 || value.Groups[0].Name != "group" || value.Groups[0].Count != 2 {
-		t.Fatalf("groups: %#v", value.Groups)
+	groupsOnly, err := m.Summary(ctx, "groups")
+	if err != nil || len(groupsOnly.Groups) != 2 {
+		t.Fatalf("groups only: %#v %v", groupsOnly, err)
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Summary(t.Context()); !errors.Is(err, pgconn.ErrConnClosed) {
-		t.Fatalf("query error: %v", err)
+	if _, err := m.Summary(ctx, "unknown"); err == nil {
+		t.Fatal("accepted unknown field")
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow("invalid"))
-	if _, err := m.Summary(t.Context()); err == nil {
-		t.Fatal("accepted malformed SQL result")
-	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "resource", "menu", "button", "groups"}).AddRow(int64(3), int64(1), int64(1), int64(1), `invalid`))
-	if _, err := m.Summary(t.Context()); err == nil {
-		t.Fatal("accepted invalid group JSON")
+	if _, err := newRawTestModule(t).Summary(ctx); err == nil {
+		t.Fatal("expected summary error on empty schema")
 	}
 }
 
 func TestManagementSummaryHTTP(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
 	handler := m.HTTP()
 	request := func(target string, want int) string {
 		t.Helper()
@@ -65,53 +63,25 @@ func TestManagementSummaryHTTP(t *testing.T) {
 		}
 		return w.Body.String()
 	}
+
 	request("/summary?q=x", http.StatusBadRequest)
 	for _, q := range []string{"f=", "f=total&f=counts", "f=unknown", "f=total,total"} {
 		request("/summary?"+q, http.StatusBadRequest)
 	}
 	request("/summary?q=%zz", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "resource", "menu", "button", "groups"}).AddRow(int64(0), int64(0), int64(0), int64(0), `[]`))
+
 	body := request("/summary", http.StatusOK)
 	if !strings.Contains(body, `"total":0`) || !strings.Contains(body, `"groups":[]`) || !strings.Contains(body, `"trend":[]`) {
 		t.Fatal(body)
 	}
-	mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	request("/summary", http.StatusInternalServerError)
-}
-
-func TestActionExactGroupFilter(t *testing.T) {
-	m, mock := newTestModule(t)
-	group := ""
-	mock.ExpectQuery("SELECT COUNT.*action_group =").WithArgs(group).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	if value, err := m.List(t.Context(), ListActionsInput{GroupExact: &group}); err != nil || value.Total != 0 {
-		t.Fatalf("%#v %v", value, err)
+	totalBody := request("/summary?f=total", http.StatusOK)
+	if strings.TrimSpace(totalBody) != `{"total":0}` {
+		t.Fatalf("totalBody: %s", totalBody)
 	}
-	handler := m.HTTP()
+
 	w := httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest("GET", "/?group_exact=one&group_exact=two", nil))
-	if w.Code != 400 {
-		t.Fatal(w.Code)
-	}
-	mock.ExpectQuery("SELECT COUNT.*action_group =").WithArgs("User").WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	w = httptest.NewRecorder()
-	handler.ServeHTTP(w, httptest.NewRequest("GET", "/?group_exact=User", nil))
-	if w.Code != 200 {
-		t.Fatal(w.Code, w.Body.String())
-	}
-}
-
-func TestSelectedSummaryTotalOnly(t *testing.T) {
-	m, mock := newSummaryTestModule(t)
-	mock.ExpectQuery("^" + regexp.QuoteMeta("SELECT COUNT(*) FROM t_action") + "$").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	value, err := m.Summary(t.Context(), "total")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := json.Marshal(value)
-	if err != nil || string(data) != `{"total":0}` {
-		t.Fatal(string(data), err)
-	}
-	if _, err := m.Summary(t.Context(), "unknown"); err == nil {
-		t.Fatal("accepted unknown field")
+	newRawTestModule(t).HTTP().ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/summary", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("summary 500: %d %s", w.Code, w.Body.String())
 	}
 }

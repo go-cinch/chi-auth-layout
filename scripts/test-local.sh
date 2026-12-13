@@ -19,27 +19,28 @@ setup_case() {
   layout_dir="$case_dir/chi-auth-layout"
   sql_dir="$case_dir/demos/auth/internal/infra/db/migrations"
   auth_config="$case_dir/demos/auth/conf/auth.yml"
-  mkdir -p "$layout_dir" "$sql_dir" "$(dirname "$auth_config")" "$case_dir/expected" "$case_dir/demos/auth/bin" "$case_dir/demos/another-demo" "$case_dir/demos/auth/internal/modules/whitelist"
+  mkdir -p "$layout_dir" "$sql_dir" "$(dirname "$auth_config")" "$case_dir/expected" "$case_dir/demos/auth/bin" "$case_dir/demos/another-demo" "$case_dir/demos/auth/internal/modules/obsolete"
   printf 'keep sibling\n' > "$case_dir/demos/another-demo/sentinel"
-  printf 'obsolete source\n' > "$case_dir/demos/auth/internal/modules/whitelist/http.go"
+  printf 'obsolete source\n' > "$case_dir/demos/auth/internal/modules/obsolete/http.go"
   printf 'old local override\n' > "$case_dir/demos/auth/.env.local"
   printf 'original binary\n' > "$case_dir/demos/auth/bin/auth"
   cp "$template_dir/Makefile" "$layout_dir/Makefile"
   mkdir -p "$layout_dir/scripts"
   cp "$template_dir/scripts/local-credentials.py" "$layout_dir/scripts/"
-  for suffix in 01-auth-schema 02-auth-default-data 03-action-default-data 04-dictionary-default-data 05-mail-template-default-data; do
+  for suffix in 01-auth-schema 02-dictionary-default-data 03-metadata-default-data 04-action-default-data 05-auth-default-data 06-mail-template-default-data; do
     printf 'original %s\n' "$suffix" > "$sql_dir/2026010101-$suffix.sql"
   done
-  for suffix in 05-resource-permission-schema 11-sparse-default-groups 99-local-only; do
+  for suffix in 07-custom-schema 08-custom-seed 99-local-only; do
     printf 'historical %s\n' "$suffix" > "$sql_dir/2026030303-$suffix.sql"
   done
   cp -p "$sql_dir"/*.sql "$case_dir/expected/"
   printf 'keep non-sql files\n' > "$sql_dir/README.txt"
   cat > "$auth_config" <<'YAML'
 auth:
-  jwt:
-    key: "original-test-key"
-    issuer: old
+  session:
+    jwt:
+      key: "original-test-key"
+      issuer: old
   verification:
     encryptionKeyFile: 'keys/totp secret.key'
   totp:
@@ -78,7 +79,7 @@ if [ "${TEST_MODE:-success}" = early-failure ]; then exit 7; fi
 mkdir -p "$sql_dir" "$output_dir/auth/conf" "$output_dir/auth/bin"
 timestamp=2026101920
 if [ "${TEST_MODE:-success}" = out-of-order ]; then timestamp=2025010101; fi
-for suffix in 01-auth-schema 02-auth-default-data 03-action-default-data 04-dictionary-default-data 05-mail-template-default-data 05-resource-permission-schema 11-sparse-default-groups 12-new-feature 13-another-feature; do
+for suffix in 01-auth-schema 02-dictionary-default-data 03-metadata-default-data 04-action-default-data 05-auth-default-data 06-mail-template-default-data 07-custom-schema 08-custom-seed 12-new-feature 13-another-feature; do
   printf 'generated %s %s\n' "${TEST_GENERATION:-1}" "$suffix" > "$sql_dir/$timestamp-$suffix.sql"
 done
 cat > "$output_dir/auth/conf/auth.yml" <<'YAML'
@@ -129,7 +130,7 @@ assert_sql() {
   cp -p "$sql_dir"/*.sql "$actual_dir/"
   diff -ru "$case_dir/expected" "$actual_dir"
   test ! -e "$sql_dir/README.txt"
-  test ! -e "$case_dir/demos/auth/internal/modules/whitelist"
+  test ! -e "$case_dir/demos/auth/internal/modules/obsolete"
   test ! -e "$case_dir/demos/auth/.env.local"
   test "$(cat "$case_dir/demos/another-demo/sentinel")" = 'keep sibling'
 }
@@ -150,43 +151,15 @@ assert_binary() {
   cmp "$case_dir/expected-binary" "$case_dir/demos/auth/bin/auth"
 }
 
-setup_case historical-mfa
-printf 'historical MFA schema\n' > "$sql_dir/2026103020-05-user-mfa.sql"
-cp -p "$sql_dir/2026103020-05-user-mfa.sql" "$case_dir/expected/"
-if run_local DELETE_OLD_SQL=false; then
-  echo 'historical MFA schema unexpectedly survived baseline replacement' >&2
-  exit 1
-fi
-test ! -e "$layout_dir/scaffold-called"
-test "$(cat "$case_dir/demos/auth/bin/auth")" = 'original binary'
-cmp "$auth_config" "$case_dir/original-auth.yml"
-for migration in "$case_dir/expected"/*.sql; do
-  cmp "$migration" "$sql_dir/$(basename "$migration")"
-done
-rg -q 'historical MFA migrations cannot be preserved' "$case_dir/run.log"
-printf 'PASS incompatible historical MFA baseline fails before modifying the demo\n'
-
 setup_case incomplete-baseline
-rm "$sql_dir/2026010101-05-mail-template-default-data.sql"
+rm "$sql_dir/2026010101-06-mail-template-default-data.sql"
 if run_local DELETE_OLD_SQL=false; then
   echo 'incomplete baseline unexpectedly mixed with new seeds' >&2
   exit 1
 fi
 test ! -e "$layout_dir/scaffold-called"
-rg -q 'retained SQL is missing the current auth baseline' "$case_dir/run.log"
+rg -q 'expected exactly one \*-06-mail-template-default-data\.sql' "$case_dir/run.log"
 printf 'PASS incomplete baseline fails before generation\n'
-
-setup_case legacy-mail-baseline
-rm "$sql_dir/2026010101-05-mail-template-default-data.sql" "$case_dir/expected/2026010101-05-mail-template-default-data.sql"
-printf 'legacy mail history\n' > "$sql_dir/2026030303-32-email-linked-notice.sql"
-cp -p "$sql_dir/2026030303-32-email-linked-notice.sql" "$case_dir/expected/"
-run_local DELETE_OLD_SQL=false
-for suffix in 12-new-feature 13-another-feature; do
-  printf 'generated 1 %s\n' "$suffix" > "$case_dir/expected/2026101920-$suffix.sql"
-done
-assert_sql
-assert_binary
-printf 'PASS retained email history does not append fresh template seeds\n'
 
 setup_case preserve
 run_local DELETE_OLD_SQL=false
@@ -257,7 +230,7 @@ for setting in true default; do
   fi
   if [ "$effective_delete_old_sql" = true ]; then
     rm "$case_dir/expected"/*.sql
-    for suffix in 01-auth-schema 02-auth-default-data 03-action-default-data 04-dictionary-default-data 05-mail-template-default-data 05-resource-permission-schema 11-sparse-default-groups 12-new-feature 13-another-feature; do
+    for suffix in 01-auth-schema 02-dictionary-default-data 03-metadata-default-data 04-action-default-data 05-auth-default-data 06-mail-template-default-data 07-custom-schema 08-custom-seed 12-new-feature 13-another-feature; do
       printf 'generated 1 %s\n' "$suffix" > "$case_dir/expected/2026101920-$suffix.sql"
     done
     test ! -e "$case_dir/demos/auth/rebuilt"
@@ -323,7 +296,7 @@ test ! -e "$layout_dir/scaffold-called"
 rg -q 'DELETE_OLD_SQL must be true or false' "$case_dir/run.log"
 diff -ru "$case_dir/expected" "$sql_dir" -x README.txt
 test -f "$sql_dir/README.txt"
-test -f "$case_dir/demos/auth/internal/modules/whitelist/http.go"
+test -f "$case_dir/demos/auth/internal/modules/obsolete/http.go"
 test -f "$case_dir/demos/auth/.env.local"
 cmp "$auth_config" "$case_dir/original-auth.yml"
 printf 'PASS reject invalid flag before changing files\n'
@@ -352,35 +325,6 @@ for setting in true false; do
   test "$(cat "$case_dir/demos/another-demo/sentinel")" = 'keep sibling'
   printf 'PASS generate an absent demo (%s)\n' "$setting"
 done
-
-# A renamed runtime schema must retain pre-refactor keys and rollback bytes.
-for mode in success failure; do
-  setup_case "legacy-verification-$mode"
-  python3 - "$auth_config" <<'PY'
-import pathlib, sys, yaml
-path = pathlib.Path(sys.argv[1])
-config = yaml.safe_load(path.read_text())
-auth = config['auth']
-auth['mfa'] = {'encryptionKeyFile': auth.pop('verification')['encryptionKeyFile'], 'totpPeriod': auth.pop('totp')['period']}
-path.write_text(yaml.safe_dump(config, sort_keys=False))
-PY
-  cp -p "$auth_config" "$case_dir/legacy-auth.yml"
-  if [ "$mode" = success ]; then
-    run_local DELETE_OLD_SQL=true
-    assert_jwt
-    rg -q '^  verification:' "$auth_config"
-    rg -q '^  totp:' "$auth_config"
-  else
-    if TEST_MODE=failure run_local DELETE_OLD_SQL=true; then
-      echo 'expected failed generation for rollback' >&2
-      exit 1
-    fi
-    cmp "$case_dir/legacy-auth.yml" "$auth_config"
-    test "$(cat "$case_dir/demos/auth/keys/totp secret.key")" = 'original verification key'
-  fi
-  printf 'PASS legacy verification configuration preserves key material (%s)\n' "$mode"
-done
-
 
 setup_case dedicated-encryption
 cat > "$auth_config" <<'YAML'

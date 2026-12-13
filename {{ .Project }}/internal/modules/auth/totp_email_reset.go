@@ -67,8 +67,8 @@ func (m *Module) requestResetCode(ctx context.Context, ticket string, p mfaPendi
 		return nil, ErrInvalidCredential
 	}
 	var hash, address string
-	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT u.password,u.email FROM t_user u JOIN t_user_totp f ON f.user_id=u.id
-        WHERE u.id=$1 AND u.credential_version=$2 AND u.status=$3 AND u.email_verified_at IS NOT NULL AND u.email IS NOT NULL`, p.Identity.UserID, p.Identity.CredentialVersion, userStatusActive).Scan(&hash, &address)
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT s.password_hash,u.email FROM t_user u JOIN t_user_security s ON s.user_id=u.id JOIN t_user_totp f ON f.user_id=u.id
+        WHERE u.id=$1 AND s.credential_version=$2 AND u.status=$3 AND u.email_verified_at IS NOT NULL AND u.email IS NOT NULL`, p.Identity.UserID, p.Identity.CredentialVersion, userStatusActive).Scan(&hash, &address)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrEmailUnavailable
 	}

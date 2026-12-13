@@ -9,7 +9,7 @@ import (
 )
 
 // Render server URLs and pagination bounds from runtime configuration.
-func renderOpenAPI(data []byte, servers []config.HTTPDocsServersItemConfig, configured ...pagination.Limits) ([]byte, error) {
+func renderOpenAPI(data []byte, servers []config.HTTPDocsServersItemConfig, configured pagination.Limits) ([]byte, error) {
 	parser := yaml.Parser()
 	document, err := parser.Unmarshal(data)
 	if err != nil {
@@ -20,8 +20,8 @@ func renderOpenAPI(data []byte, servers []config.HTTPDocsServersItemConfig, conf
 		entries = append(entries, map[string]any{"url": item.URL, "description": item.Description})
 	}
 	document["servers"] = entries
-	if len(configured) > 0 {
-		limits, err := pagination.New(int(configured[0].MaxP), int(configured[0].MaxS))
+	if configured.MaxP > 0 || configured.MaxS > 0 {
+		limits, err := pagination.New(int(configured.MaxP), int(configured.MaxS))
 		if err != nil {
 			return nil, err
 		}

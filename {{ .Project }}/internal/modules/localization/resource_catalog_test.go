@@ -28,6 +28,7 @@ func resourceFixture() ResourceCatalog {
 }
 
 func TestResourceCatalogValidation(t *testing.T) {
+	t.Parallel()
 	localizer := New()
 	_ = localizer
 	if err := resourceFixture().Validate([]string{"admin", "mini"}, FixedOperations); err != nil {
@@ -106,9 +107,16 @@ func TestResourceCatalogValidation(t *testing.T) {
 	if err := resourceFixture().Validate([]string{"admin"}, []string{"read", "edit"}); err == nil {
 		t.Fatal("accepted custom operations")
 	}
+	if err := resourceFixture().Validate([]string{"admin", strings.Repeat("a", 33)}, FixedOperations); err == nil {
+		t.Fatal("accepted scope longer than 32 chars")
+	}
+	if err := resourceFixture().Validate([]string{"admin", strings.Repeat("a", 32)}, FixedOperations); err != nil {
+		t.Fatalf("rejected 32-char scope: %v", err)
+	}
 }
 
 func TestResolveResourceFeaturesAndPublicProjection(t *testing.T) {
+	t.Parallel()
 	localizer := New()
 	_ = localizer
 	c := resourceFixture()
@@ -162,16 +170,15 @@ func TestResolveResourceFeaturesAndPublicProjection(t *testing.T) {
 	if strings.Contains(string(public), "resource_catalog") || strings.Contains(string(public), "/auth.v1.User/") {
 		t.Fatalf("management mappings exposed: %s", public)
 	}
-	detached := localizer.PermissionCatalog()
+	detached := localizer.Select([]string{"resource_catalog"}).ResourceCatalog
 	delete(detached.Buttons, "admin:system:user:query")
-	if reflect.DeepEqual(detached, localizer.PermissionCatalog()) {
+	if reflect.DeepEqual(detached, localizer.Select([]string{"resource_catalog"}).ResourceCatalog) {
 		t.Fatal("catalog snapshot mutated")
 	}
 }
 
 func TestCatalogPaths(t *testing.T) {
-	localizer := New()
-	_ = localizer
+	t.Parallel()
 	for _, path := range []string{"/user/*", "//user", "/user?x=1", "/user/%2f", "/../user", "/user/{bad param}", "/user/:id"} {
 		if CatalogPath(path, true) {
 			t.Fatal(path)
@@ -182,34 +189,24 @@ func TestCatalogPaths(t *testing.T) {
 	}
 }
 
-func TestRootFrontendVisibility(t *testing.T) {
-	localizer := New()
-	_ = localizer
+func TestFrontendVisibility(t *testing.T) {
+	t.Parallel()
 	catalog := resourceFixture()
-	visible := false
+	hidden := false
 	root := catalog.Resources["admin:system"]
-	root.FrontendVisible = &visible
+	root.FrontendVisible = &hidden
 	catalog.Resources["admin:system"] = root
-	if err := catalog.Validate([]string{"admin"}, FixedOperations); err != nil {
-		t.Fatal(err)
-	}
 	page := catalog.Resources["admin:system:user"]
-	page.FrontendVisible = &visible
+	page.FrontendVisible = &hidden
 	catalog.Resources["admin:system:user"] = page
-	if err := catalog.Validate([]string{"admin"}, FixedOperations); err == nil {
-		t.Fatal("accepted visibility on a resource")
-	}
-	page.FrontendVisible = nil
-	catalog.Resources["admin:system:user"] = page
-	catalog.Resources["admin:system:subdir"] = Resource{Kind: "directory", Parent: "admin:system", FrontendVisible: &visible}
-	if err := catalog.Validate([]string{"admin"}, FixedOperations); err == nil {
-		t.Fatal("accepted visibility on a nested directory")
+	catalog.Resources["admin:system:subdir"] = Resource{Kind: "directory", Parent: "admin:system", FrontendVisible: &hidden}
+	if err := catalog.Validate([]string{"admin"}, FixedOperations); err != nil {
+		t.Fatalf("expected frontend_visible to be valid on root, subdirectory, and resource: %v", err)
 	}
 }
 
 func TestOrdinaryRootReferences(t *testing.T) {
-	localizer := New()
-	_ = localizer
+	t.Parallel()
 	catalog := resourceFixture()
 	catalog.Resources["admin:renamed-root"] = Resource{Kind: "directory", References: []string{"admin:system:user"}}
 	catalog.Resources["admin:another-root"] = Resource{Kind: "directory", References: []string{"admin:system"}}
@@ -236,6 +233,7 @@ func TestOrdinaryRootReferences(t *testing.T) {
 }
 
 func TestResourceCatalogEqualUsesPersistedSemantics(t *testing.T) {
+	t.Parallel()
 	before := resourceFixture()
 	node := before.Resources["admin:system"]
 	node.ChildOrder = []ResourceChildOrder{}
@@ -261,6 +259,7 @@ func TestResourceCatalogEqualUsesPersistedSemantics(t *testing.T) {
 }
 
 func TestScopedBuiltinsAndExplicitDefaultFeatures(t *testing.T) {
+	t.Parallel()
 	catalog := New().Current()
 	catalog.ResourceCatalog = resourceFixture()
 	for _, test := range []struct {
@@ -279,7 +278,7 @@ func TestScopedBuiltinsAndExplicitDefaultFeatures(t *testing.T) {
 		{"duplicate feature", []string{"admin:system:user"}, []string{"admin:system:user:query", "admin:system:user:query"}, 0, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			grant, err := catalog.ResolvePermission("admin:default:system:default", test.features, "default", test.resources)
+			grant, err := catalog.ResolveSelectedPermission("admin:default:system:default", test.features, "default", nil, test.resources)
 			if test.invalid {
 				if err == nil {
 					t.Fatal("invalid default accepted")
@@ -291,21 +290,21 @@ func TestScopedBuiltinsAndExplicitDefaultFeatures(t *testing.T) {
 			}
 		})
 	}
-	all, err := catalog.ResolvePermission("admin:all:system:all", nil, "all")
+	all, err := catalog.ResourceCatalog.ResolveAll("admin", nil)
 	if err != nil || len(all.Endpoints) != 4 {
 		t.Fatalf("scoped all: %+v %v", all, err)
 	}
-	mini, err := catalog.ResolvePermission("mini:all:system:general", nil, "all")
+	mini, err := catalog.ResourceCatalog.ResolveAll("mini", nil)
 	if err != nil || len(mini.Endpoints) != 0 || len(mini.UI) != 0 {
 		t.Fatalf("cross-scope expansion: %+v %v", mini, err)
 	}
-	if _, err := catalog.ResolvePermission("admin:grant:system:permission-admin", nil, ""); err == nil {
+	if _, err := catalog.ResolveSelectedPermission("admin:grant:system:permission-admin", nil, "", nil); err == nil {
 		t.Fatal("an action word conferred authority without bindings")
 	}
 	for _, test := range []struct{ word, builtin string }{
-		{"bad", "all"}, {"admin:read:system:user", ""}, {"admin:all:system:all", "unknown"},
+		{"bad", "default"}, {"admin:all:system:all", "all"}, {"admin:read:system:user", ""}, {"admin:all:system:all", "unknown"},
 	} {
-		if _, err := catalog.ResolvePermission(test.word, nil, test.builtin); err == nil {
+		if _, err := catalog.ResolveSelectedPermission(test.word, nil, test.builtin, nil); err == nil {
 			t.Fatal(test)
 		}
 	}
@@ -318,6 +317,7 @@ func TestScopedBuiltinsAndExplicitDefaultFeatures(t *testing.T) {
 }
 
 func TestSelectedResourceExpansion(t *testing.T) {
+	t.Parallel()
 	catalog := resourceFixture()
 	for _, field := range []string{"http", "grpc", "ui"} {
 		grant, err := catalog.ResolveBinding("admin", "admin:system:user", "read", nil, []string{field})
@@ -336,6 +336,7 @@ func TestSelectedResourceExpansion(t *testing.T) {
 }
 
 func TestEmptyResourcesAndOrganizationalAssociations(t *testing.T) {
+	t.Parallel()
 	hidden := false
 	graph := ResourceCatalog{
 		Buttons: map[string]Feature{},

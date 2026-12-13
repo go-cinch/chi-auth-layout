@@ -5,6 +5,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"strings"
 
 	"golang.org/x/text/language"
 )
@@ -19,6 +20,7 @@ var catalogs = loadCatalogs()
 var matcher = language.NewMatcher([]language.Tag{language.AmericanEnglish, language.SimplifiedChinese})
 
 type localeKey struct{}
+type acceptLanguageKey struct{}
 
 func loadCatalogs() map[string]map[string]string {
 	result := make(map[string]map[string]string)
@@ -46,6 +48,34 @@ func Match(accept string) string {
 		return Chinese
 	}
 	return English
+}
+
+// MatchSupported matches an Accept-Language header against built-in locales
+// without falling back when the header is empty, invalid, or unsupported.
+func MatchSupported(accept string) (string, bool) {
+	tags, _, err := language.ParseAcceptLanguage(accept)
+	if err != nil || len(tags) == 0 {
+		return "", false
+	}
+	_, index, confidence := matcher.Match(tags...)
+	if confidence == language.No {
+		return "", false
+	}
+	if index == 1 {
+		return Chinese, true
+	}
+	return English, true
+}
+
+func WithAcceptLanguage(ctx context.Context, accept string) context.Context {
+	return context.WithValue(ctx, acceptLanguageKey{}, strings.TrimSpace(accept))
+}
+
+func AcceptLanguage(ctx context.Context) string {
+	if accept, ok := ctx.Value(acceptLanguageKey{}).(string); ok {
+		return accept
+	}
+	return ""
 }
 
 func WithLocale(ctx context.Context, locale string) context.Context {

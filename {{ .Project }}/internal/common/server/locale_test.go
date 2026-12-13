@@ -8,6 +8,7 @@ import (
 	"testing"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/config"
+	"{{ .Computed.module_name_final }}/internal/common/i18n"
 )
 
 func TestLocalizedRouterErrors(t *testing.T) {
@@ -92,5 +93,24 @@ func TestApplicationTranslatorIsScopedToRouter(t *testing.T) {
 		if response.Header().Get("Content-Language") != translator.locale || body.Msg != translator.message {
 			t.Fatalf("router translation escaped: %s", response.Body.String())
 		}
+	}
+}
+
+func TestLocaleMiddlewareCapturesAcceptLanguage(t *testing.T) {
+	var captured string
+	handler := Locale()(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured = i18n.AcceptLanguage(r.Context())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest("GET", "/", nil)
+	req.Header.Set("Accept-Language", "  fr-FR, en-US;q=0.8  ")
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if captured != "fr-FR, en-US;q=0.8" {
+		t.Fatalf("captured Accept-Language = %q", captured)
+	}
+	req = httptest.NewRequest("GET", "/", nil)
+	handler.ServeHTTP(httptest.NewRecorder(), req)
+	if captured != "" {
+		t.Fatalf("missing header captured %q, want empty", captured)
 	}
 }

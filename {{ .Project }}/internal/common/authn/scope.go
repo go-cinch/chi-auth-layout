@@ -36,17 +36,28 @@ func PermissionScope(ctx context.Context) string {
 // ScopeRequest fixes one scope for authentication and gateway authorization.
 // Older clients retain admin scope; a supplied header must be unambiguous.
 func ScopeRequest(r *http.Request) (*http.Request, error) {
-	scope := DefaultPermissionScope
 	values, present := r.Header[http.CanonicalHeaderKey(PermissionScopeHeader)]
+	if !present {
+		values = nil
+	}
+	ctx, err := ScopeContext(r.Context(), values, present)
+	if err != nil {
+		return nil, err
+	}
+	return r.WithContext(context.WithValue(ctx, httpPermissionRequestKey{}, true)), nil
+}
+
+// ScopeContext fixes one scope from transport metadata values (HTTP header or gRPC metadata).
+func ScopeContext(ctx context.Context, values []string, present bool) (context.Context, error) {
+	scope := DefaultPermissionScope
 	if present {
 		if len(values) != 1 {
-			return nil, ErrPermissionScopeInvalid
+			return ctx, ErrPermissionScopeInvalid
 		}
 		scope = strings.TrimSpace(values[0])
 		if !permissionScopePattern.MatchString(scope) {
-			return nil, ErrPermissionScopeInvalid
+			return ctx, ErrPermissionScopeInvalid
 		}
 	}
-
-	return r.WithContext(context.WithValue(WithPermissionScope(r.Context(), scope), httpPermissionRequestKey{}, true)), nil
+	return WithPermissionScope(ctx, scope), nil
 }

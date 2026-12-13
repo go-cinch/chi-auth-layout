@@ -8,15 +8,24 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
-	"time"
 
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
 	"{{ .Computed.module_name_final }}/internal/modules/auth"
 )
 
-// A profile edit replaces ordinary metadata. Only the owning actions change these keys.
-var userActionMetadataKeys = []string{"lock_expired_at", auth.PasswordChangeFailuresMetadataKey, "password_reset_skipped", "reject_register_reason"}
+// A profile edit replaces ordinary metadata. Security-owned keys live in t_user_security
+// or dedicated columns and are rejected on profile metadata writes.
+var userActionMetadataKeys = []string{
+	"lock_expired_at",
+	auth.PasswordChangeFailuresMetadataKey,
+	auth.SecurityFrozenUntilMetadataKey,
+	"password_reset_skipped",
+	"totp_enrollment_skipped",
+	"email_binding_skipped",
+	"reject_register_reason",
+}
 
 func (m *Module) requireEditControl(ctx context.Context, control string) error {
 	if m.administration == nil {
@@ -26,49 +35,76 @@ func (m *Module) requireEditControl(ctx context.Context, control string) error {
 }
 
 func (m *Module) Lock(ctx context.Context, id, expiresAt int64) (*User, error) {
-	if expiresAt < 0 || expiresAt > 0 && expiresAt <= time.Now().UnixMilli() {
+	if expiresAt < 0 {
 		return nil, ErrInvalid
 	}
 	return m.accountAction(ctx, id, "lock", func(tx context.Context) (pgconn.CommandTag, error) {
-		now := time.Now().UnixMilli()
-		if expiresAt > 0 && expiresAt <= now {
-			return pgconn.CommandTag{}, ErrInvalid
+		if expiresAt > 0 {
+			now, err := m.store.NowMS(tx)
+			if err != nil {
+				return pgconn.CommandTag{}, err
+			}
+			if expiresAt <= now {
+				return pgconn.CommandTag{}, ErrInvalid
+			}
 		}
-		status, _ := lockStatusColumns("$3")
-		return m.store.SQL(tx).Exec(tx, `UPDATE t_user SET status = 2, metadata = jsonb_set(metadata, '{lock_expired_at}', to_jsonb($2::bigint)), updated_at = $3 WHERE id = $1 AND `+status+" = 1", id, expiresAt, now)
+		status, _ := lockStatusColumns(db.NowMSExpr)
+		res, err := m.store.SQL(tx).Exec(tx, `UPDATE t_user AS u SET status = 2, lock_expired_at = $2, updated_at = `+db.NowMSExpr+` WHERE u.id = $1 AND `+status+" = 1", id, expiresAt)
+		if err != nil || res.RowsAffected() == 0 {
+			return res, err
+		}
+		if _, err := m.store.SQL(tx).Exec(tx, `UPDATE t_user_security SET credential_version = credential_version + 1, updated_at = `+db.NowMSExpr+` WHERE user_id = $1`, id); err != nil {
+			return pgconn.CommandTag{}, err
+		}
+		return res, nil
 	})
 }
 
 func (m *Module) Unlock(ctx context.Context, id int64) (*User, error) {
 	return m.accountAction(ctx, id, "unlock", func(tx context.Context) (pgconn.CommandTag, error) {
-		return m.store.SQL(tx).Exec(tx, `UPDATE t_user SET status = 1, metadata = metadata - 'lock_expired_at', updated_at = $2 WHERE id = $1 AND status = 2 AND NOT `+expiredLockSQL("$2"), id, time.Now().UnixMilli())
+		return m.store.SQL(tx).Exec(tx, `UPDATE t_user AS u SET status = 1, lock_expired_at = NULL, updated_at = `+db.NowMSExpr+` WHERE u.id = $1 AND u.status = 2 AND NOT `+expiredLockSQL(db.NowMSExpr), id)
 	})
 }
 
 func (m *Module) Review(ctx context.Context, id int64, decision, reason string) (*User, error) {
 	reason = strings.TrimSpace(reason)
-	if (decision != "approve" && decision != "reject") || (decision == "reject") != (reason != "") {
+	if (decision != "approve" && decision != "reject") || (decision == "reject") != (reason != "") || strings.ContainsRune(reason, 0) {
 		return nil, ErrInvalid
 	}
 	return m.accountAction(ctx, id, "approve", func(tx context.Context) (pgconn.CommandTag, error) {
 		if decision == "reject" {
-			return m.store.SQL(tx).Exec(tx, `UPDATE t_user SET metadata = jsonb_set(metadata, '{reject_register_reason}', to_jsonb($2::text)), updated_at = $3 WHERE id = $1 AND status = 0`, id, reason, time.Now().UnixMilli())
+			res, err := m.store.SQL(tx).Exec(tx, `UPDATE t_user SET updated_at = `+db.NowMSExpr+` WHERE id = $1 AND status = 0`, id)
+			if err != nil || res.RowsAffected() == 0 {
+				return res, err
+			}
+			return m.store.SQL(tx).Exec(tx, `UPDATE t_user_security SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{reject_register_reason}', to_jsonb($2::text)), updated_at = `+db.NowMSExpr+` WHERE user_id = $1`, id, reason)
 		}
-		return m.store.SQL(tx).Exec(tx, `UPDATE t_user SET status = 1, metadata = metadata - 'reject_register_reason', updated_at = $2 WHERE id = $1 AND status = 0`, id, time.Now().UnixMilli())
+		res, err := m.store.SQL(tx).Exec(tx, `UPDATE t_user SET status = 1, updated_at = `+db.NowMSExpr+` WHERE id = $1 AND status = 0`, id)
+		if err != nil || res.RowsAffected() == 0 {
+			return res, err
+		}
+		return m.store.SQL(tx).Exec(tx, `UPDATE t_user_security SET metadata = NULLIF(COALESCE(metadata, '{}'::jsonb) - 'reject_register_reason', '{}'::jsonb), updated_at = `+db.NowMSExpr+` WHERE user_id = $1`, id)
 	})
 }
 
 func (m *Module) ResetPassword(ctx context.Context, id int64, password string) (*User, error) {
+	if id <= 0 {
+		return nil, ErrInvalid
+	}
 	password = strings.TrimSpace(password)
 	if !validPassword(password) {
 		return nil, ErrInvalid
 	}
+	hash, err := auth.HashPassword(password)
+	if err != nil {
+		return nil, err
+	}
 	user, err := m.accountAction(ctx, id, "reset-password", func(tx context.Context) (pgconn.CommandTag, error) {
-		hash, err := auth.HashPassword(password)
-		if err != nil {
-			return pgconn.CommandTag{}, err
+		res, err := m.store.SQL(tx).Exec(tx, `UPDATE t_user SET updated_at = `+db.NowMSExpr+` WHERE id = $1`, id)
+		if err != nil || res.RowsAffected() == 0 {
+			return res, err
 		}
-		return m.store.SQL(tx).Exec(tx, `UPDATE t_user SET password = $2, credential_version = credential_version + 1, login_count = 0, admin_password_reset_pending = TRUE, metadata = metadata - 'password_change_failures' - 'password_reset_skipped', updated_at = $3 WHERE id = $1`, id, string(hash), time.Now().UnixMilli())
+		return m.store.SQL(tx).Exec(tx, `UPDATE t_user_security SET password_hash = $2, credential_version = credential_version + 1, login_count = 0, password_fail_count = 0, password_change_fail_count = 0, password_reset_by_admin = TRUE, metadata = NULLIF(COALESCE(metadata, '{}'::jsonb) - 'password_reset_skipped', '{}'::jsonb), updated_at = `+db.NowMSExpr+` WHERE user_id = $1`, id, string(hash))
 	})
 	if err == nil && m.passwordFailures != nil {
 		if clearErr := m.passwordFailures.Clear(ctx, id); clearErr != nil {
@@ -91,6 +127,9 @@ func (m *Module) accountAction(ctx context.Context, id int64, control string, ap
 		} else if err := authn.RequirePermissionEndpoint(tx, m.administration, http.MethodPost, "/user/"+strconv.FormatInt(id, 10)+"/"+control); err != nil {
 			return err
 		}
+		if err := authn.RequireUserAllowed(tx, m.administration, id); err != nil {
+			return err
+		}
 		if control != "reset-password" {
 			action.MarkPermissionMutation(tx)
 		}
@@ -108,7 +147,7 @@ func (m *Module) accountAction(ctx context.Context, id int64, control string, ap
 			}
 			return ErrNotFound
 		}
-		user, err = m.lookup(tx, m.store.SQL(tx), id, false)
+		user, err = m.lookup(tx, m.store.SQL(tx), id)
 		return err
 	})
 	if err != nil {

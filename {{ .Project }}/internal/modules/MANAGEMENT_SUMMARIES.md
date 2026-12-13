@@ -69,22 +69,16 @@ exclude NULL/zero (never logged in), including a to-only filter. The predicates
 combine with status and other search filters and apply equally to the count and
 page queries. Send the selected point's complete `from` / `to` directly; do not
 construct a `23:59:59` end. Live lists may include newly added records after the
-summary snapshot. The action list accepts `group_exact`, including an empty string, independently of its existing
-substring group filter. The role list also accepts `group_exact`: a role matches
-when any resolved action belongs to that exact, case-sensitive group. Omission
-means no group restriction; an explicit empty string matches the empty group,
-and an unknown group returns an empty list. Commas and wildcard characters are
-literal group-name characters. The filter combines with name, word, action-code
-and permission-status filters, counts each role once, and applies to both totals
-and paginated rows. Repeated `group_exact` values return HTTP 400.
-The role list additionally accepts `groups_all` as one JSON-encoded string array,
+summary snapshot. The action list accepts `groups_exact` as one JSON-encoded string array of exact, case-sensitive groups (OR across selected groups), independently of its existing
+substring group filter.
+The role list accepts `groups_all` as one JSON-encoded string array,
 for example `groups_all=["Finance","Operations","Audit"]` (URL-encode the query
 value). Each selected group must contain at least one resolved action belonging
 to the role: selections combine with **AND**, not OR. Omitting the parameter or
 sending `[]` adds no restriction; `[""]` selects the exact empty group. Group
 names remain case-sensitive and untrimmed, including literal commas and wildcard
-characters. Duplicate names are ignored. This filter combines with `group_exact`
-and all other role filters and applies identically to totals and paginated rows
+characters. Duplicate names are ignored. This filter combines with all other
+role filters and applies identically to totals and paginated rows
 without duplicating roles. Repeated `groups_all` parameters, malformed JSON,
 non-array values, `null`, and any non-string/null array element return HTTP 400.
 Role and user-group lists accept `has_permissions=true|false`

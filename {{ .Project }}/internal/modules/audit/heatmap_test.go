@@ -6,6 +6,7 @@ import (
 )
 
 func TestHeatCellsUseActualIntervals(t *testing.T) {
+	t.Parallel()
 	shanghai, _ := time.LoadLocation("Asia/Shanghai")
 	now := time.Date(2026, 10, 12, 14, 30, 0, 0, shanghai)
 	cases := []struct {
@@ -41,6 +42,7 @@ func TestHeatCellsUseActualIntervals(t *testing.T) {
 }
 
 func TestHeatCellsDSTAndCalendarDays(t *testing.T) {
+	t.Parallel()
 	location, _ := time.LoadLocation("America/New_York")
 	for _, c := range []struct {
 		month      time.Month
@@ -79,6 +81,7 @@ func TestHeatCellsDSTAndCalendarDays(t *testing.T) {
 }
 
 func TestHeatCellsMidnightTransitions(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		zone, date string
 		hours      int
@@ -130,6 +133,7 @@ func TestHeatCellsMidnightTransitions(t *testing.T) {
 }
 
 func TestNextCalendarDaySkipsMissingDate(t *testing.T) {
+	t.Parallel()
 	location, err := time.LoadLocation("Pacific/Apia")
 	if err != nil {
 		t.Fatal(err)

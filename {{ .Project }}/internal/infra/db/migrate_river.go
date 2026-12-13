@@ -26,7 +26,7 @@ func migrateRiver(ctx context.Context, database Pool) error {
 		var done bool
 		err := store.Tx(ctx, func(ctx context.Context) error {
 			tx := store.SQL(ctx).(pgx.Tx)
-			if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(1735290211, 5)"); err != nil {
+			if _, err := tx.Exec(ctx, riverMigrationLockSQL); err != nil {
 				return err
 			}
 			result, err := migrator.MigrateTx(ctx, tx, rivermigrate.DirectionUp, &rivermigrate.MigrateOpts{MaxSteps: 1})

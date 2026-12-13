@@ -211,3 +211,32 @@ func TestConfiguredRootModulePreservesRouteAndMiddleware(t *testing.T) {
 		t.Fatal(response.Code)
 	}
 }
+
+func TestRouterRejectsNULQuery(t *testing.T) {
+	var cfg config.Config
+	cfg.Server.Name = "test"
+	cfg.HTTP.Timeout = time.Second
+	module := testModule{name: "/module", handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		WriteOK(w, map[string]bool{"ok": true})
+	})}
+	handler, err := NewRouter(&cfg, nil, nil, module)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, target := range []string{
+		"/module?q=abc%00def",
+		"/module?bad%00key=1",
+	} {
+		recorder := httptest.NewRecorder()
+		handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, target, nil))
+		if recorder.Code != http.StatusBadRequest {
+			t.Fatalf("%s: status = %d, want 400 body=%s", target, recorder.Code, recorder.Body.String())
+		}
+	}
+	// Literal %2500 decodes to "%00" (not a NUL byte) and must pass.
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/module?q=%2500", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("escaped %%2500: status = %d, want 200", recorder.Code)
+	}
+}

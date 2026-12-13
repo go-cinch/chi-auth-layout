@@ -11,29 +11,37 @@ import (
 
 // NameLocalization joins the action's transaction; refresh runs only after commit.
 type NameLocalization interface {
-	WriteActionNames(context.Context, string, string, map[string]string) (int64, error)
-	RefreshActionNames(context.Context, int64)
+	WriteActionNames(context.Context, string, string, map[string]string) (bool, error)
+	DeleteActionNames(context.Context, []string) (bool, error)
+	RefreshActionNames(context.Context)
 }
 
 func (m *Module) SetNameLocalization(localization NameLocalization) {
 	m.nameLocalization = localization
 }
 
-func (m *Module) writeNames(ctx context.Context, oldWord, word string, names map[string]string) (int64, error) {
+func (m *Module) writeNames(ctx context.Context, oldWord, word string, names map[string]string) (bool, error) {
 	if names == nil && (oldWord == "" || oldWord == word || m.nameLocalization == nil) {
-		return 0, nil
+		return false, nil
 	}
 	if m.nameLocalization == nil {
-		return 0, errors.New("action name localization is unavailable")
+		return false, errors.New("action name localization is unavailable")
 	}
 	return m.nameLocalization.WriteActionNames(ctx, oldWord, word, names)
 }
 
-func (m *Module) refreshNames(ctx context.Context, dictionaryID int64, value *Action) {
-	if dictionaryID == 0 {
+func (m *Module) deleteNames(ctx context.Context, words []string) (bool, error) {
+	if len(words) == 0 || m.nameLocalization == nil {
+		return false, nil
+	}
+	return m.nameLocalization.DeleteActionNames(ctx, words)
+}
+
+func (m *Module) refreshNames(ctx context.Context, updated bool, value *Action) {
+	if !updated {
 		return
 	}
-	m.nameLocalization.RefreshActionNames(ctx, dictionaryID)
+	m.nameLocalization.RefreshActionNames(ctx)
 	catalog := m.catalogSource.Current()
 	value.localizeName(catalog, i18n.Locale(ctx, ""))
 	value.loadNames(catalog)
@@ -100,7 +108,7 @@ func (value *Action) localizeName(catalog localization.Catalog, locale string) {
 func (m *Module) nameFilterLabels(ctx context.Context, executor db.SQLExecutor, input ListActionsInput, labels actionNameLabels, groupLabels map[string]string) (map[string]string, error) {
 	input.Q, input.Name = "", ""
 	where, args := actionFilters(input, nil, groupLabels)
-	rows, err := executor.Query(ctx, "SELECT word, config - 'ui' - 'endpoints' FROM t_action"+where, args...)
+	rows, err := executor.Query(ctx, "SELECT word, config FROM t_action"+where, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -8,14 +8,12 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 	authmodule "{{ .Computed.module_name_final }}/internal/modules/auth"
-
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
 )
 
 type registrationCredentialsStub struct {
@@ -34,11 +32,12 @@ func (s *registrationCredentialsStub) OpenRegistrationPassword(_ context.Context
 }
 
 func TestUserHTTP(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
 	credentials := &registrationCredentialsStub{}
 	m.registrationCredentials = credentials
-	if m.Name() != "/user" {
-		t.Fatal(m.Name())
+	if m.Name() != "/user" || !m.Idempotent() {
+		t.Fatalf("identity: name=%q idempotent=%v", m.Name(), m.Idempotent())
 	}
 	handler := m.HTTP()
 	request := func(method, target, body string, want int) string {
@@ -50,100 +49,113 @@ func TestUserHTTP(t *testing.T) {
 		}
 		return recorder.Body.String()
 	}
+
+	// GET validation, not found, and ok.
 	request(http.MethodGet, "/bad", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(1), pgxmock.AnyArg()).WillReturnError(pgconn.ErrConnClosed)
-	request(http.MethodGet, "/1", "", http.StatusInternalServerError)
-	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(99), pgxmock.AnyArg()).WillReturnRows(
-		pgxmock.NewRows([]string{"id", "created_at", "updated_at", "role_id", "action", "username", "code", "last_logged_in_at", "status", "metadata", "wrong", "login_count"}),
-	)
-	request(http.MethodGet, "/99", "", http.StatusNotFound)
-	mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(1), pgxmock.AnyArg()).WillReturnRows(userRows(1, "super", "89HEK28Y"))
+	request(http.MethodGet, "/0", "", http.StatusBadRequest)
+	request(http.MethodGet, "/999999", "", http.StatusNotFound)
 	request(http.MethodGet, "/1", "", http.StatusOK)
+
+	// POST validation, credential errors, missing refs, and create.
 	request(http.MethodPost, "/", `{}`, http.StatusBadRequest)
-	request(http.MethodPost, "/", `{"username":"operator","password":"secret1"}`, http.StatusBadRequest)
-	request(http.MethodPost, "/", `{"username":"operator","challenge_id":"challenge","credential":"encrypted","status":0}`, http.StatusBadRequest)
-	request(http.MethodPost, "/", `{"username":"operator","challenge_id":"challenge","credential":"server-error"}`, http.StatusInternalServerError)
-	mock.ExpectBegin()
-	expectDefaultUserPermissions(mock)
-	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(6))
-	mock.ExpectExec("INSERT INTO t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectUserGet(mock, 6, "operator", "ABCDEFGH")
-	mock.ExpectCommit()
-	request(http.MethodPost, "/", `{"username":"operator","challenge_id":"challenge","credential":"encrypted","action_codes":[]}`, http.StatusOK)
+	request(http.MethodPost, "/", `{`, http.StatusBadRequest)
+	request(http.MethodPost, "/", `{"username":"operator_http","password":"secret1"}`, http.StatusBadRequest)
+	request(http.MethodPost, "/", `{"username":"operator_http","challenge_id":"challenge","credential":"encrypted","status":0}`, http.StatusBadRequest)
+	request(http.MethodPost, "/", `{"username":"operator_http","challenge_id":"challenge","credential":"server-error"}`, http.StatusInternalServerError)
+	request(http.MethodPost, "/", `{"username":"missing_role","challenge_id":"challenge","credential":"encrypted","role_id":999999}`, http.StatusNotFound)
+	request(http.MethodPost, "/", `{"username":"missing_act","challenge_id":"challenge","credential":"encrypted","action_codes":["NOEXIST1"]}`, http.StatusNotFound)
+
+	createBody := request(http.MethodPost, "/", `{"username":"operator_http","challenge_id":"challenge","credential":"encrypted","action_codes":[]}`, http.StatusOK)
 	if credentials.input.ChallengeID != "challenge" || credentials.input.Credential != "encrypted" {
 		t.Fatalf("credential input: %#v", credentials.input)
 	}
+	var created struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.Unmarshal([]byte(createBody), &created); err != nil || created.ID <= 0 {
+		t.Fatalf("decode created: %s %v", createBody, err)
+	}
+	idPath := "/" + strconv.FormatInt(created.ID, 10)
+
+	// PATCH & account action validation.
 	request(http.MethodPatch, "/bad", `{}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{"password":"secret2"}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{"challenge_id":"challenge"}`, http.StatusBadRequest)
-	request(http.MethodPost, "/1/reset-password", `{"challenge_id":"challenge","credential":"server-error"}`, http.StatusInternalServerError)
-	request(http.MethodPatch, "/1", `{"status":2,"lockExpire":0}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{"status":2,"lock_expired_at":0}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{"status":1}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{"challenge_id":"challenge","credential":"encrypted"}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{"metadata":{"lock_expired_at":0}}`, http.StatusBadRequest)
-	request(http.MethodPatch, "/1", `{"review_decision":"approve","username":"mix"}`, http.StatusBadRequest)
-	request(http.MethodPost, "/1/lock", `{}`, http.StatusBadRequest)
-	request(http.MethodPost, "/1/reset-password", `{"password":"secret"}`, http.StatusBadRequest)
-	for _, operation := range []struct{ method, path, body string }{
-		{http.MethodPost, "/1/lock", `{"lock_expired_at":0}`},
-		{http.MethodPost, "/1/unlock", ""},
-		{http.MethodPatch, "/1", `{"review_decision":"approve"}`},
-	} {
-		mock.ExpectBegin()
-		mock.ExpectExec("UPDATE t_user SET status").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-		expectUserGet(mock, 1, "super", "89HEK28Y")
-		mock.ExpectCommit()
-		request(operation.method, operation.path, operation.body, http.StatusOK)
-	}
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user SET password").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectUserGet(mock, 1, "super", "89HEK28Y")
-	mock.ExpectCommit()
-	request(http.MethodPost, "/1/reset-password", `{"challenge_id":"challenge","credential":"encrypted"}`, http.StatusOK)
-	if credentials.input.ChallengeID != "challenge" || credentials.input.Credential != "encrypted" {
-		t.Fatalf("update credential input: %#v", credentials.input)
-	}
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_user SET username").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectUserGet(mock, 1, "updated", "89HEK28Y")
-	mock.ExpectCommit()
-	request(http.MethodPatch, "/1", `{"username":"updated"}`, http.StatusOK)
+	request(http.MethodPatch, idPath, `{}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"password":"secret2"}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"challenge_id":"challenge"}`, http.StatusBadRequest)
+	request(http.MethodPost, idPath+"/reset-password", `{"challenge_id":"challenge","credential":"server-error"}`, http.StatusInternalServerError)
+	request(http.MethodPost, idPath+"/reset-password", `{"challenge_id":"bad","credential":"bad"}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"status":2,"lockExpire":0}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"status":2,"lock_expired_at":0}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"status":1}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"challenge_id":"challenge","credential":"encrypted"}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"metadata":{"lock_expired_at":0}}`, http.StatusBadRequest)
+	request(http.MethodPatch, idPath, `{"review_decision":"approve","username":"mix"}`, http.StatusBadRequest)
+	request(http.MethodPost, "/bad/lock", `{"lock_expired_at":0}`, http.StatusBadRequest)
+	request(http.MethodPost, idPath+"/lock", `{}`, http.StatusBadRequest)
+	request(http.MethodPost, "/bad/unlock", "", http.StatusBadRequest)
+	request(http.MethodPost, idPath+"/unlock", `{"extra":1}`, http.StatusBadRequest)
+	request(http.MethodPost, "/bad/reset-password", `{}`, http.StatusBadRequest)
+	request(http.MethodPost, idPath+"/reset-password", `{"password":"secret"}`, http.StatusBadRequest)
+
+	// Lock, unlock, pending review approve, reset-password, and profile update.
+	request(http.MethodPost, idPath+"/lock", `{"lock_expired_at":0}`, http.StatusOK)
+	request(http.MethodPost, idPath+"/unlock", "", http.StatusOK)
+	dbtest.Exec(t, store, `UPDATE t_user SET status = 0 WHERE id = $1`, created.ID)
+	request(http.MethodPatch, idPath, `{"review_decision":"reject","reject_reason":"need info"}`, http.StatusOK)
+	request(http.MethodPatch, idPath, `{"review_decision":"approve"}`, http.StatusOK)
+	request(http.MethodPost, idPath+"/reset-password", `{"challenge_id":"challenge","credential":"encrypted"}`, http.StatusOK)
+	request(http.MethodPatch, idPath, `{"username":"updated_http"}`, http.StatusOK)
+	request(http.MethodPatch, "/999999", `{"username":"missing_u"}`, http.StatusNotFound)
+	request(http.MethodPatch, idPath, `{"role_id":999999}`, http.StatusNotFound)
+	request(http.MethodPatch, idPath, `{"action_codes":["NOEXIST1"]}`, http.StatusNotFound)
+
+	// Forbidden responses when permission policy denies mutations.
+	m.SetPermissionAdministration(userPermissionPolicy{})
+	request(http.MethodPost, "/", `{"username":"denied_u","challenge_id":"challenge","credential":"encrypted","role_id":1}`, http.StatusForbidden)
+	request(http.MethodPatch, idPath, `{"username":"denied_u"}`, http.StatusForbidden)
+	request(http.MethodDelete, idPath, "", http.StatusForbidden)
+	m.SetPermissionAdministration(nil)
+
+	// List query validation and OK responses.
 	request(http.MethodDelete, "/bad", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?status=wrong", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?status=1,wrong", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?status=1&status=2", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?status=3", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?p=x", "", http.StatusBadRequest)
+	request(http.MethodGet, "/?p=1&p=2", "", http.StatusBadRequest)
 	request(http.MethodGet, "/?s=x", "", http.StatusBadRequest)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
-	listBody := request(http.MethodGet, "/", "", http.StatusOK)
+	request(http.MethodGet, "/?s=1&s=2", "", http.StatusBadRequest)
+	request(http.MethodGet, "/?exclude_user_group_id=bad", "", http.StatusBadRequest)
+	request(http.MethodGet, "/?exclude_user_group_id=1&exclude_user_group_id=2", "", http.StatusBadRequest)
+	request(http.MethodGet, "/?exclude_user_group_id=0", "", http.StatusBadRequest)
+
+	listBody := request(http.MethodGet, "/?username=no_such_user_xyz", "", http.StatusOK)
 	if !strings.Contains(listBody, `"t":0`) || strings.Contains(listBody, `"total"`) {
 		t.Fatalf("list response: %s", listBody)
 	}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request(http.MethodGet, "/?p=1&s=2&status=1", "", http.StatusOK)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user WHERE.*END.* = ANY").WithArgs(pgxmock.AnyArg(), []int16{StatusPending, StatusLocked}).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request(http.MethodGet, "/?status=0,2", "", http.StatusOK)
-	mock.ExpectBegin()
-	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("DELETE FROM t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
-	request(http.MethodDelete, "/1", "", http.StatusOK)
-	mock.ExpectBegin()
-	mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("DELETE FROM t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	mock.ExpectRollback()
-	request(http.MethodDelete, "/99", "", http.StatusNotFound)
-	mock.ExpectQuery("SELECT COUNT.*FROM t_user").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	request(http.MethodGet, "/", "", http.StatusInternalServerError)
+	request(http.MethodGet, "/?exclude_user_group_id=1", "", http.StatusOK)
+
+	// Delete created user and 404 on missing user.
+	request(http.MethodDelete, idPath, "", http.StatusOK)
+	request(http.MethodDelete, "/999999", "", http.StatusNotFound)
+
+	// Database errors map to 500 Internal Server Error.
+	rawHandler := newRawTestModule(t).HTTP()
+	for _, target := range []string{"/1", "/"} {
+		w := httptest.NewRecorder()
+		rawHandler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, target, nil))
+		if w.Code != http.StatusInternalServerError {
+			t.Fatalf("GET %s on empty schema: %d %s", target, w.Code, w.Body.String())
+		}
+	}
 }
 
 func TestUserLastLoggedInRangeHTTP(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, _ := newTestModule(t)
 	handler := m.HTTP()
 	request := func(query string, want int) {
 		t.Helper()
@@ -161,16 +173,14 @@ func TestUserLastLoggedInRangeHTTP(t *testing.T) {
 	} {
 		request(query, http.StatusBadRequest)
 	}
-	mock.ExpectQuery("SELECT COUNT.*last_logged_in_at > 0.*last_logged_in_at >=").WithArgs(int64(0)).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request("last_logged_in_from=0", http.StatusOK)
-	mock.ExpectQuery("SELECT COUNT.*last_logged_in_at > 0.*last_logged_in_at <").WithArgs(int64(9007199254740991)).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request("last_logged_in_to=9007199254740991", http.StatusOK)
-	mock.ExpectQuery("SELECT COUNT.*last_logged_in_at >=.*last_logged_in_at <").WithArgs(pgxmock.AnyArg(), StatusActive, int64(100), int64(200)).WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	request("last_logged_in_from=100&last_logged_in_to=200&status=1", http.StatusOK)
 }
 
 func TestUserKeywordHTTP(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, _ := newTestModule(t)
 	handler := m.HTTP()
 	for _, query := range []string{"q=one&q=two", "q=%zz"} {
 		recorder := httptest.NewRecorder()
@@ -179,57 +189,39 @@ func TestUserKeywordHTTP(t *testing.T) {
 			t.Fatalf("invalid keyword %q: %d", query, recorder.Code)
 		}
 	}
-	mock.ExpectQuery(regexp.QuoteMeta("SELECT COUNT(*) FROM t_user WHERE (LOWER(username) LIKE LOWER($1) ESCAPE '!' OR LOWER(code) LIKE LOWER($1) ESCAPE '!')")).WithArgs("%Mixed!%!_!!%").
-		WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(0))
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/?q=+Mixed%25_!+", nil))
-	if recorder.Code != http.StatusOK {
+	if recorder.Code != http.StatusOK || !strings.Contains(recorder.Body.String(), `"t":0`) {
 		t.Fatalf("keyword: %d %s", recorder.Code, recorder.Body.String())
 	}
 }
 
 func TestUserHTTPFailureLogsAreQueryableWithoutCredentials(t *testing.T) {
 	for _, tc := range []struct {
-		name, method, target, body, operation, message, logError string
-		prepare                                                  func(pgxmock.PgxPoolIface)
-		userID                                                   int64
-		count                                                    int
+		name, method, target, body, operation string
+		userID                                int64
+		count                                 int
 	}{
 		{
 			name: "get", method: http.MethodGet, target: "/42?token=query-secret", operation: "get_user", userID: 42,
-			message: "get user 42 failed: query user: database unavailable", logError: "query user: database unavailable",
-			prepare: func(mock pgxmock.PgxPoolIface) {
-				mock.ExpectQuery("SELECT .* FROM t_user WHERE id").WithArgs(int64(42), pgxmock.AnyArg()).WillReturnError(errors.New("database unavailable"))
-			},
 		},
 		{
 			name: "delete", method: http.MethodDelete, target: "/42,43?token=query-secret", operation: "delete_users", count: 2,
-			message: "delete 2 users failed: delete user: database unavailable", logError: "delete user: database unavailable",
-			prepare: func(mock pgxmock.PgxPoolIface) {
-				mock.ExpectBegin()
-				mock.ExpectExec("SELECT id FROM t_user .* FOR UPDATE").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				mock.ExpectExec("UPDATE t_msg SET sender_id = NULL, updated_at").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				mock.ExpectExec("DELETE FROM t_user").WithArgs([]int64{42, 43}).WillReturnError(errors.New("database unavailable"))
-				mock.ExpectRollback()
-			},
 		},
 		{
 			name: "credential", method: http.MethodPost, target: "/?token=query-secret", operation: "decrypt_user_creation_credential",
-			body:    `{"username":"private-username","challenge_id":"challenge-secret","credential":"server-error"}`,
-			message: "decrypt user creation credential failed: challenge store unavailable", logError: "challenge store unavailable",
+			body: `{"username":"private-username","challenge_id":"challenge-secret","credential":"server-error"}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock := newTestModule(t)
+			m := newRawTestModule(t)
 			m.registrationCredentials = &registrationCredentialsStub{}
-			if tc.prepare != nil {
-				tc.prepare(mock)
-			}
 			handler := m.HTTP()
 			var logs bytes.Buffer
 			previous := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			defer slog.SetDefault(previous)
+
 			request := httptest.NewRequest(tc.method, tc.target, strings.NewReader(tc.body))
 			request.Header.Set("Authorization", "Bearer header-secret")
 			recorder := httptest.NewRecorder()
@@ -241,18 +233,14 @@ func TestUserHTTPFailureLogsAreQueryableWithoutCredentials(t *testing.T) {
 			if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
 				t.Fatalf("decode failure log: %v: %s", err, logs.String())
 			}
-			for key, want := range map[string]any{"operation": tc.operation, "outcome": "failure", "error": tc.logError, "msg": tc.message} {
-				if entry[key] != want {
-					t.Fatalf("%s = %#v, want %#v", key, entry[key], want)
-				}
+			if entry["operation"] != tc.operation || entry["outcome"] != "failure" || entry["error"] == "" {
+				t.Fatalf("unexpected log entry: %#v", entry)
 			}
 			if tc.userID != 0 && entry["user_id"] != float64(tc.userID) {
 				t.Fatalf("user_id is not numeric: %#v", entry["user_id"])
 			}
-			if tc.count != 0 {
-				if entry["count"] != float64(tc.count) {
-					t.Fatalf("count is not numeric: %#v", entry["count"])
-				}
+			if tc.count != 0 && entry["count"] != float64(tc.count) {
+				t.Fatalf("count is not numeric: %#v", entry["count"])
 			}
 			for _, secret := range []string{"query-secret", "header-secret", "private-username", "challenge-secret", "server-error"} {
 				if strings.Contains(logs.String(), secret) {

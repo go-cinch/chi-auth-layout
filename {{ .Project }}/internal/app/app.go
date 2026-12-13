@@ -32,6 +32,7 @@ import (
 	emailmodule "{{ .Computed.module_name_final }}/internal/modules/email"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 	mailtemplatemodule "{{ .Computed.module_name_final }}/internal/modules/mailtemplate"
+	metadatamodule "{{ .Computed.module_name_final }}/internal/modules/metadata"
 	msgmodule "{{ .Computed.module_name_final }}/internal/modules/msg"
 	rolemodule "{{ .Computed.module_name_final }}/internal/modules/role"
 	usermodule "{{ .Computed.module_name_final }}/internal/modules/user"
@@ -45,8 +46,8 @@ type Application struct {
 	adminPasswordResetOptional  bool
 	onboardingVisibility        authmodule.OnboardingVisibility
 	auditSettings               config.AuditConfig
-	pagination                  pagination.Limits
-	localizationRefreshInterval time.Duration
+	pagination              pagination.Limits
+	metadataRefreshInterval time.Duration
 
 	authenticator   *authn.Manager
 	idempotencyKeys idempotency.Store
@@ -65,6 +66,7 @@ type Application struct {
 	dictionaryModule   *dictionarymodule.Module
 	emailModule        *emailmodule.Module
 	mailTemplateModule *mailtemplatemodule.Module
+	metadataModule     *metadatamodule.Module
 	msgModule          *msgmodule.Module
 	roleModule         *rolemodule.Module
 	userModule         *usermodule.Module
@@ -119,8 +121,8 @@ func New(ctx context.Context, confPath string) (*Application, error) {
 		onboardingVisibility:        authmodule.OnboardingVisibility{TOTP: cfg.Auth.TOTP.HideOnboarding, PasswordReset: cfg.Auth.Password.Reset.HideOnboarding, Email: cfg.Auth.Email.HideOnboarding},
 		auditSettings:               cfg.Audit,
 		authPath:                    authPath,
-		pagination:                  limits,
-		localizationRefreshInterval: cfg.Dictionary.LocalizationRefreshInterval,
+		pagination:              limits,
+		metadataRefreshInterval: cfg.Metadata.RefreshInterval,
 	}
 	initialized := false
 	defer func() {
@@ -135,7 +137,13 @@ func New(ctx context.Context, confPath string) (*Application, error) {
 		return nil, err
 	}
 	application.wireBusinessModules()
+	if err := application.auditModule.EnsurePartitions(ctx); err != nil {
+		return nil, fmt.Errorf("initialize audit partitions: %w", err)
+	}
 	application.authModule.SetRegistrationEnabled(cfg.Auth.Registration.Enabled)
+	application.authModule.SetMsgBroadcastExpiryDays(cfg.Msg.BroadcastExpiryDays)
+	application.msgModule.SetBroadcastExpiryDays(cfg.Msg.BroadcastExpiryDays)
+	application.msgModule.SetRetention(cfg.Msg.ExpiredRetentionDays, cfg.Msg.WithdrawnRetentionDays)
 
 	httpModules {{ if .Computed.enable_grpc_final }}, grpcModules {{ end }} := application.generatedModules()
 	if err := application.configureTransports(cfg, httpModules {{ if .Computed.enable_grpc_final }}, grpcModules {{ end }}); err != nil {

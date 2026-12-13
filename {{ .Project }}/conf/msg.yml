@@ -1,0 +1,11 @@
+msg:
+  # Default and maximum lifetime in days for broadcast messages (scope = all).
+  # Omitting expired_at on a broadcast defaults to published_at + broadcastExpiryDays;
+  # explicit broadcast expiries beyond that window are rejected.
+  broadcastExpiryDays: 90
+  # Days to retain expired messages (expired_at IS NOT NULL) before daily River cleanup
+  # removes them and cascades personal recipient states. Set 0 to disable expired cleanup.
+  expiredRetentionDays: 90
+  # Days to retain soft-withdrawn messages (withdrawn_at IS NOT NULL) for idempotent
+  # replay protection before daily River cleanup removes them. Set 0 to disable cleanup.
+  withdrawnRetentionDays: 7

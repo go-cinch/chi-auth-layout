@@ -8,6 +8,13 @@ are registered independently for permission evaluation. Login and operation read
 and export actions are independent; detail permissions never imply export access.
 The existing super action grants access, while other roles require explicit grants.
 
+`GET /audit/self/{login|operation}` lists only the authenticated user's own
+verified audit metadata (`user_id` derived from the verified session). Passing
+`username` or `user_id` filters is rejected with HTTP 400. These personal routes
+are included in the default profile permission (`admin:account:profile:default-access`
+and `h5:account:profile:default-access`) so accounts can view their own recent
+activity in Profile without global audit permissions.
+
 Filters: `q` (literal case-insensitive account/IP/path/trace substring), `module`,
 `result` (`success`/`failure`, or `mfa_challenge` for login audit), `from`/`to` (Unix ms, inclusive/exclusive),
 `time_zone` (IANA timezone); list uses existing `p`/`s` semantics and `{items,t,p,s}`.
@@ -23,8 +30,9 @@ Submitting an email binding records `bind_email` with the authenticated account,
 target user ID and HTTP outcome. Its request and response payloads are omitted.
 Authenticator reset confirmations record the entry point (profile or sign-in),
 proof method (email or recovery code), HTTP outcome and known account. Sending
-a verification email alone does not create a reset event. A recovery-code
-confirmation on the login endpoint writes its login and operation records in
+a verification email code records an `operation` event (`send_*_code`) with
+omitted request and response payloads (and never creates a login or reset event).
+A recovery-code confirmation on the login endpoint writes its login and operation records in
 one transaction. Confirmation events omit both request and response bodies.
 Email unlink auditing distinguishes a request to send mail, authenticated
 unlinking, confirmation by email link, and reopening a confirmed link. A
@@ -61,9 +69,9 @@ Login request and response bodies are never captured.
 Login events expose an outcome of `success`, `failure` or `mfa_challenge`. A login 403 with `AUTH_LOGIN_MFA_REQUIRED` counts as an event and is excluded from both failures and the success-rate denominator. Other HTTP 200–399 responses are successes. Login CSV appends the outcome after the trace ID. Login records include restricted first-login sessions
 and failed credentials/challenges submitted to the final login endpoint. Setup
 challenges, captcha refresh, token refresh and audit reads are excluded.
-Login history also includes logout requests. Historical auth logout operations are read in the login log with their original event IDs. Login-log summaries count both login and logout requests.
+Login history also includes logout requests. Login-log summaries count both login and logout requests.
 Operations include HTTP writes in user/role/action/user-group/dictionary/
-msg and registration/password changes. RPC calls are not
+metadata/msg/mail-template and registration/profile/password changes. RPC calls are not
 captured by this HTTP observer. There is no user-facing edit/delete endpoint.
 
 The HTTP middleware captures and redacts the event after handling the request.
@@ -131,7 +139,7 @@ filters, so its metrics do not silently change when a table filter is applied.
 
 Summary breakdowns return at most ten ranked entries, including account and source-IP rankings.
 
-Business timestamps use BIGINT Unix milliseconds in SQL and int64 in Go/HTTP. Calendar grouping alone uses the requested IANA timezone; `Local` is rejected. The complete schema, including audit headers, lives in `01-auth-schema`, while audit permission actions live in `03-action-default-data`. Shared localization messages live in `04-dictionary-default-data`.
+Business timestamps use BIGINT Unix milliseconds in SQL and int64 in Go/HTTP. Calendar grouping alone uses the requested IANA timezone; `Local` is rejected. The complete schema, including audit headers, lives in `01-auth-schema`, while audit permission actions live in `04-action-default-data`. Shared localization messages live in `03-metadata-default-data`.
 
 Operation events include `operation`, `resource_type`, and `resource_id` when known. Request/response parameters describe the HTTP exchange; they are not a database before/after snapshot. Audit records retain actor/account snapshots after account deletion.
 

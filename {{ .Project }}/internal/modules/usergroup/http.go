@@ -42,7 +42,7 @@ func (m *Module) get(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	fields, err := report.ParseFields(query, "actions", "users", "member_count", "member_preview")
+	fields, err := report.ParseFields(query, allGroupFields...)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
@@ -77,7 +77,7 @@ func (m *Module) create(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	fields, err := report.ParseFields(query, "actions", "users", "member_count", "member_preview")
+	fields, err := report.ParseFields(query, allGroupFields...)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
@@ -120,7 +120,7 @@ func (m *Module) update(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	fields, err := report.ParseFields(query, "actions", "users", "member_count", "member_preview")
+	fields, err := report.ParseFields(query, allGroupFields...)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
@@ -209,7 +209,7 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	fields, err := parseListFields(query)
+	fields, err := report.ParseFields(query, allGroupFields...)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
@@ -350,12 +350,4 @@ func (m *Module) members(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	server.WriteOK(w, value)
-}
-
-func parseListFields(query url.Values) (report.Fields, error) {
-	fields, err := report.ParseFields(query, append(append([]string{}, listFields...), "actions", "users", "member_count", "member_preview")...)
-	if err != nil || fields == nil {
-		return fields, err
-	}
-	return fields, nil
 }

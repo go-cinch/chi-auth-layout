@@ -2,11 +2,14 @@
 package localization
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"sync/atomic"
+	"unicode/utf8"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
 
 	"golang.org/x/text/language"
@@ -15,23 +18,31 @@ import (
 const English = "en-US"
 const Chinese = "zh-CN"
 
+var localeTagPattern = regexp.MustCompile(`^[A-Za-z]{2,8}(-[A-Za-z0-9]{1,8})*$`)
+
 type Language struct {
 	Tag     string `json:"tag"`
 	Name    string `json:"name"`
 	Enabled bool   `json:"enabled"`
 }
 
+type Scope struct {
+	Key     string `json:"key"`
+	Enabled bool   `json:"enabled"`
+}
+
 type Messages struct {
-	Shared   map[string]any    `json:"shared,omitempty"`
 	Backend  map[string]string `json:"backend,omitempty"`
 	Frontend map[string]any    `json:"frontend,omitempty"`
 }
 
-// Catalog is the versioned I18N_CATALOG dictionary protocol.
+// Catalog is the versioned localization and permission catalog protocol assembled
+// from t_system_metadata, t_system_scope and t_system_locale.
 type Catalog struct {
 	SchemaVersion   int                 `json:"schema_version"`
 	DefaultLocale   string              `json:"default_locale"`
 	Scopes          []string            `json:"scopes,omitempty"`
+	DisabledScopes  []string            `json:"disabled_scopes,omitempty"`
 	GroupOrder      []string            `json:"group_order,omitempty"`
 	GroupDefaults   map[string]bool     `json:"group_defaults,omitempty"`
 	Operations      []string            `json:"operations"`
@@ -66,6 +77,9 @@ func New(mappings ...map[string]string) *Module {
 
 // Parse validates language registration before a catalog can be committed.
 func Parse(raw []byte) (*Catalog, error) {
+	if jsonContainsNUL(raw) {
+		return nil, errors.New("localization catalog contains NUL byte")
+	}
 	var value Catalog
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return nil, err
@@ -75,11 +89,13 @@ func Parse(raw []byte) (*Catalog, error) {
 	}
 	seen := make(map[string]bool)
 	enabledDefault := false
-	for _, locale := range value.Locales {
+	for i, locale := range value.Locales {
 		tag, err := language.Parse(locale.Tag)
-		if err != nil || tag == language.Und || tag.String() != locale.Tag || strings.TrimSpace(locale.Name) == "" || seen[locale.Tag] {
+		name := strings.TrimSpace(locale.Name)
+		if err != nil || tag == language.Und || tag.String() != locale.Tag || len(locale.Tag) > 32 || !localeTagPattern.MatchString(locale.Tag) || name == "" || utf8.RuneCountInString(name) > 100 || seen[locale.Tag] {
 			return nil, errors.New("invalid or duplicate locale")
 		}
+		value.Locales[i].Name = name
 		seen[locale.Tag] = true
 		if locale.Enabled {
 			if _, ok := value.Messages[locale.Tag]; !ok {
@@ -101,9 +117,6 @@ func Parse(raw []byte) (*Catalog, error) {
 	// Default-group switches are authorization policy, not translated labels.
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &fields); err != nil {
-		return nil, err
-	}
-	if err := rejectRetiredResourceFields(fields["resource_catalog"]); err != nil {
 		return nil, err
 	}
 	if defaults, exists := fields["group_defaults"]; exists {
@@ -136,13 +149,52 @@ func Parse(raw []byte) (*Catalog, error) {
 	if !slices.Equal(value.Operations, FixedOperations) {
 		return nil, errors.New("invalid fixed operations")
 	}
+	seenScopes := make(map[string]bool, len(value.Scopes))
+	for _, scope := range value.Scopes {
+		if len(scope) > 32 || !catalogKey(scope, 1, 1) || seenScopes[scope] {
+			return nil, errors.New("invalid or duplicate scope")
+		}
+		seenScopes[scope] = true
+	}
+	if len(value.DisabledScopes) > 0 {
+		seenDisabled := make(map[string]bool, len(value.DisabledScopes))
+		for _, scope := range value.DisabledScopes {
+			if !slices.Contains(value.Scopes, scope) || seenDisabled[scope] {
+				return nil, errors.New("invalid or duplicate disabled scope")
+			}
+			seenDisabled[scope] = true
+		}
+		if len(value.Scopes) > 0 && len(seenDisabled) >= len(value.Scopes) {
+			return nil, errors.New("at least one scope must be enabled")
+		}
+	}
 	if value.ResourceCatalog.Resources != nil {
 		if err := value.ResourceCatalog.Validate(value.Scopes, value.Operations); err != nil {
 			return nil, err
 		}
 	}
-	value.NormalizeResourceNames()
 	return &value, nil
+}
+
+// EnabledScopes returns registered scopes that are enabled, preserving display order.
+func (c Catalog) EnabledScopes() []string {
+	if len(c.Scopes) == 0 {
+		return []string{}
+	}
+	if len(c.DisabledScopes) == 0 {
+		return slices.Clone(c.Scopes)
+	}
+	disabled := make(map[string]bool, len(c.DisabledScopes))
+	for _, scope := range c.DisabledScopes {
+		disabled[scope] = true
+	}
+	enabled := make([]string, 0, len(c.Scopes))
+	for _, scope := range c.Scopes {
+		if !disabled[scope] {
+			enabled = append(enabled, scope)
+		}
+	}
+	return enabled
 }
 
 // GroupKeys returns registered business-group identifiers across all languages.
@@ -205,8 +257,9 @@ func selectCatalog(source Catalog, fields []string) Catalog {
 	if hasField(fields, "locales") {
 		value.Locales = source.Locales
 	}
-	if hasField(fields, "scopes") {
+	if hasField(fields, "scopes") || hasField(fields, "enabled_scopes") || hasField(fields, "disabled_scopes") {
 		value.Scopes = source.Scopes
+		value.DisabledScopes = source.DisabledScopes
 	}
 	if hasField(fields, "operations") {
 		value.Operations = source.Operations
@@ -244,6 +297,29 @@ func (m *Module) Match(accept string) string {
 	return current.tags[index]
 }
 
+// MatchEnabled matches an Accept-Language header against enabled system locales
+// without falling back to the default locale when no requested language matches.
+func (m *Module) MatchEnabled(accept string) (string, bool) {
+	current := m.active.Load()
+	tags, _, err := language.ParseAcceptLanguage(accept)
+	if err != nil || len(tags) == 0 {
+		return "", false
+	}
+	_, index, confidence := current.matcher.Match(tags...)
+	if confidence == language.No {
+		return "", false
+	}
+	return current.tags[index], true
+}
+
+func (m *Module) DefaultLocale() string {
+	return m.active.Load().catalog.DefaultLocale
+}
+
+func (m *Module) EnabledLocales() []string {
+	return slices.Clone(m.active.Load().tags)
+}
+
 func (m *Module) Translate(locale, code, fallback string) string {
 	current := m.active.Load()
 	if message := current.catalog.Messages[locale].Backend[code]; message != "" {
@@ -273,25 +349,28 @@ func (c Catalog) Labels(locale, namespace string) map[string]string {
 	if locale != current.catalog.DefaultLocale {
 		add(locale)
 	}
-	if namespace == "menus" {
-		resources := make(map[string]string)
-		for _, tag := range []string{current.catalog.DefaultLocale, locale} {
-			values, _ := current.catalog.Messages[tag].Frontend["resources"].(map[string]any)
-			for key, value := range values {
-				if label, ok := value.(string); ok && label != "" {
-					resources[key] = label
-				}
-			}
-		}
-		for menu, key := range current.catalog.ResourceCatalog.MenuResourceKeys() {
-			if resources[key] != "" {
-				result[menu] = resources[key]
-			}
-		}
-	}
 	return result
 }
 
 func hasField(fields []string, name string) bool {
 	return fields == nil || slices.Contains(fields, name)
+}
+
+func jsonContainsNUL(raw []byte) bool {
+	if bytes.IndexByte(raw, 0) >= 0 {
+		return true
+	}
+	if !bytes.Contains(raw, []byte(`\u0000`)) {
+		return false
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	for {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		if text, ok := token.(string); ok && strings.ContainsRune(text, 0) {
+			return true
+		}
+	}
 }

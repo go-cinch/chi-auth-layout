@@ -23,13 +23,14 @@ import (
 )
 
 func TestThousandMemberGroup(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	for _, query := range []string{
 		`INSERT INTO t_user_group (id,name,word) VALUES (101,'Thousand','thousand'),(102,'Empty','empty')`,
-		`INSERT INTO t_user (id,username,code,password,status) SELECT i, 'member_'||i, 'M'||lpad(i::text,7,'0'), 'test',1 FROM generate_series(1001,2002) i`,
+		`INSERT INTO t_user (id,username,code,status) SELECT i, 'member_'||i, 'M'||lpad(i::text,7,'0'), 1 FROM generate_series(1001,2002) i`,
+		`INSERT INTO t_user_security (user_id,password_hash) SELECT i, 'test' FROM generate_series(1001,2002) i`,
 		`INSERT INTO t_user_user_group_relation (user_group_id,user_id) SELECT 101,i FROM generate_series(1001,2000) i`,
 	} {
 		if _, err := store.DB.Exec(ctx, query); err != nil {
@@ -112,21 +113,34 @@ func TestThousandMemberGroup(t *testing.T) {
 	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_user_user_group_relation WHERE user_group_id=101 AND user_id=1003`).Scan(&count); err != nil || count != 1 {
 		t.Fatal(fmt.Sprintf("rollback: %d %v", count, err))
 	}
-	legacy, err := groups.Get(ctx, 101)
+	defaultView, err := groups.Get(ctx, 101)
+	if err != nil || defaultView.Users != nil || defaultView.MemberCount == nil || *defaultView.MemberCount != 1000 || defaultView.MemberPreview == nil || len(*defaultView.MemberPreview) != 5 {
+		t.Fatalf("default get bounded: %+v %v", defaultView, err)
+	}
+	legacy, err := groups.Get(ctx, 101, "users")
 	if err != nil || len(legacy.Users) != 1000 {
 		t.Fatalf("legacy compatibility: %v", err)
 	}
 }
 
 func TestGroupMemberPermissions(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
-	_ = localizer
-	if _, err := store.DB.Exec(t.Context(), `UPDATE t_user SET role_id=NULL,action=(SELECT code FROM t_action WHERE word='admin:read:system:user-group'),login_count=1 WHERE id=2`); err != nil {
+	if _, err := store.DB.Exec(t.Context(), `UPDATE t_user SET role_id=NULL WHERE id=2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(t.Context(), `DELETE FROM t_user_action_relation WHERE user_id=2`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(t.Context(), `INSERT INTO t_user_action_relation (user_id, action_id) SELECT 2, id FROM t_action WHERE word='admin:read:system:user-group'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.DB.Exec(t.Context(), `UPDATE t_user_security SET login_count=1 WHERE user_id=2`); err != nil {
 		t.Fatal(err)
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRow(t.Context(), `SELECT id,username,code,credential_version FROM t_user WHERE id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(t.Context(), `SELECT u.id,u.username,u.code,s.credential_version FROM t_user AS u JOIN t_user_security AS s ON s.user_id=u.id WHERE u.id=2`).Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	memorySessions := auth.NewMemorySessionStore()

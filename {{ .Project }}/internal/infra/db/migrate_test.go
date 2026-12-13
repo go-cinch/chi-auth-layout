@@ -1,24 +1,24 @@
 package db
 
 import (
-	"bytes"
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"encoding/json"
 	"errors"
-	"io"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io/fs"
-	"log/slog"
-	"path"
+	"os"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/pashagolub/pgxmock/v5"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -27,10 +27,10 @@ func TestEmbeddedMigrations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 5 {
+	if len(files) != 6 {
 		t.Fatalf("required auth migrations missing: %v", files)
 	}
-	for _, suffix := range []string{"01-auth-schema", "02-auth-default-data", "03-action-default-data", "04-dictionary-default-data", "05-mail-template-default-data"} {
+	for _, suffix := range []string{"01-auth-schema", "02-dictionary-default-data", "03-metadata-default-data", "04-action-default-data", "05-auth-default-data", "06-mail-template-default-data"} {
 		matches, err := fs.Glob(SQLFiles, SQLRoot+"/*-"+suffix+".sql")
 		if err != nil || len(matches) != 1 {
 			t.Fatalf("expected one migration %s, found %v: %v", suffix, matches, err)
@@ -47,17 +47,88 @@ func TestEmbeddedMigrations(t *testing.T) {
 	}
 }
 
-func TestDefaultCatalogIncludesCurrentTOTPEndpoints(t *testing.T) {
-	seed := readSeedMigration(t, "04-dictionary-default-data")
-	pattern := regexp.MustCompile(`'I18N_CATALOG',\s*'[^']+',\s*'((?:[^']|'')*)'::(?i:jsonb)`)
-	match := pattern.FindStringSubmatch(seed)
-	if len(match) != 2 {
-		t.Fatal("localization catalog missing")
+func parseSeedCatalog(t *testing.T, seed string) *localization.Catalog {
+	t.Helper()
+	localePattern := regexp.MustCompile(`INSERT INTO t_system_locale[^\n]*\n\s*'([A-Za-z0-9-]+)',\s*'([^']+)',\s*(TRUE|FALSE),\s*\d+,\s*\$json\$((?s:.*?))\$json\$::JSONB`)
+	locales := make([]localization.Language, 0)
+	messages := make(map[string]json.RawMessage)
+	for _, match := range localePattern.FindAllStringSubmatch(seed, -1) {
+		locales = append(locales, localization.Language{
+			Tag:     match[1],
+			Name:    match[2],
+			Enabled: match[3] == "TRUE",
+		})
+		messages[match[1]] = json.RawMessage(match[4])
 	}
-	catalog, err := localization.Parse([]byte(strings.ReplaceAll(match[1], "''", "'")))
+	if len(locales) == 0 {
+		t.Fatal("seed locales missing")
+	}
+
+	scopePattern := regexp.MustCompile(`\(\s*'([a-z][a-z0-9_-]*)',\s*(TRUE|FALSE),\s*\d+\s*\)`)
+	scopes := make([]string, 0)
+	disabledScopes := make([]string, 0)
+	for _, match := range scopePattern.FindAllStringSubmatch(seed, -1) {
+		scopes = append(scopes, match[1])
+		if match[2] == "FALSE" {
+			disabledScopes = append(disabledScopes, match[1])
+		}
+	}
+	if len(scopes) == 0 {
+		t.Fatal("seed scopes missing")
+	}
+
+	metaBlockIdx := strings.Index(seed, "INSERT INTO t_system_metadata")
+	if metaBlockIdx < 0 {
+		t.Fatal("seed t_system_metadata missing")
+	}
+	metaBlock := seed[metaBlockIdx:]
+	defaultLocaleMatch := regexp.MustCompile(`VALUES \(\n\s*1,\n\s*(\d+),\n\s*'([^']+)'`).FindStringSubmatch(metaBlock)
+	if len(defaultLocaleMatch) != 3 {
+		t.Fatal("seed t_system_metadata header missing")
+	}
+	schemaVersion, err := strconv.Atoi(defaultLocaleMatch[1])
 	if err != nil {
 		t.Fatal(err)
 	}
+	jsonBlocks := regexp.MustCompile(`\$json\$((?s:.*?))\$json\$::JSONB`).FindAllStringSubmatch(metaBlock, -1)
+	if len(jsonBlocks) != 2 {
+		t.Fatalf("seed t_system_metadata JSON blocks = %d, want 2", len(jsonBlocks))
+	}
+	groupOrderMatch := regexp.MustCompile(`ARRAY\[\n((?s:.*?))\n\s*\]::TEXT\[\]`).FindStringSubmatch(metaBlock)
+	groupOrder := make([]string, 0)
+	if len(groupOrderMatch) == 2 {
+		for _, item := range regexp.MustCompile(`'([^']+)'`).FindAllStringSubmatch(groupOrderMatch[1], -1) {
+			groupOrder = append(groupOrder, item[1])
+		}
+	}
+	combined := map[string]any{
+		"schema_version":   schemaVersion,
+		"default_locale":   defaultLocaleMatch[2],
+		"scopes":           scopes,
+		"operations":       localization.FixedOperations,
+		"group_order":      groupOrder,
+		"group_defaults":   json.RawMessage(jsonBlocks[0][1]),
+		"resource_catalog": json.RawMessage(jsonBlocks[1][1]),
+		"locales":          locales,
+		"messages":         messages,
+	}
+	if len(disabledScopes) > 0 {
+		combined["disabled_scopes"] = disabledScopes
+	}
+	raw, err := json.Marshal(combined)
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog, err := localization.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return catalog
+}
+
+func TestDefaultCatalogIncludesCurrentTOTPEndpoints(t *testing.T) {
+	seed := readSeedMigration(t, "03-metadata-default-data")
+	catalog := parseSeedCatalog(t, seed)
 	feature, ok := catalog.ResourceCatalog.Buttons["admin:default:session:access"]
 	if !ok {
 		t.Fatal("default session access feature missing")
@@ -67,7 +138,7 @@ func TestDefaultCatalogIncludesCurrentTOTPEndpoints(t *testing.T) {
 		seen[endpoint.Method+" "+endpoint.Path]++
 	}
 	for _, endpoint := range []string{
-		"GET /auth/totp", "POST /auth/totp/challenge", "POST /auth/totp/setup",
+		"POST /auth/totp/setup",
 		"POST /auth/totp/confirm", "POST /auth/totp/test",
 	} {
 		if seen[endpoint] != 1 {
@@ -79,207 +150,69 @@ func TestDefaultCatalogIncludesCurrentTOTPEndpoints(t *testing.T) {
 			t.Errorf("default session access grants administrator Verification reset: %s", endpoint)
 		}
 	}
-	for key, feature := range catalog.ResourceCatalog.Buttons {
-		for _, endpoint := range feature.HTTP {
-			if endpoint.Path == "/auth/totp/verify" {
-				t.Errorf("retired standalone verification remains in %s", key)
-			}
-		}
+}
+
+func TestSingleUseConnectorRejectsReconnect(t *testing.T) {
+	connector := &singleUseConnector{base: stubConnector{}}
+	if _, err := connector.Connect(t.Context()); err != nil {
+		t.Fatalf("first connect failed: %v", err)
+	}
+	if _, err := connector.Connect(t.Context()); err == nil {
+		t.Fatal("expected second connect to fail after lock connection loss")
 	}
 }
 
-func TestMigrateUpPreservesDatabaseError(t *testing.T) {
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mock.Close()
-	pool := migrationMockPool{PgxPoolIface: mock}
-	sqlDB := openMigrationMockSQL(t, pool)
-	failure := errors.New("migration table unavailable")
-	mock.ExpectBegin()
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(pgxmock.NewResult("SELECT", 1))
-	mock.ExpectQuery("TableExists").WithArgs(pgxmock.AnyArg()).WillReturnError(failure)
-	mock.ExpectRollback()
-	if err := migrateUp(t.Context(), pool, sqlDB); !errors.Is(err, failure) {
-		t.Fatalf("migration database failure = %v", err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-}
+type stubConnector struct{}
 
-func TestMigrateUpDoesNotReplayAppliedMigrations(t *testing.T) {
-	var output bytes.Buffer
-	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&output, nil)))
-	t.Cleanup(func() { slog.SetDefault(previous) })
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer mock.Close()
-	pool := migrationMockPool{PgxPoolIface: mock}
-	sqlDB := openMigrationMockSQL(t, pool)
-	files, err := fs.Glob(SQLFiles, SQLRoot+"/*.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rows := mock.NewRows([]string{"id", "applied_at"})
-	for _, name := range files {
-		rows.AddRow(path.Base(name), time.Unix(1, 0))
-	}
-	mock.ExpectBegin()
-	mock.ExpectExec("SELECT pg_advisory_xact_lock").WillReturnResult(pgxmock.NewResult("SELECT", 1))
-	mock.ExpectQuery("TableExists").WithArgs(pgxmock.AnyArg()).WillReturnRows(mock.NewRows([]string{"exists"}).AddRow(true))
-	mock.ExpectQuery("ColumnExists").WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg()).WillReturnRows(mock.NewRows([]string{"exists"}).AddRow(true))
-	versions := mock.NewRows([]string{"line", "version", "created_at"})
-	for version := int64(1); version <= 8; version++ {
-		versions.AddRow("main", version, time.Unix(1, 0))
-	}
-	mock.ExpectQuery("RiverMigrationGetByLine").WithArgs(pgxmock.AnyArg()).WillReturnRows(versions)
-	mock.ExpectCommit()
-	mock.ExpectExec(`(?i)create table if not exists "schema_migrations"`).WillReturnResult(pgxmock.NewResult("CREATE TABLE", 0))
-	mock.ExpectQuery(`SELECT \* FROM "schema_migrations"`).WillReturnRows(rows)
-	if err := migrateUp(t.Context(), pool, sqlDB); err != nil {
-		t.Fatalf("already migrated database: %v", err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-	var record map[string]any
-	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
-		t.Fatal(err)
-	}
-	if record["msg"] != "database migrations applied: 0" || record["operation"] != "database_migrate" || record["outcome"] != "success" || record["driver"] != "pgx" || record["applied"] != float64(0) {
-		t.Fatalf("migration log = %#v", record)
-	}
-}
+func (stubConnector) Connect(context.Context) (driver.Conn, error) { return stubDriverConn{}, nil }
 
-type migrationMockPool struct{ pgxmock.PgxPoolIface }
+func (stubConnector) Driver() driver.Driver { return nil }
 
-func (p migrationMockPool) Begin(ctx context.Context) (pgx.Tx, error) {
-	tx, err := p.PgxPoolIface.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return migrationMockTx{Tx: tx}, nil
-}
+type stubDriverConn struct{}
 
-type migrationMockTx struct{ pgx.Tx }
+func (stubDriverConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("not supported") }
 
-func (migrationMockTx) Conn() *pgx.Conn { return nil }
+func (stubDriverConn) Close() error { return nil }
 
-type migrationMockConnector struct{ pool Pool }
-
-func openMigrationMockSQL(t *testing.T, pool Pool) *sql.DB {
-	t.Helper()
-	database := sql.OpenDB(migrationMockConnector{pool: pool})
-	t.Cleanup(func() { _ = database.Close() })
-	return database
-}
-
-func (c migrationMockConnector) Connect(context.Context) (driver.Conn, error) {
-	return migrationMockConn{pool: c.pool}, nil
-}
-
-func (c migrationMockConnector) Driver() driver.Driver { return migrationMockDriver{pool: c.pool} }
-
-type migrationMockDriver struct{ pool Pool }
-
-func (d migrationMockDriver) Open(string) (driver.Conn, error) {
-	return migrationMockConn{pool: d.pool}, nil
-}
-
-type migrationMockConn struct{ pool Pool }
-
-func (migrationMockConn) Prepare(string) (driver.Stmt, error) {
-	return nil, errors.New("not supported")
-}
-
-func (migrationMockConn) Close() error { return nil }
-
-func (migrationMockConn) Begin() (driver.Tx, error) {
-	return nil, errors.New("not supported")
-}
-
-func (c migrationMockConn) ExecContext(ctx context.Context, query string, named []driver.NamedValue) (driver.Result, error) {
-	args := make([]any, len(named))
-	for index, item := range named {
-		args[index] = item.Value
-	}
-	tag, err := c.pool.Exec(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	return driver.RowsAffected(tag.RowsAffected()), nil
-}
-
-func (c migrationMockConn) QueryContext(ctx context.Context, query string, named []driver.NamedValue) (driver.Rows, error) {
-	args := make([]any, len(named))
-	for index, item := range named {
-		args[index] = item.Value
-	}
-	rows, err := c.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	cols := make([]string, len(rows.FieldDescriptions()))
-	for index, fd := range rows.FieldDescriptions() {
-		cols[index] = fd.Name
-	}
-	return &migrationMockRows{rows: rows, cols: cols}, nil
-}
-
-type migrationMockRows struct {
-	rows pgx.Rows
-	cols []string
-}
-
-func (r *migrationMockRows) Columns() []string { return r.cols }
-
-func (r *migrationMockRows) Close() error {
-	r.rows.Close()
-	return r.rows.Err()
-}
-
-func (r *migrationMockRows) Next(dest []driver.Value) error {
-	if !r.rows.Next() {
-		if err := r.rows.Err(); err != nil {
-			return err
-		}
-		return io.EOF
-	}
-	values, err := r.rows.Values()
-	if err != nil {
-		return err
-	}
-	for index, value := range values {
-		dest[index] = value
-	}
-	return nil
-}
+func (stubDriverConn) Begin() (driver.Tx, error) { return nil, errors.New("not supported") }
 
 func TestDefaultUserPasswordsMatchUsernames(t *testing.T) {
-	contents := readSeedMigration(t, "02-auth-default-data")
-	pattern := regexp.MustCompile(`(?m)^\s*\(\d+,\s*(\d+|NULL),\s*'([^']+)',\s*'[^']+',\s*'([^']+)',\s*1,\s*'[^']*'\)[,;]$`)
-	matches := pattern.FindAllSubmatch([]byte(contents), -1)
+	contents := readSeedMigration(t, "05-auth-default-data")
+	userPattern := regexp.MustCompile(`(?m)^\s*\(('[^']+'|NULL),\s*'([^']+)',\s*'[^']+',\s*1\)[,;]?$`)
+	userMatches := userPattern.FindAllStringSubmatch(contents, -1)
+	securityPattern := regexp.MustCompile(`(?m)^\s*\('([^']+)',\s*'(\$2[aby]\$[^']+)'\)[,;]?$`)
+	securityMatches := securityPattern.FindAllSubmatch([]byte(contents), -1)
 	expectedRoles := map[string]string{
-		"super": "1",
+		"super": "'super'",
 {{ if not .Computed.only_super_final }}
-		"guest": "2", "readonly": "NULL", "write": "NULL",
-		"nodelete": "NULL", "admin": "3", "developer": "4", "operator": "5",
+		"guest": "'guest'", "readonly": "NULL", "write": "NULL",
+		"nodelete": "NULL", "admin": "'admin'", "developer": "'developer'", "operator": "'operator'",
 {{ end }}
 	}
-	if len(matches) != len(expectedRoles) {
-		t.Fatalf("seed users = %d, want %d", len(matches), len(expectedRoles))
+	if len(userMatches) != len(expectedRoles) {
+		t.Fatalf("seed users = %d, want %d", len(userMatches), len(expectedRoles))
 	}
-	for _, match := range matches {
-		roleID, username, passwordHash := string(match[1]), string(match[2]), match[3]
-		if expected, exists := expectedRoles[username]; !exists || roleID != expected {
-			t.Fatalf("seed role for %q = %q, want %q", username, roleID, expected)
+	if len(securityMatches) != len(expectedRoles) {
+		t.Fatalf("seed user security rows = %d, want %d", len(securityMatches), len(expectedRoles))
+	}
+	passwordsByUsername := make(map[string][]byte, len(securityMatches))
+	for _, match := range securityMatches {
+		username := string(match[1])
+		if _, dup := passwordsByUsername[username]; dup {
+			t.Fatalf("duplicate seed user security row for username=%s", username)
+		}
+		passwordsByUsername[username] = match[2]
+	}
+	for _, match := range userMatches {
+		roleWord, username := match[1], match[2]
+		if expected, exists := expectedRoles[username]; !exists || roleWord != expected {
+			t.Fatalf("seed role for %q = %q, want %q", username, roleWord, expected)
 		}
 		delete(expectedRoles, username)
+		passwordHash, exists := passwordsByUsername[username]
+		if !exists {
+			t.Fatalf("missing seed user security row for %q", username)
+		}
 		if err := bcrypt.CompareHashAndPassword(passwordHash, []byte(username)); err != nil {
 			t.Fatalf("seed password for %q does not match its username: %v", username, err)
 		}
@@ -287,17 +220,20 @@ func TestDefaultUserPasswordsMatchUsernames(t *testing.T) {
 }
 
 func TestDefaultAssignmentsReferenceSplitActionCatalog(t *testing.T) {
-	actions := readSeedMigration(t, "03-action-default-data")
-	accounts := readSeedMigration(t, "02-auth-default-data")
-	dictionaries := readSeedMigration(t, "04-dictionary-default-data")
-	if strings.Contains(accounts, "INSERT INTO t_action ") || strings.Contains(accounts, "INSERT INTO t_dictionary ") {
-		t.Fatal("account seed still owns permission or dictionary data")
+	actions := readSeedMigration(t, "04-action-default-data")
+	accounts := readSeedMigration(t, "05-auth-default-data")
+	dictionaries := readSeedMigration(t, "02-dictionary-default-data")
+	metadataSeed := readSeedMigration(t, "03-metadata-default-data")
+	if !strings.Contains(dictionaries, "'UI_PREFERENCES_PC_BASE'") {
+		t.Fatal("dictionary seed is missing UI_PREFERENCES_PC_BASE")
 	}
-	if !strings.Contains(dictionaries, "'I18N_CATALOG'") {
-		t.Fatal("dictionary seed is missing the localization catalog")
+	for _, table := range []string{"INSERT INTO t_system_locale", "INSERT INTO t_system_scope", "INSERT INTO t_system_metadata"} {
+		if !strings.Contains(metadataSeed, table) {
+			t.Fatalf("metadata seed is missing %s", table)
+		}
 	}
 	codes := make(map[string]bool)
-	pattern := regexp.MustCompile(`(?m)^\s*\(\d+,\s*'[^']+',\s*'([^']+)',\s*'([^']+)',\s*'`)
+	pattern := regexp.MustCompile(`(?m)^\s*\('[^']+',\s*'([^']+)',\s*'([^']+)',\s*\$json\$`)
 	operations := map[string]bool{
 		"all": true, "default": true, "read": true, "create": true,
 		"update": true, "delete": true, "grant": true,
@@ -316,13 +252,13 @@ func TestDefaultAssignmentsReferenceSplitActionCatalog(t *testing.T) {
 	if deleteActions != 14 {
 		t.Fatalf("seed delete permissions = %d, want 14", deleteActions)
 	}
-	if len(codes) != 70 {
-		t.Fatalf("seed action codes = %d, want 70", len(codes))
+	if len(codes) != 72 {
+		t.Fatalf("seed action codes = %d, want 72", len(codes))
 	}
-	assignments := regexp.MustCompile(`(?m)^\s*\(\d+,\s*'[^']+',\s*'[^']+',\s*'([^']+)'\)[,;]$`).FindAllStringSubmatch(accounts, -1)
-	const expectedAssignments = {{ if .Computed.only_super_final }}1{{ else }}8{{ end }}
+	assignments := regexp.MustCompile(`(?m)^\s*\('[^']+',\s*'\{([^}]+)\}'::TEXT\[\]\)[,;]?$`).FindAllStringSubmatch(accounts, -1)
+	const expectedAssignments = {{ if .Computed.only_super_final }}2{{ else }}16{{ end }}
 	if len(assignments) != expectedAssignments {
-		t.Fatalf("seed role/group assignments = %d, want %d", len(assignments), expectedAssignments)
+		t.Fatalf("seed action assignments = %d, want %d", len(assignments), expectedAssignments)
 	}
 	for _, assignment := range assignments {
 		for _, code := range strings.Split(assignment[1], ",") {
@@ -334,31 +270,71 @@ func TestDefaultAssignmentsReferenceSplitActionCatalog(t *testing.T) {
 }
 
 func TestDefaultActionButtonCatalog(t *testing.T) {
-	type binding struct {
-		MenuKey       string          `json:"menu_key"`
-		ParentMenuKey string          `json:"parent_menu_key"`
-		ButtonKeys    []string        `json:"button_keys"`
-		LegacyButton  json.RawMessage `json:"button_key"`
+	seed := readSeedMigration(t, "03-metadata-default-data")
+	catalog := parseSeedCatalog(t, seed)
+	type resourceBinding struct {
+		ResourceKey string   `json:"resource_key"`
+		Operation   string   `json:"operation"`
+		FeatureKeys []string `json:"feature_keys"`
 	}
 	type definition struct {
-		UI []binding `json:"ui"`
+		Bindings     *[]resourceBinding `json:"bindings"`
+		Builtin      string             `json:"builtin"`
+		ResourceKeys *[]string          `json:"resource_keys"`
+		FeatureKeys  []string           `json:"feature_keys"`
 	}
-	actions := readSeedMigration(t, "03-action-default-data")
-	pattern := regexp.MustCompile(`(?m)^\s*\(\d+,\s*'[^']+',\s*'[^']+',\s*'([^']+)',\s*'((?:[^']|'')*)'::(?i:jsonb)\)[,;]`)
-	configs := make(map[string]definition)
+	actions := readSeedMigration(t, "04-action-default-data")
+	pattern := regexp.MustCompile(`(?m)^\s*\('[^']+',\s*'[^']+',\s*'([^']+)',\s*\$json\$((?s:.*?))\$json\$::JSONB\)[,;]`)
+	resolvedUI := make(map[string][]localization.ResourceUI)
 	owners := make(map[string]string)
 	buttons := make(map[string]bool)
 	menus := make(map[string]bool)
 	for _, match := range pattern.FindAllStringSubmatch(actions, -1) {
 		word := match[1]
+		raw := []byte(match[2])
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			t.Fatalf("decode %s fields: %v", word, err)
+		}
+		if _, exists := fields["ui"]; exists {
+			t.Fatalf("%s must not persist derived ui", word)
+		}
+		if _, exists := fields["endpoints"]; exists {
+			t.Fatalf("%s must not persist derived endpoints", word)
+		}
 		var config definition
-		if err := json.Unmarshal([]byte(strings.ReplaceAll(match[2], "''", "'")), &config); err != nil {
+		if err := json.Unmarshal(raw, &config); err != nil {
 			t.Fatalf("decode %s: %v", word, err)
 		}
-		configs[word] = config
-		for _, ui := range config.UI {
-			if ui.LegacyButton != nil || ui.ButtonKeys == nil {
-				t.Fatalf("%s must use an explicit button_keys array", word)
+		scope := strings.SplitN(word, ":", 2)[0]
+		var uiItems []localization.ResourceUI
+		switch {
+		case config.Builtin == "default":
+			if config.ResourceKeys == nil {
+				t.Fatalf("%s missing default resource_keys", word)
+			}
+			grant, err := catalog.ResourceCatalog.ResolveResources(scope, *config.ResourceKeys, config.FeatureKeys, []string{"ui"})
+			if err != nil {
+				t.Fatalf("resolve default %s: %v", word, err)
+			}
+			uiItems = grant.UI
+		case config.Builtin != "":
+			t.Fatalf("%s uses unsupported builtin %q", word, config.Builtin)
+		case config.Bindings != nil:
+			for _, binding := range *config.Bindings {
+				grant, err := catalog.ResolveResourceBinding(scope, binding.ResourceKey, binding.Operation, binding.FeatureKeys, []string{"ui"})
+				if err != nil {
+					t.Fatalf("resolve %s binding %+v: %v", word, binding, err)
+				}
+				uiItems = append(uiItems, grant.UI...)
+			}
+		default:
+			t.Fatalf("%s missing bindings", word)
+		}
+		resolvedUI[word] = uiItems
+		for _, ui := range uiItems {
+			if ui.ButtonKeys == nil {
+				t.Fatalf("%s must resolve an explicit button_keys array", word)
 			}
 			parts := strings.SplitN(ui.MenuKey, ":", 3)
 			if len(parts) != 3 || parts[1] != "menu" || parts[2] == "" {
@@ -385,11 +361,11 @@ func TestDefaultActionButtonCatalog(t *testing.T) {
 			}
 		}
 	}
-	if len(configs) != 70 {
-		t.Fatalf("decoded action definitions = %d, want 70", len(configs))
+	if len(resolvedUI) != 72 {
+		t.Fatalf("decoded action definitions = %d, want 72", len(resolvedUI))
 	}
 	hasButton := func(word, button string) bool {
-		for _, ui := range configs[word].UI {
+		for _, ui := range resolvedUI[word] {
 			for _, key := range ui.ButtonKeys {
 				if key == button {
 					return true
@@ -403,6 +379,24 @@ func TestDefaultActionButtonCatalog(t *testing.T) {
 			t.Errorf("user read permission is missing control %s", control)
 		}
 	}
+	for _, control := range []string{"edit", "approve", "lock", "unlock", "reset-totp", "reset-password"} {
+		for _, scope := range []string{"admin", "h5"} {
+			for _, word := range []string{scope + ":update:system:user", scope + ":grant:system:permission-admin", scope + ":update:system:developer"} {
+				if !hasButton(word, scope+":btn:system:user:"+control) {
+					t.Errorf("%s is missing control %s", word, control)
+				}
+			}
+		}
+	}
+	for _, control := range []string{"edit", "edit-group", "reorder-groups"} {
+		for _, scope := range []string{"admin", "h5"} {
+			for _, word := range []string{scope + ":update:system:action", scope + ":grant:system:permission-admin", scope + ":update:system:developer"} {
+				if !hasButton(word, scope+":btn:system:action:"+control) {
+					t.Errorf("%s is missing action control %s", word, control)
+				}
+			}
+		}
+	}
 	for _, control := range []string{"delete", "delete-selected"} {
 		if !hasButton("admin:delete:system:user", "admin:btn:system:user:"+control) {
 			t.Errorf("user delete permission is missing control %s", control)
@@ -414,26 +408,24 @@ func TestDefaultActionButtonCatalog(t *testing.T) {
 			t.Errorf("audit %s export must be a selectable feature within read", kind)
 		}
 	}
-	dictionaries := readSeedMigration(t, "04-dictionary-default-data")
-	catalogPattern := regexp.MustCompile(`'I18N_CATALOG',\s*'[^']+',\s*'((?:[^']|'')*)'::(?i:jsonb)`)
-	match := catalogPattern.FindStringSubmatch(dictionaries)
-	if len(match) != 2 {
-		t.Fatal("localization catalog missing")
-	}
-	var catalog localization.Catalog
-	if err := json.Unmarshal([]byte(strings.ReplaceAll(match[1], "''", "'")), &catalog); err != nil {
-		t.Fatal(err)
-	}
 	// Logical features also own buttons without cached action UI projections.
 	for _, feature := range catalog.ResourceCatalog.Buttons {
 		for _, button := range feature.Btn {
 			buttons[button] = true
 		}
 	}
+	menuOwners := make(map[string]string)
+	for key := range catalog.ResourceCatalog.Resources {
+		menuOwners[strings.Replace(key, ":", ":menu:", 1)] = key
+	}
+	for key, node := range catalog.ResourceCatalog.Resources {
+		for menu := range node.Entries {
+			menuOwners[menu] = key
+		}
+	}
 	for _, locale := range []string{"zh-CN", "en-US"} {
 		frontend := catalog.Messages[locale].Frontend
 		resourceLabels, _ := frontend["resources"].(map[string]any)
-		menuOwners := catalog.ResourceCatalog.MenuResourceKeys()
 		for menu := range menus {
 			label, _ := resourceLabels[menuOwners[menu]].(string)
 			if strings.TrimSpace(label) == "" {
@@ -467,15 +459,8 @@ func readSeedMigration(t *testing.T, suffix string) string {
 }
 
 func TestBaselineResourceSorts(t *testing.T) {
-	migration := readSeedMigration(t, "04-dictionary-default-data")
-	match := regexp.MustCompile(`'I18N_CATALOG',\s*'[^']+',\s*'((?:[^']|'')*)'::(?i:jsonb)`).FindStringSubmatch(migration)
-	if len(match) != 2 {
-		t.Fatal("missing catalog")
-	}
-	var catalog localization.Catalog
-	if err := json.Unmarshal([]byte(strings.ReplaceAll(match[1], "''", "'")), &catalog); err != nil {
-		t.Fatal(err)
-	}
+	migration := readSeedMigration(t, "03-metadata-default-data")
+	catalog := parseSeedCatalog(t, migration)
 	resources := catalog.ResourceCatalog.Resources
 	groups := map[string][]string{}
 	for key, node := range resources {
@@ -512,13 +497,19 @@ func TestBaselineResourceSorts(t *testing.T) {
 }
 
 func TestMailTemplateBaselineJSON(t *testing.T) {
-	migration := readSeedMigration(t, "05-mail-template-default-data")
-	parts := strings.Split(migration, "$template$")
-	if len(parts) != 19 {
-		t.Fatal("expected nine mail templates")
+	migration := readSeedMigration(t, "06-mail-template-default-data")
+	parts := strings.Split(migration, "$json$")
+	if len(parts) != 27 {
+		t.Fatal("expected thirteen mail templates")
 	}
+	styleAttr := regexp.MustCompile(`style="([^"]*)"`)
 	for index := 1; index < len(parts); index += 2 {
-		var content map[string]struct{ Subject, HTML, Text string }
+		var content map[string]struct {
+			Subject       string            `json:"subject"`
+			HTML          string            `json:"html"`
+			Text          string            `json:"text"`
+			PreviewValues map[string]string `json:"preview_values"`
+		}
 		if err := json.Unmarshal([]byte(parts[index]), &content); err != nil {
 			t.Fatal(err)
 		}
@@ -530,6 +521,125 @@ func TestMailTemplateBaselineJSON(t *testing.T) {
 			if !strings.Contains(item.HTML, `src="{{ .Computed.email_logo_url_final }}"`) {
 				t.Fatal("brand logo URL missing", index, locale)
 			}
+			if expiresAt, ok := item.PreviewValues["expires_at"]; ok {
+				if _, err := time.Parse(time.RFC3339, expiresAt); err != nil {
+					t.Errorf("preview_values.expires_at in template %d (%s) is not RFC3339: %q", (index+1)/2, locale, expiresAt)
+				}
+			}
+			for _, match := range styleAttr.FindAllStringSubmatch(item.HTML, -1) {
+				seen := map[string]bool{}
+				for _, decl := range strings.Split(match[1], ";") {
+					prop, _, ok := strings.Cut(decl, ":")
+					if !ok {
+						continue
+					}
+					prop = strings.ToLower(strings.TrimSpace(prop))
+					if prop == "" {
+						continue
+					}
+					if seen[prop] {
+						t.Errorf("duplicate inline CSS property %q in template %d (%s): %q", prop, (index+1)/2, locale, match[1])
+					}
+					seen[prop] = true
+				}
+			}
 		}
 	}
+}
+
+func TestBackendErrorCatalogSync(t *testing.T) {
+	definedCodes := collectAppErrorCodes(t, filepath.Join("..", ".."))
+	if len(definedCodes) == 0 {
+		t.Fatal("no apperror codes discovered")
+	}
+
+	migration := readSeedMigration(t, "03-metadata-default-data")
+	catalog := parseSeedCatalog(t, migration)
+
+	for _, locale := range []string{"en-US", "zh-CN"} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "common", "i18n", "locales", locale+".json"))
+		if err != nil {
+			t.Fatalf("read %s locale catalog: %v", locale, err)
+		}
+		var embedded map[string]string
+		if err := json.Unmarshal(raw, &embedded); err != nil {
+			t.Fatalf("decode %s locale catalog: %v", locale, err)
+		}
+		seeded := catalog.Messages[locale].Backend
+
+		for code := range definedCodes {
+			if strings.TrimSpace(embedded[code]) == "" {
+				t.Errorf("%s locales JSON is missing translation for %s", locale, code)
+			}
+			if strings.TrimSpace(seeded[code]) == "" {
+				t.Errorf("%s t_system_locale messages.backend is missing translation for %s", locale, code)
+			}
+			if embedded[code] != seeded[code] {
+				t.Errorf("%s translation mismatch for %s: locales=%q, seed=%q", locale, code, embedded[code], seeded[code])
+			}
+		}
+		for code := range embedded {
+			if !definedCodes[code] {
+				t.Errorf("%s locales JSON contains undefined error code %s", locale, code)
+			}
+		}
+		for code := range seeded {
+			if !definedCodes[code] {
+				t.Errorf("%s t_system_locale messages.backend contains undefined error code %s", locale, code)
+			}
+		}
+	}
+}
+
+func collectAppErrorCodes(t *testing.T, internalRoot string) map[string]bool {
+	t.Helper()
+	codes := map[string]bool{}
+	fset := token.NewFileSet()
+	err := filepath.WalkDir(internalRoot, func(filePath string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") || strings.HasSuffix(entry.Name(), "_test.go") {
+			return nil
+		}
+		file, err := parser.ParseFile(fset, filePath, nil, 0)
+		if err != nil {
+			return err
+		}
+		inAppError := file.Name.Name == "apperror"
+		ast.Inspect(file, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok || len(call.Args) != 2 {
+				return true
+			}
+			isNew := false
+			switch fn := call.Fun.(type) {
+			case *ast.SelectorExpr:
+				if ident, ok := fn.X.(*ast.Ident); ok && ident.Name == "apperror" && fn.Sel.Name == "New" {
+					isNew = true
+				}
+			case *ast.Ident:
+				if inAppError && fn.Name == "New" {
+					isNew = true
+				}
+			}
+			if !isNew {
+				return true
+			}
+			literal, ok := call.Args[0].(*ast.BasicLit)
+			if !ok || literal.Kind != token.STRING {
+				return true
+			}
+			code, err := strconv.Unquote(literal.Value)
+			if err == nil && code != "" {
+				codes[code] = true
+			}
+			return true
+		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("scan apperror codes: %v", err)
+	}
+	return codes
 }

@@ -174,7 +174,7 @@ func assertedModules(file *ast.File, imports map[string]string, rootImport strin
 				continue
 			}
 			selector, ok := specification.Type.(*ast.SelectorExpr)
-			if !ok || (selector.Sel.Name != "Module" && selector.Sel.Name != "HTTPModule" {{ if .Computed.enable_grpc_final }} && selector.Sel.Name != "GRPCModule"{{ end }}) {
+			if !ok || (selector.Sel.Name != "HTTPModule" {{ if .Computed.enable_grpc_final }} && selector.Sel.Name != "GRPCModule"{{ end }}) {
 				continue
 			}
 			alias, ok := selector.X.(*ast.Ident)

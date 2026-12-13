@@ -1,0 +1,5 @@
+metadata:
+  # Reload system metadata (t_system_metadata / t_system_scope / t_system_locale) from the database to pick up other instances/SQL edits.
+  # 0s disables polling; startup loading and refresh after writes still run.
+  # Change this value and restart the service to apply it.
+  refreshInterval: 1m

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync/atomic"
 
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
@@ -28,7 +29,7 @@ func SensitiveHTTP(method, target string) bool {
 		method == http.MethodPatch && matchRouteTemplate("/mail-template/{id}", target) {
 		return false
 	}
-	for _, root := range []string{"/mail-template", "/dictionary", "/action", "/role", "/user-group", "/user"} {
+	for _, root := range []string{"/mail-template", "/dictionary", "/metadata", "/action", "/role", "/user-group", "/user"} {
 		if target == root || strings.HasPrefix(target, root+"/") {
 			return true
 		}
@@ -57,8 +58,16 @@ func (m *Module) CheckHTTPSecurity(r *http.Request) error {
 			// Normalize Auth-owned routes so a mount below /role or /user is not a grant mutation.
 			operation = r.Method + " /auth" + relative
 		}
+		var recorded atomic.Bool
 		ctx := db.WithMutationRecorder(r.Context(), action.WithPermissionMutation, func(tx context.Context) error {
-			return m.emailCodes.recordSensitiveOperation(tx, identity.UserID, operation)
+			if !recorded.CompareAndSwap(false, true) {
+				return nil
+			}
+			if err := m.emailCodes.recordSensitiveOperation(tx, identity.UserID, operation); err != nil {
+				recorded.Store(false)
+				return err
+			}
+			return nil
 		})
 		*r = *r.WithContext(ctx)
 	}
@@ -89,7 +98,7 @@ func (m *Module) checkSensitiveTarget(ctx context.Context, method, target string
 	target = path.Clean(target)
 	relative, owned := RelativeAuthHTTPPath(target, m.httpPath)
 	owned = owned && ownsAuthHTTPMethod(relative, method)
-	enrollmentAllowed := owned && ((method == "PATCH" && relative == "/info") || (method == "POST" && (relative == "/challenge" || relative == "/totp/challenge" || relative == "/totp/setup" || relative == "/totp/confirm" || relative == "/email/sensitive-code" || relative == "/logout")) || (method == "GET" && (relative == "/totp" || relative == "/status")))
+	enrollmentAllowed := owned && ((method == "PATCH" && relative == "/info") || (method == "POST" && (relative == "/challenge" || relative == "/totp/setup" || relative == "/totp/confirm" || relative == "/email/sensitive-code")) || (method == "GET" && relative == "/status"))
 	required, err := m.totpEnrollmentRequired(ctx, identity)
 	if err != nil {
 		return err
@@ -150,17 +159,30 @@ func (m *Module) checkSensitiveTarget(ctx context.Context, method, target string
 // The same business request carries the code. Check before idempotency and
 // mutations; an existing fixed-window grant avoids consuming a code twice.
 func (m *Module) checkSensitiveRequest(r *http.Request, method, target string) error {
-	err := m.checkSensitiveTarget(r.Context(), method, target)
+	return m.VerifySensitiveTarget(
+		r.Context(),
+		method,
+		target,
+		r.Header.Values(authn.TOTPCodeHeader),
+		r.Header.Values(authn.StepUpChallengeHeader),
+		r.Header.Values(authn.StepUpCredentialHeader),
+	)
+}
+
+func (m *Module) CheckSensitiveTarget(ctx context.Context, method, target string) error {
+	return m.checkSensitiveTarget(ctx, method, target)
+}
+
+func (m *Module) VerifySensitiveTarget(ctx context.Context, method, target string, codes, ids, credentials []string) error {
+	err := m.checkSensitiveTarget(ctx, method, target)
 	if !errors.Is(err, ErrStepUpRequired) {
 		return err
 	}
-	codes := r.Header.Values(authn.TOTPCodeHeader)
-	ids, credentials := r.Header.Values(authn.StepUpChallengeHeader), r.Header.Values(authn.StepUpCredentialHeader)
 	if len(codes) != 0 {
 		if !m.totpEnabled() || len(codes) != 1 || !validSensitiveCode(codes[0]) || len(ids) != 0 || len(credentials) != 0 {
 			return ErrVerificationInvalid
 		}
-		_, err := m.VerifySensitiveTOTP(r.Context(), codes[0])
+		_, err := m.VerifySensitiveTOTP(ctx, codes[0])
 		return err
 	}
 	if len(ids) == 0 && len(credentials) == 0 {
@@ -169,5 +191,5 @@ func (m *Module) checkSensitiveRequest(r *http.Request, method, target string) e
 	if len(ids) != 1 || len(credentials) != 1 {
 		return ErrVerificationInvalid
 	}
-	return m.verifySensitiveCredential(r.Context(), ids[0], credentials[0])
+	return m.verifySensitiveCredential(ctx, ids[0], credentials[0])
 }

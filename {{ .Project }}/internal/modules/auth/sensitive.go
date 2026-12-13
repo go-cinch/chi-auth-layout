@@ -35,9 +35,9 @@ func (m *Module) sensitiveEmailEnabled() bool {
 }
 
 func (m *Module) sensitiveEmail(ctx context.Context, identity authn.Identity, lock bool) (string, error) {
-	query := `SELECT COALESCE(CASE WHEN email_verified_at IS NOT NULL THEN email END, '') FROM t_user WHERE id=$1 AND credential_version=$2 AND status=$3`
+	query := `SELECT COALESCE(CASE WHEN u.email_verified_at IS NOT NULL THEN u.email END, '') FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id=$1 AND s.credential_version=$2 AND u.status=$3`
 	if lock {
-		query += " FOR NO KEY UPDATE"
+		query += " FOR NO KEY UPDATE OF u"
 	}
 	var email string
 	err := m.store.SQL(ctx).QueryRow(ctx, query, identity.UserID, identity.CredentialVersion, userStatusActive).Scan(&email)

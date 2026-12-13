@@ -152,6 +152,12 @@ func (m *Module) info(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
+	for key := range query {
+		if key != "f" && key != "ui" {
+			server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
+			return
+		}
+	}
 	fields, err := report.ParseFields(query, infoFields...)
 	if err != nil {
 		server.WriteError(w, r, http.StatusBadRequest, err)

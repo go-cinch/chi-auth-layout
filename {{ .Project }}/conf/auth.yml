@@ -1,8 +1,10 @@
 auth:
   history:
-    # Daily River cleanup of expired email tickets/cooldowns and old scan batches.
-    # Retention starts at expiry for tickets/cooldowns, and creation for scan batches.
-    retentionDays: 30
+    # Daily River cleanup of expired email tickets and sensitive-operation scan records.
+    # Cooldown buckets are pruned automatically 24h after retry_at.
+    ticketRetentionDays: 7
+    # Days to retain expired email change/unlink recovery records after expired_at.
+    recoveryRetentionDays: 30
   # Empty mounts authentication endpoints at the service root; /auth retains the prefixed layout.
   path: ""
   registration:
@@ -15,8 +17,12 @@ auth:
     hideOnboarding: true
     # Trusted Vben confirmation page (full deployment URL, including hash route when used).
     unlinkURL: {{ printf "%q" (or .Scaffold.email_unlink_url "") }}
-    # Full public operation-audit page URL (history or hash routing).
-    auditURL: {{ printf "%q" (or .Scaffold.email_audit_url "") }}
+    # Trusted Vben recovery page (full deployment URL, including hash route when used).
+    recoveryURL: {{ printf "%q" (or .Scaffold.email_recovery_url "") }}
+    # Lifetime of email change/unlink recovery links and old-email reservations.
+    recoveryTTL: 720h
+    # Protective freeze duration on active email changes/unlinks after a recovery.
+    recoveryFreezeDuration: 168h
     # Resolved from the latest published version at each worker send/retry.
     templates:
       signInCode: "auth.sign_in_code"
@@ -27,8 +33,11 @@ auth:
       emailUnlinked: "auth.email_unlinked"
       emailLinked: "auth.email_linked"
       authenticatorLinked: "auth.totp_linked"
-      authenticatorRelinked: "auth.totp_linked"
+      authenticatorRelinked: "auth.totp_relinked"
       sensitiveOperationNotification: "auth.sensitive_operation_notification"
+      emailChangedRecovery: "auth.email_changed_recovery"
+      emailUnlinkedRecovery: "auth.email_unlinked_recovery"
+      emailRecovered: "auth.email_recovered"
     codeTTL: 5m
     resendInterval: 1m
     maxAttempts: 5
@@ -64,7 +73,7 @@ auth:
       # False allows explicitly skipping the first-login password reset.
       required: false
       # After an administrator sets a new password, require the user to change it
-      # at the next login. When omitted, inherit required above.
+      # at the next login.
       requiredAfterAdminReset: false
       # Hide this onboarding step only when skipping is allowed.
       hideOnboarding: true

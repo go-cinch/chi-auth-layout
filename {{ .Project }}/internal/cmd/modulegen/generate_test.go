@@ -26,7 +26,7 @@ import (
 	"example.com/service/internal/modules"
 )
 type Module struct{}
-var _ modules.Module = (*Module)(nil)
+var _ modules.HTTPModule = (*Module)(nil)
 func New(store *db.Store) *Module { return &Module{} }
 `)
 	output := filepath.Join(root, "internal/app/modules.gen.go")
@@ -98,7 +98,7 @@ import (
 	"example.com/service/internal/modules"
 )
 type Module struct{}
-var _ modules.Module = (*Module)(nil)
+var _ modules.HTTPModule = (*Module)(nil)
 func New(client *http.Client) *Module { return &Module{} }
 `)
 	err := run(modulesDir, appFile, goMod, filepath.Join(root, "modules.gen.go"))
@@ -120,7 +120,7 @@ type Application struct { credentials *user.Credentials }
 import "example.com/service/internal/modules"
 type Credentials struct{}
 type Module struct{}
-var _ modules.Module = (*Module)(nil)
+var _ modules.HTTPModule = (*Module)(nil)
 func New(credentials *Credentials) *Module { return &Module{} }
 `)
 	output := filepath.Join(root, "internal/app/modules.gen.go")

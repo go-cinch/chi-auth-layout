@@ -10,43 +10,50 @@ import (
 	"time"
 
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/common/i18n"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
 	"{{ .Computed.module_name_final }}/internal/modules/auth"
-	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
+	"{{ .Computed.module_name_final }}/internal/modules/metadata"
 )
 
 func TestActionGroupControlsPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	catalog := testLocalization(t, store)
 	limits, _ := pagination.New(100, 100)
 	groups := action.New(store, limits, catalog)
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, catalog)
+	metaModule, err := metadata.New(store, catalog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	groups.SetGroupStorage(dictionaries)
-	dictionaries.SetPermissionGroups(groups)
+	if err := metaModule.LoadLocalization(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	groups.SetGroupStorage(metaModule)
+	metaModule.SetPermissionGroups(groups)
 	exec := func(query string, args ...any) {
 		t.Helper()
 		if _, err := store.DB.Exec(t.Context(), query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
-	exec("UPDATE t_user SET action='GRPCTRL1', role_id=NULL WHERE id=2")
+	exec(`INSERT INTO t_action(code,word,action_group,config) VALUES('GRPCTRL1','admin:update:test:groups','admin:system:action','{"bindings":[]}')`)
+	exec("UPDATE t_user SET role_id=NULL WHERE id=2")
+	exec("DELETE FROM t_user_action_relation WHERE user_id=2")
+	exec("INSERT INTO t_user_action_relation (user_id, action_id) SELECT 2, id FROM t_action WHERE code='GRPCTRL1'")
 	exec("DELETE FROM t_user_user_group_relation WHERE user_id=2")
-	exec(`INSERT INTO t_action(code,word,action_group,config) VALUES('GRPCTRL1','admin:update:test:groups','admin:system:action','{"bindings":[],"ui":[],"endpoints":[]}')`)
 	grant := func(operation, feature string) {
 		t.Helper()
-		exec(`UPDATE t_action SET config=jsonb_build_object('bindings',jsonb_build_array(jsonb_build_object('resource_key','admin:system:action','operation',$1::text,'feature_keys',jsonb_build_array($2::text))),'ui','[]'::jsonb,'endpoints','[]'::jsonb) WHERE code='GRPCTRL1'`, operation, "admin:system:action:"+feature)
+		exec(`UPDATE t_action SET config=jsonb_build_object('bindings',jsonb_build_array(jsonb_build_object('resource_key','admin:system:action','operation',$1::text,'feature_keys',jsonb_build_array($2::text)))) WHERE code='GRPCTRL1'`, operation, "admin:system:action:"+feature)
 	}
 	manager, err := authn.New("test", strings.Repeat("a", 32), time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
 	identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}}
-	if err := store.DB.QueryRow(t.Context(), "SELECT id,username,code,credential_version FROM t_user WHERE id=2").Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
+	if err := store.DB.QueryRow(t.Context(), "SELECT u.id,u.username,u.code,s.credential_version FROM t_user AS u JOIN t_user_security AS s ON s.user_id=u.id WHERE u.id=2").Scan(&identity.UserID, &identity.Username, &identity.Code, &identity.CredentialVersion); err != nil {
 		t.Fatal(err)
 	}
 	token, _, err := manager.Issue(identity)
@@ -62,7 +69,7 @@ func TestActionGroupControlsPostgres(t *testing.T) {
 	ctx := req.Context()
 	policy := auth.New(store, manager, nil, nil, nil, nil, nil, catalog, nil, &auth.Verification{})
 	groups.SetPermissionAdministration(policy)
-	initial, err := dictionaries.ActionCatalog(ctx)
+	initial, err := metaModule.ActionCatalog(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,13 +91,21 @@ func TestActionGroupControlsPostgres(t *testing.T) {
 	names := map[string]string{"en-US": "Group", "zh-CN": "分组"}
 	create := action.GroupChange{Operation: "create", Word: old, Names: names}
 	grant("create", "create-group")
-	for _, path := range []string{"/dictionary/3", "/dictionary/catalog", "/action/group/order"} {
+	for _, path := range []string{"/dictionary/3", "/metadata", "/action/group/order"} {
 		if ok, err := policy.AuthorizeHTTP(ctx, "PATCH", path); err != nil || ok {
 			t.Fatalf("create-group unexpectedly grants %s: %t %v", path, ok, err)
 		}
 	}
 	if err := groups.UpdateGroup(ctx, create); err != nil {
 		t.Fatal(err)
+	}
+	listed, err := groups.ListGroups(ctx, old)
+	if err != nil || !reflect.DeepEqual(listed.Items, []string{old}) {
+		t.Fatalf("empty group missing from ListGroups by key: %+v %v", listed, err)
+	}
+	listed, err = groups.ListGroups(i18n.WithLocale(ctx, "zh-CN"), "分组")
+	if err != nil || !slices.Contains(listed.Items, old) {
+		t.Fatalf("empty group missing from localized ListGroups: %+v %v", listed, err)
 	}
 	if err := groups.UpdateGroup(ctx, create); !errors.Is(err, action.ErrGroupConflict) {
 		t.Fatalf("duplicate: %v", err)
@@ -106,6 +121,10 @@ func TestActionGroupControlsPostgres(t *testing.T) {
 	grant("update", "reorder-groups")
 	if err := groups.ReorderGroups(ctx, order); err != nil {
 		t.Fatal(err)
+	}
+	listed, err = groups.ListGroups(ctx, "")
+	if err != nil || len(listed.Items) == 0 || listed.Items[0] != old {
+		t.Fatalf("reordered empty group not first in ListGroups: %+v %v", listed, err)
 	}
 	if err := groups.ReorderGroups(ctx, order); !errors.Is(err, action.ErrGroupConflict) {
 		t.Fatalf("stale reorder: %v", err)
@@ -136,7 +155,11 @@ func TestActionGroupControlsPostgres(t *testing.T) {
 	if err := groups.UpdateGroup(ctx, change); err != nil {
 		t.Fatal(err)
 	}
-	final, err := dictionaries.ActionCatalog(ctx)
+	listed, err = groups.ListGroups(ctx, next)
+	if err != nil || len(listed.Items) != 0 {
+		t.Fatalf("deleted group still listed: %+v %v", listed, err)
+	}
+	final, err := metaModule.ActionCatalog(ctx)
 	if err != nil || !reflect.DeepEqual(final, initial) {
 		t.Fatalf("final group state: %v", err)
 	}

@@ -11,7 +11,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/modules"
 )
 
-func authenticationMiddleware(authenticator *authn.Manager, authorizer modules.HTTPPermissionAuthorizer, permissionEndpoint, modulePath string, module modules.Module, next http.Handler) http.Handler {
+func authenticationMiddleware(authenticator *authn.Manager, authorizer modules.HTTPPermissionAuthorizer, permissionEndpoint, modulePath string, module modules.HTTPModule, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		request, allowed := authenticateHTTPRequest(w, r, authenticator, authorizer, permissionEndpoint, modulePath, module)
 		if !allowed {
@@ -24,7 +24,7 @@ func authenticationMiddleware(authenticator *authn.Manager, authorizer modules.H
 // authenticateHTTPRequest enforces the guard order: identity, scope, audit
 // actor, permissions, then the business security policy.
 // The caller runs idempotency and business handlers only after these checks.
-func authenticateHTTPRequest(w http.ResponseWriter, r *http.Request, authenticator *authn.Manager, authorizer modules.HTTPPermissionAuthorizer, permissionEndpoint, modulePath string, module modules.Module) (*http.Request, bool) {
+func authenticateHTTPRequest(w http.ResponseWriter, r *http.Request, authenticator *authn.Manager, authorizer modules.HTTPPermissionAuthorizer, permissionEndpoint, modulePath string, module modules.HTTPModule) (*http.Request, bool) {
 	if anonymous, ok := module.(modules.AnonymousHTTPModule); ok && anonymous.AllowAnonymousHTTP(r) {
 		return r, true
 	}

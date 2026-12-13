@@ -1,9 +1,12 @@
 package audit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -41,10 +44,10 @@ func New(store *db.Store, limits pagination.Limits, settings config.AuditConfig)
 
 // MFA continuation is a recorded login step with no success or failure yet.
 const (
-	successSQL = "status >= 200 AND status < 400"
-	challengeSQL = "kind = 'login' AND status = 403 AND error_code = 'AUTH_LOGIN_MFA_REQUIRED'"
-	failureSQL = "(status < 200 OR status >= 400) AND NOT (" + challengeSQL + ")"
-	outcomeSQL = "CASE WHEN " + challengeSQL + " THEN 'mfa_challenge' WHEN " + successSQL + " THEN 'success' ELSE 'failure' END"
+	successSQL   = "status >= 200 AND status < 400"
+	challengeSQL = "kind = 1 AND status = 403 AND error_code = 'AUTH_LOGIN_MFA_REQUIRED'"
+	failureSQL   = "(status < 200 OR status >= 400) AND NOT (" + challengeSQL + ")"
+	outcomeSQL   = "CASE WHEN " + challengeSQL + " THEN 'mfa_challenge' WHEN " + successSQL + " THEN 'success' ELSE 'failure' END"
 )
 
 type Event struct {
@@ -147,32 +150,25 @@ func (m *Module) insertEvent(ctx context.Context, event auditctx.Event, delivery
 		if event.Module == "auth" && event.ResourceType == "user" && event.UserID > 0 {
 			event.ResourceID = strconv.FormatInt(event.UserID, 10)
 		}
-		// Older producers may have queued a create without an explicit target ID.
-		if event.Operation == "create" && event.Status >= 200 && event.Status < 300 {
-			var body struct {
-				ID json.Number `json:"id"`
-			}
-			if json.Unmarshal(event.ResponseParams, &body) == nil {
-				if id, err := body.ID.Int64(); err == nil && id > 0 {
-					event.ResourceID = strconv.FormatInt(id, 10)
-				}
-			}
-		}
 	}
-	const columns = "occurred_at,kind,user_id,username,module,method,path,ip,user_agent,trace_id,error_code,status,duration_ms,operation,resource_type,resource_id,request_params,response_params,header,step_up_fingerprint,step_up_verified_at"
+	kindCode, ok := auditKindCode(event.Kind)
+	if !ok {
+		return ErrFilter
+	}
+	const columns = "created_at,kind,user_id,username,module,method,path,ip,user_agent,trace_id,error_code,status,duration_ms,operation,resource_type,resource_id,request_params,response_params,header,step_up_fingerprint,step_up_verified_at"
 	const values = "$1,$2,NULLIF($3,0),$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,NULLIF($21::bigint,0)"
 	query := "INSERT INTO t_audit_event (" + columns + ") VALUES (" + values + ")"
 	args := []any{
-		event.OccurredAt, event.Kind, event.UserID, clean(event.Username, 256), clean(event.Module, 64),
-		clean(event.Method, 16), clean(event.Path, 1024), clean(event.IP, 128), clean(event.UserAgent, 512),
-		clean(event.TraceID, 128), clean(event.ErrorCode, 128), event.Status, max(int64(0), event.DurationMS),
+		event.OccurredAt, kindCode, event.UserID, clean(event.Username, 256), clean(event.Module, 64),
+		auditMethodCode(event.Method), clean(event.Path, 1024), ipValue(event.IP), clean(event.UserAgent, 512),
+		clean(event.TraceID, 128), clean(event.ErrorCode, 128), event.Status, min(max(int64(0), event.DurationMS), math.MaxInt32),
 		clean(event.Operation, 32), clean(event.ResourceType, 64), clean(event.ResourceID, 1024),
 		jsonValue(event.RequestParams), jsonValue(event.ResponseParams), jsonValue(event.Header),
 		clean(event.StepUpFingerprint, 128), event.StepUpVerifiedAt,
 	}
 	if deliveryID != "" {
 		query = "INSERT INTO t_audit_event (" + columns + ",delivery_id) VALUES (" + values + ",$22)" +
-			" ON CONFLICT (delivery_id,kind) WHERE delivery_id IS NOT NULL DO NOTHING"
+			" ON CONFLICT (delivery_id,kind,created_at) WHERE delivery_id IS NOT NULL DO NOTHING"
 		args = append(args, deliveryID)
 	}
 	_, err := m.store.SQL(ctx).Exec(ctx, query, args...)
@@ -183,16 +179,27 @@ func normalize(f Filter, settings config.AuditConfig) (Filter, error) {
 	if f.Kind != "login" && f.Kind != "operation" {
 		return f, ErrFilter
 	}
-	// Apply the configured default window only when neither bound is supplied.
-	if f.From == nil && f.To == nil {
-		to := time.Now().UnixMilli()
-		from := to - settings.DefaultWindow.Milliseconds()
-		f.From, f.To = &from, &to
-	}
 	const maxTimestamp int64 = 253402300799999
 	if (f.From != nil && (*f.From < 0 || *f.From > maxTimestamp)) ||
-		(f.To != nil && (*f.To < 0 || *f.To > maxTimestamp)) ||
-		(f.From != nil && f.To != nil && (*f.To <= *f.From || *f.To-*f.From > settings.MaxWindow.Milliseconds())) {
+		(f.To != nil && (*f.To < 0 || *f.To > maxTimestamp)) {
+		return f, ErrFilter
+	}
+	// Apply the configured default window when neither bound is supplied, and bound
+	// single-sided filters to MaxWindow so queries cannot scan unbounded history.
+	maxWindowMs := settings.MaxWindow.Milliseconds()
+	switch {
+	case f.From == nil && f.To == nil:
+		to := time.Now().UnixMilli()
+		from := max(int64(0), to-settings.DefaultWindow.Milliseconds())
+		f.From, f.To = &from, &to
+	case f.From != nil && f.To == nil:
+		to := min(maxTimestamp, *f.From+maxWindowMs)
+		f.To = &to
+	case f.From == nil && f.To != nil:
+		from := max(int64(0), *f.To-maxWindowMs)
+		f.From = &from
+	}
+	if *f.To <= *f.From || *f.To-*f.From > maxWindowMs {
 		return f, ErrFilter
 	}
 	if f.UserID != nil && *f.UserID <= 0 {
@@ -208,8 +215,18 @@ func normalize(f Filter, settings config.AuditConfig) (Filter, error) {
 	default:
 		return f, ErrFilter
 	}
+	if strings.ContainsRune(f.Query, 0) || strings.ContainsRune(f.Module, 0) || strings.ContainsRune(f.Username, 0) || strings.ContainsRune(f.IP, 0) || strings.ContainsRune(f.Path, 0) || strings.ContainsRune(f.Timezone, 0) {
+		return f, ErrFilter
+	}
 	if len([]rune(f.Query)) > 256 || len(f.Module) > 64 || len([]rune(f.Username)) > 256 || len(f.IP) > 128 || len([]rune(f.Path)) > 1024 {
 		return f, ErrFilter
+	}
+	if f.IP != "" {
+		normalized, ok := normalizeIP(f.IP)
+		if !ok {
+			return f, ErrFilter
+		}
+		f.IP = normalized
 	}
 	if f.Sort != "" && f.Sort != "newest" && f.Sort != "oldest" && f.Sort != "failure" && f.Sort != "duration" {
 		return f, ErrFilter
@@ -229,29 +246,25 @@ func normalize(f Filter, settings config.AuditConfig) (Filter, error) {
 	return f, nil
 }
 
-// Older logout records (including queued deliveries) retain their original stored kind.
-func kindWhere(kind string) string {
-	const oldLogout = "kind='operation' AND module='auth' AND operation='logout'"
-	if kind == "login" {
-		return " WHERE (kind=$1 OR (" + oldLogout + "))"
-	}
-	return " WHERE kind=$1 AND NOT (" + oldLogout + ")"
+func kindWhere() string {
+	return " WHERE kind=$1"
 }
 
 func where(f Filter) (string, []any) {
-	args := []any{f.Kind}
-	s := kindWhere(f.Kind)
+	kindCode, _ := auditKindCode(f.Kind)
+	args := []any{kindCode}
+	s := kindWhere()
 	if f.From != nil {
 		args = append(args, *f.From)
-		s += fmt.Sprintf(" AND occurred_at >= $%d", len(args))
+		s += fmt.Sprintf(" AND created_at >= $%d", len(args))
 	}
 	if f.To != nil {
 		args = append(args, *f.To)
-		s += fmt.Sprintf(" AND occurred_at < $%d", len(args))
+		s += fmt.Sprintf(" AND created_at < $%d", len(args))
 	}
 	if f.Query != "" {
 		args = append(args, "%"+strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(f.Query)+"%")
-		s += fmt.Sprintf(" AND (username ILIKE $%[1]d OR ip ILIKE $%[1]d OR path ILIKE $%[1]d OR trace_id ILIKE $%[1]d)", len(args))
+		s += fmt.Sprintf(" AND (username ILIKE $%[1]d OR HOST(ip) ILIKE $%[1]d OR path ILIKE $%[1]d OR trace_id ILIKE $%[1]d)", len(args))
 	}
 	if f.Module != "" {
 		args = append(args, f.Module)
@@ -271,7 +284,12 @@ func where(f Filter) (string, []any) {
 	} {
 		if item.value != "" {
 			args = append(args, item.value)
-			s += fmt.Sprintf(" AND %s=$%d", item.field, len(args))
+			if item.field == "username" {
+				// Keep the partial index predicate explicit so generic prepared plans match idx_audit_event_username_time.
+				s += fmt.Sprintf(" AND username=$%d AND username <> ''", len(args))
+			} else {
+				s += fmt.Sprintf(" AND %s=$%d", item.field, len(args))
+			}
 		}
 	}
 	if f.UserID != nil {
@@ -280,7 +298,7 @@ func where(f Filter) (string, []any) {
 	}
 	if f.Weekday != nil {
 		args = append(args, f.Timezone, *f.Weekday, *f.Hour)
-		local := fmt.Sprintf("(to_timestamp(occurred_at / 1000.0) AT TIME ZONE $%d)", len(args)-2)
+		local := fmt.Sprintf("(to_timestamp(created_at / 1000.0) AT TIME ZONE $%d)", len(args)-2)
 		s += fmt.Sprintf(" AND EXTRACT(ISODOW FROM %s)::int-1=$%d AND EXTRACT(HOUR FROM %s)::int=$%d", local, len(args)-1, local, len(args))
 	}
 	return s, args
@@ -289,13 +307,13 @@ func where(f Filter) (string, []any) {
 func order(f Filter) string {
 	switch f.Sort {
 	case "oldest":
-		return " ORDER BY occurred_at ASC,id ASC"
+		return " ORDER BY created_at ASC,id ASC"
 	case "failure":
-		return " ORDER BY (" + failureSQL + ") DESC,occurred_at DESC,id DESC"
+		return " ORDER BY (" + failureSQL + ") DESC,created_at DESC,id DESC"
 	case "duration":
-		return " ORDER BY duration_ms DESC,occurred_at DESC,id DESC"
+		return " ORDER BY duration_ms DESC,created_at DESC,id DESC"
 	default:
-		return " ORDER BY occurred_at DESC,id DESC"
+		return " ORDER BY created_at DESC,id DESC"
 	}
 }
 
@@ -316,7 +334,11 @@ func (m *Module) List(ctx context.Context, f Filter) (*Page, error) {
 	if err := m.store.SQL(ctx).QueryRow(ctx, "SELECT COUNT(*) FROM t_audit_event"+clause, args...).Scan(&result.Total); err != nil {
 		return nil, err
 	}
-	args = append(args, s, int64(p-1)*int64(s))
+	offset := int64(p-1) * int64(s)
+	if offset >= result.Total {
+		return result, nil
+	}
+	args = append(args, s, offset)
 	items, err := report.ReadRecords(ctx, m.store.SQL(ctx), f.Fields, listProjection, " FROM t_audit_event"+clause+order(f)+fmt.Sprintf(" LIMIT $%d OFFSET $%d", len(args)-1, len(args)), args...)
 	if err != nil && items == nil && f.Fields == nil {
 		return nil, err
@@ -325,8 +347,14 @@ func (m *Module) List(ctx context.Context, f Filter) (*Page, error) {
 	return result, err
 }
 
-func (m *Module) Get(ctx context.Context, kind string, id int64) (*Event, error) {
-	return m.GetSelected(ctx, kind, id, nil)
+func (m *Module) ListSelf(ctx context.Context, userID int64, f Filter) (*Page, error) {
+	if userID <= 0 {
+		return nil, ErrFilter
+	}
+	uid := userID
+	f.UserID = &uid
+	f.Username = ""
+	return m.List(ctx, f)
 }
 
 func (m *Module) Options(ctx context.Context, f Filter) ([]string, error) {
@@ -380,9 +408,62 @@ func (m *Module) Export(ctx context.Context, f Filter) ([]Event, error) {
 	return items, rows.Err()
 }
 
-func jsonValue(value json.RawMessage) string {
-	if !json.Valid(value) {
-		return "null"
+func jsonValue(value json.RawMessage) any {
+	trimmed := bytes.TrimSpace(value)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || !json.Valid(trimmed) {
+		return nil
 	}
-	return string(value)
+	if !bytes.Contains(trimmed, []byte(`\u`)) {
+		return string(trimmed)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
+	decoder.UseNumber()
+	var parsed any
+	if err := decoder.Decode(&parsed); err != nil {
+		return nil
+	}
+	encoded, err := json.Marshal(stripJSONNulls(parsed))
+	if err != nil {
+		return nil
+	}
+	return string(encoded)
+}
+
+func stripJSONNulls(value any) any {
+	switch value := value.(type) {
+	case map[string]any:
+		result := make(map[string]any, len(value))
+		for key, item := range value {
+			result[strings.ReplaceAll(key, "\x00", "")] = stripJSONNulls(item)
+		}
+		return result
+	case []any:
+		result := make([]any, len(value))
+		for i, item := range value {
+			result[i] = stripJSONNulls(item)
+		}
+		return result
+	case string:
+		if !strings.ContainsRune(value, '\x00') {
+			return value
+		}
+		return strings.ReplaceAll(value, "\x00", "")
+	default:
+		return value
+	}
+}
+
+func normalizeIP(value string) (string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(value))
+	if err != nil {
+		return "", false
+	}
+	return addr.Unmap().WithZone("").String(), true
+}
+
+func ipValue(value string) any {
+	if ip, ok := normalizeIP(value); ok {
+		return ip
+	}
+	return nil
 }

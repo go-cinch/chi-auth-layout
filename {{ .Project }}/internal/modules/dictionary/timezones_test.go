@@ -5,12 +5,11 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestCatalog(t *testing.T) {
+	t.Parallel()
 	baseline := seedTimezones(t)
 	if len(baseline.Items) != 36 || baseline.Items[0].Value != "Asia/Shanghai" {
 		t.Fatal(baseline)
@@ -59,47 +58,62 @@ func TestCatalog(t *testing.T) {
 
 func seedTimezones(t *testing.T) TimezoneCatalog {
 	t.Helper()
-	value, err := ParseTimezoneCatalog(dictionarySeed(t, "timezones"))
+	value, err := ParseTimezoneCatalog(dictionarySeed(t, TimezoneDictionaryKey))
 	if err != nil {
 		t.Fatal(err)
 	}
 	return value
 }
+
 func TestTimezoneOptions(t *testing.T) {
-	m, _, mock := newTestModule(t)
+	t.Parallel()
+	m, _, store := newTestModule(t)
+	ctx := t.Context()
+
+	// Seeded catalog is readable directly from migrated PostgreSQL.
+	result, err := m.TimezoneOptions(ctx)
+	if err != nil || len(result.Items) != 36 || result.Items[0].Value != "Asia/Shanghai" {
+		t.Fatalf("seeded timezones: %+v %v", result, err)
+	}
+
+	// Disabling an entry filters it out.
 	value := seedTimezones(t)
 	value.Items[1].Enabled = false
 	raw, _ := json.Marshal(value)
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(TimezoneDictionaryKey).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(raw, true))
-	result, err := m.TimezoneOptions(t.Context())
+	dbtest.Exec(t, store, `UPDATE t_dictionary SET value = $1::jsonb WHERE dictionary_key = $2`, string(raw), TimezoneDictionaryKey)
+	result, err = m.TimezoneOptions(ctx)
 	if err != nil || len(result.Items) != 35 || result.Items[0].Value != "Asia/Shanghai" {
-		t.Fatal(result, err)
-	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
-	result, err = m.TimezoneOptions(t.Context())
-	if !errors.Is(err, ErrRequiredMissing) {
-		t.Fatal(result, err)
-	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(TimezoneDictionaryKey).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, false))
-	if _, err := m.TimezoneOptions(t.Context()); !errors.Is(err, ErrRequiredDisabled) {
-		t.Fatal(err)
+		t.Fatalf("filtered timezones: %+v %v", result, err)
 	}
 
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.TimezoneOptions(t.Context()); err == nil {
-		t.Fatal("database error suppressed")
+	// Disabled dictionary returns ErrRequiredDisabled.
+	dbtest.Exec(t, store, `UPDATE t_dictionary SET enabled = FALSE WHERE dictionary_key = $1`, TimezoneDictionaryKey)
+	if _, err := m.TimezoneOptions(ctx); !errors.Is(err, ErrRequiredDisabled) {
+		t.Fatalf("disabled timezone dictionary: %v", err)
 	}
-	mock.ExpectQuery("SELECT value, enabled FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"value", "enabled"}).AddRow(`{}`, true))
-	if _, err := m.TimezoneOptions(t.Context()); err == nil {
+
+	// Invalid catalog payload returns a parse error.
+	dbtest.Exec(t, store, `UPDATE t_dictionary SET enabled = TRUE, value = '{}'::jsonb WHERE dictionary_key = $1`, TimezoneDictionaryKey)
+	if _, err := m.TimezoneOptions(ctx); err == nil {
 		t.Fatal("invalid catalog accepted")
 	}
+
+	// Missing dictionary returns ErrRequiredMissing.
+	dbtest.Exec(t, store, `DELETE FROM t_dictionary WHERE dictionary_key = $1`, TimezoneDictionaryKey)
+	if _, err := m.TimezoneOptions(ctx); !errors.Is(err, ErrRequiredMissing) {
+		t.Fatalf("missing timezone dictionary: %v", err)
+	}
+
+	// Database error propagates.
+	rawModule, _, _ := newTestModuleWithStore(t, dbtest.OpenRaw(t))
+	if _, err := rawModule.TimezoneOptions(ctx); err == nil {
+		t.Fatal("database error suppressed")
+	}
+
 	if err := m.prepareValue(&Dictionary{Key: TimezoneDictionaryKey, Value: raw}); err != nil {
 		t.Fatal(err)
 	}
-	if err := m.prepareValue(&Dictionary{Key: TimezoneDictionaryKey, Value: json.RawMessage(`{}`)}); err != ErrInvalid {
-		t.Fatal(err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
+	if err := m.prepareValue(&Dictionary{Key: TimezoneDictionaryKey, Value: json.RawMessage(`{}`)}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
 }

@@ -12,7 +12,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/server"
 )
 
-const sentEmailQueueCapacity = 25
+const sentEmailQueueCapacity = 100
 
 type sentEmail struct {
 	Queue          string `json:"queue"`
@@ -20,6 +20,7 @@ type sentEmail struct {
 	Recipient      string `json:"recipient"`
 	Purpose        string `json:"purpose,omitempty"`
 	Code           string `json:"code,omitempty"`
+	ActionURL      string `json:"action_url,omitempty"`
 	SentAt         int64  `json:"sent_at"`
 	SubjectSHA256  string `json:"subject_sha256,omitempty"`
 	TextSHA256     string `json:"text_sha256,omitempty"`

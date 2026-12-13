@@ -5,25 +5,21 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
 
 func TestSelfLanguagePreference(t *testing.T) {
-	m, manager, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
 	ctx := authenticatedContext(t, manager, m.sessions)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET metadata='{"email_binding_skipped":true}'::jsonb WHERE user_id=3`)
 	for _, language := range []string{"zh-CN", "en-US"} {
-		mock.ExpectExec("UPDATE t_user.*SET metadata = jsonb_set.*credential_version = ").WithArgs(anySQLArgs{}).
-			WithArgs(language, pgxmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).
-			WillReturnResult(pgxmock.NewResult("EXEC", 1))
 		response := emailHTTP(t, m, ctx, "PATCH", "/info", map[string]any{"metadata": map[string]string{"language": language}})
 		if response.Code != 200 {
 			t.Fatal(response.Code, response.Body.String())
 		}
-		mock.ExpectQuery("SELECT u.id, COALESCE").WithArgs(int64(3), "EXP78RGH").
-			WillReturnRows(pgxmock.NewRows([]string{"id", "language", "timezone", "email", "verification", "password"}).AddRow(3, language, "", true, false, true))
 		info, err := m.InfoSelected(ctx, "admin", []string{"metadata"})
 		if err != nil || info.Metadata.Language != language || !info.Metadata.EmailBindingSkipped {
 			t.Fatal(info, err)
@@ -43,25 +39,19 @@ func TestSelfLanguagePreference(t *testing.T) {
 	if response := emailHTTP(t, m, t.Context(), "PATCH", "/info", map[string]any{"metadata": map[string]string{"language": "en-US"}}); response.Code != 401 {
 		t.Fatal(response.Code)
 	}
-	mock.ExpectExec("UPDATE t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	if err := m.UpdateLanguage(ctx, "en-US"); err != ErrUnauthorized {
-		t.Fatal(err)
-	}
-	mock.ExpectExec("UPDATE t_user").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if err := m.UpdateLanguage(ctx, "en-US"); err == nil {
-		t.Fatal("database failure ignored")
-	}
 	identity, _ := authn.FromContext(ctx)
 	identity.PasswordResetRequired = true
 	if err := m.UpdateLanguage(verificationContextWithIdentity(t, ctx, identity), "en-US"); err != authn.ErrPasswordResetRequired {
 		t.Fatal(err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
+	dbtest.Exec(t, store, `UPDATE t_user_security SET credential_version=2 WHERE user_id=3`)
+	if err := m.UpdateLanguage(ctx, "en-US"); err != ErrUnauthorized {
 		t.Fatal(err)
 	}
 }
 
 func TestPublicOptionsUseConfiguredLanguages(t *testing.T) {
+	t.Parallel()
 	m, _, _ := newAuthTestModule(t)
 	localizer := m.catalogSource.(*localization.Module)
 	catalog := localizer.Current()
@@ -90,18 +80,17 @@ func TestPublicOptionsUseConfiguredLanguages(t *testing.T) {
 }
 
 func TestSelfTimezonePreference(t *testing.T) {
-	m, manager, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
 	ctx := authenticatedContext(t, manager, m.sessions)
+	if err := m.UpdateLanguage(ctx, "zh-CN"); err != nil {
+		t.Fatal(err)
+	}
 	for _, timezone := range []string{"UTC", "Asia/Tokyo", "America/New_York", "Europe/London"} {
-		mock.ExpectExec("UPDATE t_user.*SET metadata = jsonb_set.*timezone.*credential_version = ").WithArgs(anySQLArgs{}).
-			WithArgs(timezone, pgxmock.AnyArg(), int64(3), "EXP78RGH", int64(1), userStatusActive).
-			WillReturnResult(pgxmock.NewResult("EXEC", 1))
 		response := emailHTTP(t, m, ctx, "PATCH", "/info", map[string]any{"metadata": map[string]string{"timezone": timezone}})
 		if response.Code != 200 {
 			t.Fatal(response.Code, response.Body.String())
 		}
-		mock.ExpectQuery("SELECT u.id, COALESCE").WithArgs(int64(3), "EXP78RGH").
-			WillReturnRows(pgxmock.NewRows([]string{"id", "language", "timezone", "email", "verification", "password"}).AddRow(3, "zh-CN", timezone, true, false, true))
 		info, err := m.InfoSelected(ctx, "admin", []string{"metadata"})
 		if err != nil || info.Metadata.Timezone != timezone || info.Metadata.Language != "zh-CN" {
 			t.Fatal(info, err)
@@ -117,9 +106,6 @@ func TestSelfTimezonePreference(t *testing.T) {
 			t.Fatal(metadata, response.Code, response.Body.String())
 		}
 	}
-	if _, ok := authn.FromContext(t.Context()); ok {
-		t.Fatal("unexpected test identity")
-	}
 	if err := m.UpdateTimezone(t.Context(), "UTC"); err != ErrUnauthorized {
 		t.Fatal(err)
 	}
@@ -128,36 +114,43 @@ func TestSelfTimezonePreference(t *testing.T) {
 	if err := m.UpdateTimezone(verificationContextWithIdentity(t, ctx, identity), "UTC"); err != authn.ErrPasswordResetRequired {
 		t.Fatal(err)
 	}
-	mock.ExpectExec("UPDATE t_user").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
+	dbtest.Exec(t, store, `UPDATE t_user_security SET credential_version=2 WHERE user_id=3`)
 	if err := m.UpdateTimezone(ctx, "UTC"); err != ErrUnauthorized {
 		t.Fatal(err)
-	}
-	mock.ExpectExec("UPDATE t_user").WithArgs(anySQLArgs{}).WillReturnError(pgconn.ErrConnClosed)
-	if err := m.UpdateTimezone(ctx, "UTC"); err == nil {
-		t.Fatal("database failure ignored")
 	}
 }
 
 func TestProfileActionsFollowScopedTransportGrants(t *testing.T) {
-	m, manager, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
+	localizer := m.catalogSource.(*localization.Module)
+	installAuthCatalog(t, localizer)
 	ctx := authenticatedContext(t, manager, m.sessions)
-	for _, granted := range []bool{false, true} {
-		rows := permissionRows()
-		if granted {
-			config := permissionConfig(m.catalogSource.(*localization.Module), "POST", "/totp/test")
-			rows.AddRow("admin:read:system:user", config)
-		}
-		mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(rows)
-		p, err := m.userInfoPermission(ctx, 3, "admin")
-		if err != nil {
-			t.Fatal(err)
-		}
-		var want []string
-		if granted {
-			want = []string{"test_totp"}
-		}
-		if !slices.Equal(p.ProfileActions, want) {
-			t.Fatalf("granted=%v: got %v, want %v", granted, p.ProfileActions, want)
-		}
+	cases := []struct {
+		name   string
+		method string
+		path   string
+		want   []string
+	}{
+		{name: "none"},
+		{name: "test totp", method: "POST", path: "/totp/test", want: []string{"test_totp"}},
+		{name: "self login audit", method: "GET", path: "/audit/self/login", want: []string{"self_login_audit"}},
+		{name: "self operation audit", method: "GET", path: "/audit/self/operation", want: []string{"self_operation_audit"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clearUserPermissions(t, store, 3)
+			if tc.path != "" {
+				cfg := permissionConfig(localizer, tc.method, tc.path)
+				grantCustomAction(t, store, 3, "TSTPROF2", "admin:read:system:user", cfg)
+			}
+			p, err := m.userInfoPermission(ctx, 3, "admin")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(p.ProfileActions, tc.want) {
+				t.Fatalf("got %v, want %v", p.ProfileActions, tc.want)
+			}
+		})
 	}
 }

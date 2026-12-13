@@ -2,12 +2,13 @@ package action
 
 import (
 	"context"
+	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
-var listFields = []string{"id", "created_at", "updated_at", "code", "name", "group", "word", "resource", "menu", "button", "scope", "config"}
+var listFields = []string{"id", "created_at", "updated_at", "code", "name", "group", "word", "scope", "config", "manageable"}
 
 func listProjection(value *Action, fields report.Fields) report.Projection {
 	value.selectedFields = fields
@@ -18,18 +19,16 @@ func listProjection(value *Action, fields report.Fields) report.Projection {
 	p.Add("code", "code", &value.Code)
 	p.Add("group", "action_group", &value.Group)
 	p.Add("word", "word", &value.Word)
-	needsMappings := fields.Has("config") || fields.Has("resource") || fields.Has("menu") || fields.Has("button")
-	if fields.Has("name") || needsMappings {
+	if fields.Has("name") || fields.Has("config") {
 		if !fields.Has("word") {
 			p.Require("word", &value.Word)
 		}
-		if needsMappings {
-			p.Require("config", &value.Config)
-		} else {
-			p.Require("config - 'ui' - 'endpoints'", &value.Config)
-		}
+		p.Require("config", &value.Config)
 	}
 	p.Add("scope", "scope", &value.Scope)
+	if !fields.Has("id") && fields.Has("manageable") {
+		p.Require("id", &value.ID)
+	}
 	return p
 }
 
@@ -61,7 +60,7 @@ func (m *Module) LookupSummaries(ctx context.Context, executor db.SQLExecutor, c
 	if len(codes) == 0 {
 		return result, nil
 	}
-	rows, err := executor.Query(ctx, "SELECT code, word, action_group, config - 'ui' - 'endpoints' FROM t_action WHERE code = ANY($1)", codes)
+	rows, err := executor.Query(ctx, "SELECT code, word, action_group, config FROM t_action WHERE code = ANY($1)", codes)
 	if err != nil {
 		return nil, err
 	}
@@ -89,4 +88,31 @@ func OrderedSummaries(codes []string, byCode map[string]Summary) []Summary {
 		}
 	}
 	return result
+}
+
+func (m *Module) enrichManageable(ctx context.Context, items []*Action) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]int64, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	allowed, err := authn.ManageableActions(ctx, m.administration, ids)
+	if err != nil || allowed == nil {
+		return err
+	}
+	for _, item := range items {
+		v := allowed[item.ID]
+		item.Manageable = &v
+	}
+	return nil
+}
+
+func (m *Module) enrichManageableSlice(ctx context.Context, items []Action) error {
+	ptrs := make([]*Action, len(items))
+	for i := range items {
+		ptrs[i] = &items[i]
+	}
+	return m.enrichManageable(ctx, ptrs)
 }

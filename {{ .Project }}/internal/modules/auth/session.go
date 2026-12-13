@@ -221,11 +221,6 @@ func (s *Sessions) withinRetry(record refreshSession, at int64) bool {
 	return record.RotatedAt > 0 && at < record.RotatedAt+s.retryWindow.Milliseconds()
 }
 
-func (s *Sessions) ValidateSession(ctx context.Context, sessionID string) error {
-	_, err := s.read(ctx, sessionID)
-	return err
-}
-
 func (s *Sessions) ValidateIdentity(ctx context.Context, identity authn.Identity) error {
 	_, err := s.authenticatedSession(ctx, identity)
 	if errors.Is(err, ErrSessionNotFound) {
@@ -254,19 +249,6 @@ func (s *Sessions) Revoke(ctx context.Context, sessionID string) error {
 		return fmt.Errorf("revoke authentication session: %w", err)
 	}
 	return nil
-}
-
-func (s *Sessions) RevokeRefresh(ctx context.Context, token string) error {
-	sessionID, _, err := s.parseRefresh(token)
-	if errors.Is(err, ErrSessionNotFound) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	// Any authenticated generation can revoke the family, including a token
-	// used before rotation. Delete is a single retryable operation.
-	return s.Revoke(ctx, sessionID)
 }
 
 func (s *Sessions) read(ctx context.Context, sessionID string) (refreshSession, error) {

@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/pashagolub/pgxmock/v5"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 )
@@ -18,45 +17,57 @@ type queuedTestSender struct{ testEmailSender }
 
 func (s *queuedTestSender) TestReady() bool { return s.Ready() }
 
-type signedTestArgs struct{ e *EmailCodes }
-
-func (a signedTestArgs) Match(value any) bool {
-	raw, ok := value.(string)
-	if !ok {
-		return false
-	}
-	var args testEmailDelivery
-	return json.Unmarshal([]byte(raw), &args) == nil && hmac.Equal(args.Signature, a.e.testDeliveryMAC(42, args.Payload)) && args.Payload.Recipient == "owner@example.test" && args.Payload.HTML == "<p>actual</p>"
-}
-
 func TestTestEmailEnqueuesBeforeSMTP(t *testing.T) {
-	e, mock, _ := newEmailCodeTest(t)
+	t.Parallel()
+	e, _, _ := newEmailCodeTest(t)
 	sender := &queuedTestSender{}
 	e.sender = sender
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT nextval").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(42))
-	mock.ExpectExec("INSERT INTO river_job").WithArgs(int64(42), signedTestArgs{e}, e.config.SendLimit).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectCommit()
+	var gotArgs testEmailDelivery
+	var gotOpts *river.InsertOpts
+	e.enqueueJob = func(_ context.Context, args river.JobArgs, opts *river.InsertOpts) error {
+		delivery, ok := args.(testEmailDelivery)
+		if !ok {
+			t.Fatalf("unexpected job args type %T", args)
+		}
+		gotArgs, gotOpts = delivery, opts
+		return nil
+	}
 	if err := e.EnqueueHTML(t.Context(), "owner@example.test", "subject", "actual", "<p>actual</p>"); err != nil {
 		t.Fatal(err)
 	}
 	if sender.body != "" {
 		t.Fatal("SMTP ran in request")
 	}
+	if gotArgs.Payload.DeliveryID == "" || !hmac.Equal(gotArgs.Signature, e.testDeliveryMAC(gotArgs.Payload)) ||
+		gotArgs.Payload.Recipient != "owner@example.test" || gotArgs.Payload.HTML != "<p>actual</p>" ||
+		gotOpts == nil || gotOpts.Queue != "mail_template_test" || gotOpts.MaxAttempts != e.config.SendLimit {
+		t.Fatalf("enqueued args=%+v opts=%+v", gotArgs, gotOpts)
+	}
+	enqueueErr := errors.New("river unavailable")
+	e.enqueueJob = func(context.Context, river.JobArgs, *river.InsertOpts) error { return enqueueErr }
+	if err := e.EnqueueHTML(t.Context(), "owner@example.test", "subject", "actual", "<p>actual</p>"); !errors.Is(err, enqueueErr) {
+		t.Fatalf("EnqueueHTML() error = %v, want %v", err, enqueueErr)
+	}
 }
 
 func TestTestEmailRejectsTampering(t *testing.T) {
+	t.Parallel()
 	e, _, _ := newEmailCodeTest(t)
 	sender := &queuedTestSender{}
 	e.sender = sender
 	e.sentQueue = newSentEmailQueue("test-token")
-	original := testEmailPayload{"owner@example.test", "subject", "plain", "<p>actual</p>", time.Now().Add(time.Minute).UnixMilli(), false}
-	for _, field := range []string{"recipient", "subject", "plain", "html", "expiry", "signature", "job_id", "valid", "smtp_failure"} {
+	original := testEmailPayload{"delivery-42", "owner@example.test", "subject", "plain", "<p>actual</p>", time.Now().Add(time.Minute).UnixMilli(), false}
+	for _, field := range []string{"delivery_id", "empty_delivery_id", "recipient", "subject", "plain", "html", "expiry", "signature", "valid", "smtp_failure"} {
 		t.Run(field, func(t *testing.T) {
 			sender.body = ""
 			sender.err = nil
-			job := &river.Job[testEmailDelivery]{JobRow: &rivertype.JobRow{ID: 42, Queue: "mail_template_test"}, Args: testEmailDelivery{Payload: original, Signature: e.testDeliveryMAC(42, original)}}
+			job := &river.Job[testEmailDelivery]{JobRow: &rivertype.JobRow{ID: 42, Queue: "mail_template_test"}, Args: testEmailDelivery{Payload: original, Signature: e.testDeliveryMAC(original)}}
 			switch field {
+			case "delivery_id":
+				job.Args.Payload.DeliveryID = "delivery-43"
+			case "empty_delivery_id":
+				job.Args.Payload.DeliveryID = ""
+				job.Args.Signature = e.testDeliveryMAC(job.Args.Payload)
 			case "recipient":
 				job.Args.Payload.Recipient = "attacker@example.test"
 			case "subject":
@@ -69,8 +80,6 @@ func TestTestEmailRejectsTampering(t *testing.T) {
 				job.Args.Payload.Expires++
 			case "signature":
 				job.Args.Signature = nil
-			case "job_id":
-				job.ID++
 			case "smtp_failure":
 				sender.err = errors.New("secret recipient")
 			}
@@ -99,6 +108,7 @@ func TestTestEmailRejectsTampering(t *testing.T) {
 }
 
 func TestTestEmailMalformedArgumentsAreCancelled(t *testing.T) {
+	t.Parallel()
 	e, _, _ := newEmailCodeTest(t)
 	sender := &queuedTestSender{}
 	e.sender = sender
@@ -114,6 +124,7 @@ func TestTestEmailMalformedArgumentsAreCancelled(t *testing.T) {
 }
 
 func TestSimulatedTemplateReceiptsNeverUseSMTP(t *testing.T) {
+	t.Parallel()
 	e, _, _ := newEmailCodeTest(t)
 	sender := &queuedTestSender{}
 	e.sender = sender
@@ -126,8 +137,8 @@ func TestSimulatedTemplateReceiptsNeverUseSMTP(t *testing.T) {
 	if !e.TestReady() {
 		t.Fatal("enabled capture should accept a test template")
 	}
-	payload := testEmailPayload{Recipient: "fixture@example.test", Subject: "Test", Plain: "Hello", HTML: "<p>Hello</p>", Expires: time.Now().Add(time.Minute).UnixMilli(), Simulated: true}
-	job := &river.Job[testEmailDelivery]{JobRow: &rivertype.JobRow{ID: 57, Queue: "mail_template_test"}, Args: testEmailDelivery{Payload: payload, Signature: e.testDeliveryMAC(57, payload)}}
+	payload := testEmailPayload{DeliveryID: "delivery-57", Recipient: "fixture@example.test", Subject: "Test", Plain: "Hello", HTML: "<p>Hello</p>", Expires: time.Now().Add(time.Minute).UnixMilli(), Simulated: true}
+	job := &river.Job[testEmailDelivery]{JobRow: &rivertype.JobRow{ID: 57, Queue: "mail_template_test"}, Args: testEmailDelivery{Payload: payload, Signature: e.testDeliveryMAC(payload)}}
 	e.config.Debug = false
 	if err := e.sendTestEmail(t.Context(), job); err != nil {
 		t.Fatal(err)

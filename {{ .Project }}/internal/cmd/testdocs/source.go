@@ -31,10 +31,8 @@ type closureInfo struct {
 }
 
 type sourcePackage struct {
-	dir          string
 	absDir       string
 	relSlash     string
-	name         string
 	fset         *token.FileSet
 	fileImports  map[*ast.File]map[string]string
 	dependencies map[string]*sourcePackage
@@ -118,10 +116,8 @@ func loadSourceIndex(root string) *sourceIndex {
 		}
 		for _, astPkg := range parsed {
 			sp := &sourcePackage{
-				dir:          path,
 				absDir:       filepath.Clean(absDir),
 				relSlash:     relSlash,
-				name:         astPkg.Name,
 				fset:         fset,
 				fileImports:  make(map[*ast.File]map[string]string),
 				dependencies: make(map[string]*sourcePackage),

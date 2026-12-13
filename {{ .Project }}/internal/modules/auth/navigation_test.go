@@ -7,6 +7,7 @@ import (
 )
 
 func TestPermissionNavigation(t *testing.T) {
+	t.Parallel()
 	no := false
 	page := func(parent, menu, path string, order int) localization.Resource {
 		return localization.Resource{Kind: "resource", Parent: parent, Sort: order, Entries: map[string]localization.ResourceEntry{menu: {Path: path}}}
@@ -54,6 +55,7 @@ func TestPermissionNavigation(t *testing.T) {
 }
 
 func TestNavigationVisibilityUsesExplicitFlag(t *testing.T) {
+	t.Parallel()
 	no := false
 	catalog := localization.ResourceCatalog{Resources: map[string]localization.Resource{
 		"admin:renamed":         {Kind: "directory", FrontendVisible: &no},
@@ -78,6 +80,7 @@ func permissionNavigation(catalog localization.ResourceCatalog, scope string, me
 }
 
 func TestSharedPageKeepsVisibleEntryAndGrantedButtons(t *testing.T) {
+	t.Parallel()
 	hidden := false
 	catalog := localization.ResourceCatalog{Resources: map[string]localization.Resource{
 		"admin:hidden":      {Kind: "directory", FrontendVisible: &hidden},
@@ -98,5 +101,29 @@ func TestSharedPageKeepsVisibleEntryAndGrantedButtons(t *testing.T) {
 	}
 	if len(p.Navigation) != 1 || len(p.Navigation[0].Children) != 1 || p.Navigation[0].Children[0].MenuKey != "role" {
 		t.Fatalf("unexpected navigation: %+v", p.Navigation)
+	}
+}
+
+func TestNestedAndLeafFrontendVisibility(t *testing.T) {
+	t.Parallel()
+	hidden := false
+	catalog := localization.ResourceCatalog{Resources: map[string]localization.Resource{
+		"admin:system":             {Kind: "directory", Sort: 1},
+		"admin:system:user":        {Kind: "resource", Parent: "admin:system", Sort: 1, Entries: map[string]localization.ResourceEntry{"admin:menu:system:user": {Path: "/system/user"}}},
+		"admin:system:role":        {Kind: "resource", Parent: "admin:system", Sort: 2, FrontendVisible: &hidden, Entries: map[string]localization.ResourceEntry{"admin:menu:system:role": {Path: "/system/role"}}},
+		"admin:system:sub":         {Kind: "directory", Parent: "admin:system", Sort: 3, FrontendVisible: &hidden},
+		"admin:system:sub:setting": {Kind: "resource", Parent: "admin:system:sub", Sort: 1, Entries: map[string]localization.ResourceEntry{"admin:menu:system:setting": {Path: "/system/setting"}}},
+	}}
+	p := Permission{Menus: []PermissionMenu{
+		{MenuKey: "admin:menu:system:user", MenuPath: "/system/user"},
+		{MenuKey: "admin:menu:system:role", MenuPath: "/system/role"},
+		{MenuKey: "admin:menu:system:setting", MenuPath: "/system/setting"},
+	}}
+	p.projectNavigation(catalog, "admin")
+	if len(p.Menus) != 3 {
+		t.Fatalf("hiding menus must not remove route permissions: %+v", p.Menus)
+	}
+	if len(p.Navigation) != 1 || len(p.Navigation[0].Children) != 1 || p.Navigation[0].Children[0].ResourceKey != "admin:system:user" {
+		t.Fatalf("expected only visible leaf resource in navigation, got %+v", p.Navigation)
 	}
 }

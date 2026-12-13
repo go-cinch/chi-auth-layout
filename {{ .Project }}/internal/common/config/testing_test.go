@@ -35,4 +35,13 @@ func TestValidateTesting(t *testing.T) {
 	if err := cfg.ValidateTesting(); err != nil {
 		t.Fatalf("disabled switches rejected: %v", err)
 	}
+	cfg.Email.Enabled = true
+	cfg.Email.SkipDelivery = true
+	if err := cfg.ValidateTesting(); err == nil || !strings.Contains(err.Error(), "email.skipDelivery") {
+		t.Fatalf("prod accepted email.skipDelivery: %v", err)
+	}
+	cfg.Server.Env = "dev"
+	if err := cfg.ValidateTesting(); err != nil {
+		t.Fatalf("dev rejected email.skipDelivery: %v", err)
+	}
 }

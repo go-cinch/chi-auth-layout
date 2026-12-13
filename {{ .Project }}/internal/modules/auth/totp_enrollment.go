@@ -9,15 +9,9 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
-
-type TOTPStatus struct {
-	PasswordRequired   bool `json:"password_required"`
-	Enabled            bool `json:"enabled"`
-	EnrollmentRequired bool `json:"enrollment_required"`
-}
 
 type TOTPSetup struct {
 	Secret    string `json:"secret"`
@@ -66,7 +60,7 @@ func (m *Module) totpEnrollmentPolicy(ctx context.Context, identity authn.Identi
 		return true, false, nil
 	}
 	var skipped, everBound bool
-	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT metadata @> '{"totp_enrollment_skipped":true}'::jsonb, totp_ever_bound FROM t_user WHERE id=$1 AND code=$2 AND credential_version=$3`, identity.UserID, identity.Code, identity.CredentialVersion).Scan(&skipped, &everBound)
+	err = m.store.SQL(ctx).QueryRow(ctx, `SELECT COALESCE(s.metadata @> '{"totp_enrollment_skipped":true}'::jsonb, FALSE), s.totp_ever_bound FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id=$1 AND u.code=$2 AND s.credential_version=$3`, identity.UserID, identity.Code, identity.CredentialVersion).Scan(&skipped, &everBound)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, ErrUnauthorized
 	}
@@ -74,29 +68,6 @@ func (m *Module) totpEnrollmentPolicy(ctx context.Context, identity authn.Identi
 		return false, false, err
 	}
 	return !skipped || everBound, !everBound, nil
-}
-
-func (m *Module) TOTPStatus(ctx context.Context) (*TOTPStatus, error) {
-	identity, ok := authn.FromContext(ctx)
-	if !ok {
-		return nil, ErrUnauthorized
-	}
-	if m.verification == nil {
-		return nil, ErrVerificationUnavailable
-	}
-	if !m.totpEnabled() {
-		return &TOTPStatus{}, nil
-	}
-	enabled, err := m.verification.hasTOTP(ctx, identity.UserID)
-	if err != nil {
-		return nil, err
-	}
-	canEnroll, err := m.canEnrollWithoutPassword(ctx, identity)
-	if err != nil {
-		return nil, err
-	}
-	result := &TOTPStatus{Enabled: enabled, EnrollmentRequired: !enabled, PasswordRequired: !canEnroll}
-	return result, nil
 }
 
 // grantTOTPEnrollment is issued after password verification only when enrollment
@@ -140,7 +111,7 @@ func (m *Module) BeginTOTPEnrollment(ctx context.Context, password string) (*TOT
 		return nil, err
 	}
 	var hash string
-	if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT password FROM t_user WHERE id = $1 AND credential_version = $2`, identity.UserID, identity.CredentialVersion).Scan(&hash); err != nil {
+	if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT password_hash FROM t_user_security WHERE user_id = $1 AND credential_version = $2`, identity.UserID, identity.CredentialVersion).Scan(&hash); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrUnauthorized
 		}
@@ -220,7 +191,7 @@ func (m *Module) ConfirmTOTPEnrollment(ctx context.Context, code string) (*TOTPE
 	}
 	var result *LoginResult
 	var newSessionID string
-	err = m.store.Tx(ctx, func(txCtx context.Context) error {
+	err = m.store.MutationTx(ctx, func(txCtx context.Context) error {
 		if err := m.verification.lockIdentity(txCtx, identity); err != nil {
 			return err
 		}
@@ -231,7 +202,6 @@ func (m *Module) ConfirmTOTPEnrollment(ctx context.Context, code string) (*TOTPE
 		if enabled {
 			return ErrTOTPAlreadyBound
 		}
-		now := time.Now().UnixMilli()
 		if _, err := m.store.SQL(txCtx).Exec(txCtx, `INSERT INTO t_user_totp (user_id, secret_ciphertext, last_used_step, period_seconds) VALUES ($1, $2, $3, $4)`, identity.UserID, ciphertext, step, pending.PeriodSeconds); err != nil {
 			return err
 		}
@@ -246,7 +216,7 @@ func (m *Module) ConfirmTOTPEnrollment(ctx context.Context, code string) (*TOTPE
 		if err := m.enrollmentNotice(txCtx, identity.UserID); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, totp_ever_bound = TRUE, updated_at = $1 WHERE id = $2`, now, identity.UserID); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user_security SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, totp_ever_bound = TRUE, metadata = NULLIF(COALESCE(metadata, '{}'::jsonb) - 'totp_enrollment_skipped', '{}'::jsonb), updated_at = `+db.NowMSExpr+` WHERE user_id = $1`, identity.UserID); err != nil {
 			return err
 		}
 		identity.CredentialVersion++
@@ -277,13 +247,22 @@ func (m *Module) ResetUserTOTP(ctx context.Context, userID int64) error {
 	return m.store.MutationTx(ctx, func(txCtx context.Context) error {
 		path := m.httpPath + "/totp/reset/" + strconv.FormatInt(userID, 10)
 		if err := m.RequirePermissionEndpoint(txCtx, http.MethodPost, path); err != nil {
-			if errors.Is(err, authn.ErrPermissionGrantRequired) {
-				return apperror.Forbidden
-			}
 			return err
 		}
+		if err := m.RequireUserAllowed(txCtx, userID); err != nil {
+			return err
+		}
+		// Lock t_user before t_user_security to match all other account mutations and
+		// prevent deadlocks when MutationTx appends t_sensitive_operation for self-resets.
 		var id int64
-		err := m.store.SQL(txCtx).QueryRow(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, updated_at = $1 WHERE id = $2 RETURNING id`, time.Now().UnixMilli(), userID).Scan(&id)
+		err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT id FROM t_user WHERE id = $1 FOR NO KEY UPDATE`, userID).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrTOTPUserNotFound
+		}
+		if err != nil {
+			return err
+		}
+		err = m.store.SQL(txCtx).QueryRow(txCtx, `UPDATE t_user_security SET credential_version = credential_version + 1, totp_recovery_pending = FALSE, updated_at = `+db.NowMSExpr+` WHERE user_id = $1 RETURNING user_id`, userID).Scan(&id)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrTOTPUserNotFound
 		}

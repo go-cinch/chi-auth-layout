@@ -56,14 +56,8 @@ func (p *Permission) projectNavigation(catalog localization.ResourceCatalog, sco
 		result := []PermissionNavigation{}
 		for _, key := range children[parent] {
 			resource := catalog.Resources[key]
-			if parent == "" {
-				visible := true
-				if resource.FrontendVisible != nil {
-					visible = *resource.FrontendVisible
-				}
-				if !visible {
-					continue
-				}
+			if resource.FrontendVisible != nil && !*resource.FrontendVisible {
+				continue
 			}
 			if resource.Kind == "directory" {
 				nested := visit(key)

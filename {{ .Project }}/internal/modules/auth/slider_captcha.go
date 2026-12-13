@@ -56,6 +56,7 @@ type sliderCaptchaRecord struct {
 	Kind          string `json:"kind"`
 	Purpose       string `json:"purpose"`
 	SubjectDigest string `json:"subject_digest"`
+	IssuedAt      int64  `json:"issued_at,omitempty"`
 	E2EOnly       bool   `json:"e2e_only,omitempty"`
 }
 
@@ -64,6 +65,14 @@ type SliderCaptcha struct {
 	ttl             time.Duration
 	minimumDuration time.Duration
 	skipDuration    bool
+	now             func() time.Time
+}
+
+func (c *SliderCaptcha) clock() time.Time {
+	if c.now != nil {
+		return c.now()
+	}
+	return time.Now()
 }
 
 func NewSliderCaptcha(store PointCaptchaStore, cfg SliderCaptchaConfig) (*SliderCaptcha, error) {
@@ -93,14 +102,15 @@ func (c *SliderCaptcha) IssueSliderChallenge(ctx context.Context, purpose, usern
 	if err != nil {
 		return nil, err
 	}
-	record, err := json.Marshal(sliderCaptchaRecord{Kind: "challenge", Purpose: purpose, SubjectDigest: usernameDigest(username)})
+	now := c.clock()
+	record, err := json.Marshal(sliderCaptchaRecord{Kind: "challenge", Purpose: purpose, SubjectDigest: usernameDigest(username), IssuedAt: now.UnixMilli()})
 	if err != nil {
 		return nil, fmt.Errorf("encode slider captcha challenge: %w", err)
 	}
 	if err := c.store.Put(ctx, id, string(record), c.ttl); err != nil {
 		return nil, fmt.Errorf("store slider captcha challenge: %w", err)
 	}
-	return &SliderCaptchaChallenge{CaptchaID: id, ExpiredAt: time.Now().Add(c.ttl).UnixMilli()}, nil
+	return &SliderCaptchaChallenge{CaptchaID: id, ExpiredAt: now.Add(c.ttl).UnixMilli()}, nil
 }
 
 func (c *SliderCaptcha) VerifySlider(ctx context.Context, input SliderCaptchaVerification) (*SliderCaptchaVerificationResult, error) {
@@ -119,6 +129,12 @@ func (c *SliderCaptcha) VerifySlider(ctx context.Context, input SliderCaptchaVer
 	if json.Unmarshal([]byte(value), &record) != nil || record.Kind != "challenge" || record.Purpose != purpose ||
 		subtle.ConstantTimeCompare([]byte(record.SubjectDigest), []byte(usernameDigest(username))) != 1 {
 		return nil, ErrSliderCaptchaRequired
+	}
+	if !c.skipDuration {
+		elapsed := c.clock().UnixMilli() - record.IssuedAt
+		if record.IssuedAt <= 0 || elapsed < c.minimumDuration.Milliseconds() {
+			return nil, ErrSliderCaptchaRequired
+		}
 	}
 	if !c.validDrag(input) {
 		return nil, ErrSliderCaptchaRequired
@@ -189,7 +205,7 @@ func (c *SliderCaptcha) validDrag(input SliderCaptchaVerification) bool {
 
 func normalizeSliderCaptchaSubject(purpose, username string) (string, string, bool) {
 	purpose = strings.TrimSpace(purpose)
-	username = strings.TrimSpace(username)
+	username = normalizeUsername(username)
 	return purpose, username, (purpose == sliderCaptchaPurposeLogin || purpose == sliderCaptchaPurposeRegister || purpose == "email_login") && username != ""
 }
 

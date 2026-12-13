@@ -1,19 +1,23 @@
 package msg
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
-	"{{ .Computed.module_name_final }}/internal/common/report"
-
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
+	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
@@ -36,6 +40,7 @@ type Message struct {
 	SenderID       *int64      `json:"sender_id"`
 	PublishedAt    int64       `json:"published_at"`
 	ExpiredAt      *int64      `json:"expired_at"`
+	WithdrawnAt    *int64      `json:"withdrawn_at"`
 	ReadAt         *int64      `json:"read_at"`
 	RecipientIDs   []int64     `json:"recipient_ids,omitempty"`
 	Recipients     []Recipient `json:"recipients,omitempty"`
@@ -81,46 +86,82 @@ type RecipientOption struct {
 }
 
 type Module struct {
-	store  *db.Store
-	limits pagination.Limits
+	store                  *db.Store
+	limits                 pagination.Limits
+	broadcastExpiryDays    int
+	expiredRetentionDays   int
+	withdrawnRetentionDays int
 }
 
 func New(store *db.Store, limits pagination.Limits) *Module {
-	return &Module{store: store, limits: limits}
+	return &Module{
+		store:                  store,
+		limits:                 limits,
+		broadcastExpiryDays:    defaultBroadcastExpiryDays,
+		expiredRetentionDays:   defaultExpiredRetentionDays,
+		withdrawnRetentionDays: defaultWithdrawnRetentionDays,
+	}
+}
+
+func (m *Module) SetBroadcastExpiryDays(days int) {
+	if days < 1 {
+		days = defaultBroadcastExpiryDays
+	}
+	m.broadcastExpiryDays = days
+}
+
+func (m *Module) broadcastExpiryMS() int64 {
+	days := m.broadcastExpiryDays
+	if days < 1 {
+		days = defaultBroadcastExpiryDays
+	}
+	return int64(days) * (24 * time.Hour).Milliseconds()
 }
 
 // PostgreSQL supplies one Unix-millisecond instant per statement, including statements issued
 // after transaction locks are acquired. Application clocks never define visibility.
-const messageTime = "(FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint)"
+const (
+	messageTime                = "(FLOOR(EXTRACT(EPOCH FROM statement_timestamp()) * 1000)::bigint)"
+	defaultBroadcastExpiryDays = 90
+)
 
 // All recipient operations use this same visibility predicate. Deleted states are
-// retained so a broadcast cannot reappear. Users created later do not see old broadcasts.
-// Drive targeted lookups from the user's recipient index. The disjoint union
-// avoids scanning every other user's targeted messages for each inbox request.
+// retained so a broadcast cannot reappear, withdrawn messages are excluded from
+// both branches, and users created later do not see old broadcasts.
+// Embedding the broadcast receipt LEFT JOIN inside branch 1 lets branch 2 expose
+// delivery.read_at and delivery.deleted_at directly so PostgreSQL pushes unread
+// predicates onto idx_msg_recipient_unread without joining t_msg_recipient twice.
 const inboxFrom = ` FROM (
- SELECT * FROM t_msg WHERE scope = 'all'
- UNION ALL
- SELECT target.* FROM t_msg_recipient delivery JOIN t_msg target ON target.id = delivery.msg_id
- WHERE delivery.user_id = $1 AND target.scope = 'targeted'
-) m
+ SELECT b.id, b.created_at, b.updated_at, b.title, b.content, b.type, b.scope, b.sender_id, b.published_at, b.expired_at, b.withdrawn_at, r.read_at, r.deleted_at
+ FROM t_msg b
  JOIN t_user u ON u.id = $1
- LEFT JOIN t_msg_recipient r ON r.msg_id = m.id AND r.user_id = u.id
- WHERE ((m.scope = 'all' AND m.published_at >= u.created_at) OR (m.scope = 'targeted' AND r.id IS NOT NULL))
- AND m.published_at <= ` + messageTime + ` AND (m.expired_at IS NULL OR m.expired_at > ` + messageTime + `)`
+ LEFT JOIN t_msg_recipient r ON r.msg_id = b.id AND r.user_id = $1
+ WHERE b.scope = 1 AND b.withdrawn_at IS NULL AND b.published_at >= u.created_at
+ UNION ALL
+ SELECT target.id, target.created_at, target.updated_at, target.title, target.content, target.type, target.scope, target.sender_id, target.published_at, target.expired_at, target.withdrawn_at, delivery.read_at, delivery.deleted_at
+ FROM t_msg_recipient delivery
+ JOIN t_msg target ON target.id = delivery.msg_id
+ WHERE delivery.user_id = $1 AND target.scope = 2 AND target.withdrawn_at IS NULL
+) m
+ WHERE (m.expired_at IS NULL OR m.expired_at > ` + messageTime + `)`
 
-const columns = `m.id, m.created_at, m.updated_at, m.title, m.content, m.type, m.scope, m.sender_id, m.published_at, m.expired_at`
+const columns = `m.id, m.created_at, m.updated_at, m.title, m.content, m.type, m.scope, m.sender_id, m.published_at, m.expired_at, m.withdrawn_at`
 
 type scanner interface{ Scan(...any) error }
 
 func scanMessage(row scanner) (Message, error) {
 	var value Message
 	var created, updated, published int64
-	var expired, read pgtype.Int8
-	err := row.Scan(&value.ID, &created, &updated, &value.Title, &value.Content, &value.Type, &value.Scope, &value.SenderID, &published, &expired, &read)
+	var expired, withdrawn, read pgtype.Int8
+	err := row.Scan(&value.ID, &created, &updated, &value.Title, &value.Content, scanMsgType(&value.Type), scanMsgScope(&value.Scope), &value.SenderID, &published, &expired, &withdrawn, &read)
 	value.CreatedAt, value.UpdatedAt, value.PublishedAt = created, updated, published
 	if expired.Valid {
 		n := expired.Int64
 		value.ExpiredAt = &n
+	}
+	if withdrawn.Valid {
+		n := withdrawn.Int64
+		value.WithdrawnAt = &n
 	}
 	if read.Valid {
 		n := read.Int64
@@ -129,9 +170,45 @@ func scanMessage(row scanner) (Message, error) {
 	return value, err
 }
 
+func sendPayloadHash(input CreateInput) ([]byte, error) {
+	normalized := input
+	if len(input.RecipientIDs) > 0 {
+		normalized.RecipientIDs = slices.Clone(input.RecipientIDs)
+		slices.Sort(normalized.RecipientIDs)
+	}
+	payload, err := json.Marshal(normalized)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(payload)
+	return sum[:], nil
+}
+
+func (m *Module) lookupByRequestKey(ctx context.Context, executor db.SQLExecutor, senderID int64, requestKey string, hash []byte) (int64, error) {
+	var id int64
+	var storedHash []byte
+	var withdrawn pgtype.Int8
+	err := executor.QueryRow(ctx, `SELECT id, payload_hash, withdrawn_at FROM t_msg WHERE sender_id = $1 AND request_key = $2`, senderID, requestKey).Scan(&id, &storedHash, &withdrawn)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if !bytes.Equal(storedHash, hash) {
+		return 0, apperror.DuplicateRequest
+	}
+	if withdrawn.Valid {
+		return 0, ErrNotFound
+	}
+	return id, nil
+}
+
 func (m *Module) Create(ctx context.Context, senderID int64, input CreateInput) (*Message, error) {
 	input.Title, input.Content = strings.TrimSpace(input.Title), strings.TrimSpace(input.Content)
-	if senderID <= 0 || input.Title == "" || utf8.RuneCountInString(input.Title) > 200 || input.Content == "" || utf8.RuneCountInString(input.Content) > 20000 || !validType(input.Type) || !validScope(input.Scope) {
+	typeCode, typeOK := msgTypeCode(input.Type)
+	scopeCode, scopeOK := msgScopeCode(input.Scope)
+	if senderID <= 0 || input.Title == "" || strings.ContainsRune(input.Title, 0) || utf8.RuneCountInString(input.Title) > 200 || input.Content == "" || strings.ContainsRune(input.Content, 0) || utf8.RuneCountInString(input.Content) > 20000 || !typeOK || !scopeOK {
 		return nil, ErrInvalid
 	}
 	var expiry any
@@ -155,60 +232,119 @@ func (m *Module) Create(ctx context.Context, senderID int64, input CreateInput) 
 			seen[id] = true
 		}
 	}
-	var value *Message
-	users := ids
-	if input.Scope == "all" {
-		users = nil
-	}
-	err := m.statusTx(ctx, users, func(ctx context.Context) error {
-		if input.requestKey != "" {
-			input.RecipientIDs = ids
-			originalID, err := m.claimSend(ctx, senderID, input)
-			if err != nil {
-				return err
-			}
-			if originalID != 0 {
-				value, err = m.GetSent(ctx, originalID)
-				return err
-			}
-		}
-		if err := m.refreshStatus(ctx, users, true); err != nil {
-			return err
-		}
-		executor := m.store.SQL(ctx)
-		var id int64
-		var now int64
-		err := executor.QueryRow(ctx, `INSERT INTO t_msg (created_at, updated_at, title, content, type, scope, sender_id, published_at, expired_at)
- SELECT `+messageTime+`, `+messageTime+`, $1, $2, $3, $4, $5, `+messageTime+`, $6
- WHERE $6::bigint IS NULL OR $6 > `+messageTime+` RETURNING id, published_at`, input.Title, input.Content, input.Type, input.Scope, senderID, expiry).Scan(&id, &now)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrInvalid
-		}
+	slices.Sort(ids)
+	input.RecipientIDs = ids
+
+	var requestKeyArg, payloadHashArg any
+	var hash []byte
+	if input.requestKey != "" {
+		var err error
+		hash, err = sendPayloadHash(input)
 		if err != nil {
-			return err
+			return nil, fmt.Errorf("create message: %w", err)
 		}
-		if input.Scope == "targeted" {
-			result, err := executor.Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id) SELECT $1, id FROM t_user WHERE id = ANY($2)`, id, ids)
+		existingID, err := m.lookupByRequestKey(ctx, m.store.SQL(ctx), senderID, input.requestKey, hash)
+		if err != nil {
+			return nil, fmt.Errorf("create message: %w", err)
+		}
+		if existingID != 0 {
+			value, err := m.GetSent(ctx, existingID)
+			if err != nil {
+				return nil, fmt.Errorf("create message: %w", err)
+			}
+			return value, nil
+		}
+		requestKeyArg = input.requestKey
+		payloadHashArg = hash
+	}
+
+	insertSQL := `INSERT INTO t_msg (created_at, updated_at, title, content, type, scope, sender_id, published_at, expired_at, request_key, payload_hash)
+ SELECT ` + messageTime + `, ` + messageTime + `, $1, $2, $3, $4::smallint, $5, ` + messageTime + `,
+ COALESCE($6::bigint, CASE WHEN $4::smallint = 1::smallint THEN ` + messageTime + ` + $9::bigint ELSE NULL END), $7, $8
+ WHERE $6::bigint IS NULL OR ($6 > ` + messageTime + ` AND ($4::smallint <> 1::smallint OR $6 <= ` + messageTime + ` + $9::bigint))
+ ON CONFLICT (sender_id, request_key) WHERE sender_id IS NOT NULL AND request_key IS NOT NULL DO NOTHING
+ RETURNING id, published_at`
+
+	broadcastExpiryMS := m.broadcastExpiryMS()
+	var value *Message
+	var err error
+	if input.Scope == "all" {
+		err = m.store.MutationTx(ctx, func(ctx context.Context) error {
+			if err := m.lockBroadcastState(ctx); err != nil {
+				return err
+			}
+			executor := m.store.SQL(ctx)
+			var id, published int64
+			err := executor.QueryRow(ctx, insertSQL, input.Title, input.Content, typeCode, scopeCode, senderID, expiry, requestKeyArg, payloadHashArg, broadcastExpiryMS).Scan(&id, &published)
+			if errors.Is(err, pgx.ErrNoRows) {
+				if input.requestKey != "" {
+					existingID, lookupErr := m.lookupByRequestKey(ctx, executor, senderID, input.requestKey, hash)
+					if lookupErr != nil {
+						return lookupErr
+					}
+					if existingID != 0 {
+						value, err = m.GetSent(ctx, existingID)
+						return err
+					}
+				}
+				return ErrInvalid
+			}
 			if err != nil {
 				return err
 			}
-			count := result.RowsAffected()
-			if count != int64(len(ids)) {
+			if err := m.bumpBroadcastState(ctx); err != nil {
+				return err
+			}
+			value, err = m.GetSent(ctx, id)
+			return err
+		})
+	} else {
+		lockUsers := slices.Clone(ids)
+		if !seen[senderID] {
+			lockUsers = append(lockUsers, senderID)
+			slices.Sort(lockUsers)
+		}
+		err = m.statusTxWithUsers(ctx, lockUsers, ids, func(ctx context.Context) error {
+			if err := m.refreshDueStatus(ctx, ids); err != nil {
+				return err
+			}
+			executor := m.store.SQL(ctx)
+			var id, published int64
+			err := executor.QueryRow(ctx, insertSQL, input.Title, input.Content, typeCode, scopeCode, senderID, expiry, requestKeyArg, payloadHashArg, broadcastExpiryMS).Scan(&id, &published)
+			if errors.Is(err, pgx.ErrNoRows) {
+				if input.requestKey != "" {
+					existingID, lookupErr := m.lookupByRequestKey(ctx, executor, senderID, input.requestKey, hash)
+					if lookupErr != nil {
+						return lookupErr
+					}
+					if existingID != 0 {
+						value, err = m.GetSent(ctx, existingID)
+						return err
+					}
+				}
+				return ErrInvalid
+			}
+			if err != nil {
+				var pgErr *pgconn.PgError
+				if errors.As(err, &pgErr) && pgErr.Code == "23503" {
+					return ErrNotFound
+				}
+				return err
+			}
+			result, err := executor.Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id) SELECT $1, id FROM t_user WHERE id = ANY($2) ORDER BY id`, id, ids)
+			if err != nil {
+				return err
+			}
+			if result.RowsAffected() != int64(len(ids)) {
 				return ErrRecipient
 			}
-		}
-		if err := m.addStatus(ctx, users, now, expiry); err != nil {
-			return err
-		}
-		if input.requestKey != "" {
-			_, err = executor.Exec(ctx, `UPDATE t_msg_send_receipt SET msg_id = $3, updated_at = `+messageTime+` WHERE sender_id = $1 AND request_key = $2`, senderID, input.requestKey, id)
-			if err != nil {
+			if err := m.addStatus(ctx, ids, published, expiry); err != nil {
 				return err
 			}
-		}
-		value, err = m.GetSent(ctx, id)
-		return err
-	})
+			value, err = m.GetSent(ctx, id)
+			return err
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create message: %w", err)
 	}
@@ -219,7 +355,7 @@ func (m *Module) Get(ctx context.Context, userID, id int64) (*Message, error) {
 	if userID <= 0 || id <= 0 {
 		return nil, ErrInvalid
 	}
-	value, err := scanMessage(m.store.SQL(ctx).QueryRow(ctx, `SELECT `+columns+`, r.read_at`+inboxFrom+` AND r.deleted_at IS NULL AND m.id = $2`, userID, id))
+	value, err := scanMessage(m.store.SQL(ctx).QueryRow(ctx, `SELECT `+columns+`, m.read_at`+inboxFrom+` AND m.deleted_at IS NULL AND m.id = $2`, userID, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -233,7 +369,7 @@ func (m *Module) GetSent(ctx context.Context, id int64) (*Message, error) {
 	if id <= 0 {
 		return nil, ErrInvalid
 	}
-	value, err := scanMessage(m.store.SQL(ctx).QueryRow(ctx, `SELECT `+columns+`, NULL::bigint FROM t_msg m WHERE m.id = $1`, id))
+	value, err := scanMessage(m.store.SQL(ctx).QueryRow(ctx, `SELECT `+columns+`, NULL::bigint FROM t_msg m WHERE m.id = $1 AND m.withdrawn_at IS NULL`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -268,7 +404,7 @@ func (m *Module) listMessages(ctx context.Context, userID int64, input ListInput
 	if input.ID != nil && *input.ID <= 0 {
 		return nil, ErrInvalid
 	}
-	if (input.Type != "" && !validType(input.Type)) || (input.Scope != "" && !validScope(input.Scope)) || (sent && input.Read != nil) {
+	if (input.Type != "" && !validType(input.Type)) || (input.Scope != "" && !validScope(input.Scope)) || (sent && input.Read != nil) || strings.ContainsRune(input.Query, 0) {
 		return nil, ErrInvalid
 	}
 	page, size, inRange := m.limits.Normalize(input.Page, input.PageSize)
@@ -276,10 +412,10 @@ func (m *Module) listMessages(ctx context.Context, userID int64, input ListInput
 	if !inRange {
 		return value, nil
 	}
-	from, selected := inboxFrom+` AND r.deleted_at IS NULL`, columns+`, r.read_at`
+	from, selected := inboxFrom+` AND m.deleted_at IS NULL`, columns+`, m.read_at`
 	args := []any{userID}
 	if sent {
-		from, selected, args = ` FROM t_msg m WHERE TRUE`, columns+`, NULL::bigint`, []any{}
+		from, selected, args = ` FROM t_msg m WHERE m.withdrawn_at IS NULL`, columns+`, NULL::bigint`, []any{}
 	}
 	if input.ID != nil {
 		args = append(args, *input.ID)
@@ -292,17 +428,19 @@ func (m *Module) listMessages(ctx context.Context, userID int64, input ListInput
 	}
 	if input.Read != nil {
 		if *input.Read {
-			from += ` AND r.read_at IS NOT NULL`
+			from += ` AND m.read_at IS NOT NULL`
 		} else {
-			from += ` AND r.read_at IS NULL`
+			from += ` AND m.read_at IS NULL`
 		}
 	}
 	if input.Type != "" {
-		args = append(args, input.Type)
+		typeCode, _ := msgTypeCode(input.Type)
+		args = append(args, typeCode)
 		from += fmt.Sprintf(" AND m.type = $%d", len(args))
 	}
 	if input.Scope != "" {
-		args = append(args, input.Scope)
+		scopeCode, _ := msgScopeCode(input.Scope)
+		args = append(args, scopeCode)
 		from += fmt.Sprintf(" AND m.scope = $%d", len(args))
 	}
 	if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT COUNT(*)`+from, args...).Scan(&value.Total); err != nil {
@@ -318,7 +456,7 @@ func (m *Module) listMessages(ctx context.Context, userID int64, input ListInput
 			// read_at is user-specific; sent records have no personal receipt.
 			projection := listProjection(item, fields)
 			if !sent {
-				projection.Replace("NULL::bigint", "r.read_at")
+				projection.Replace("NULL::bigint", "m.read_at")
 			}
 			return projection
 		}
@@ -352,7 +490,7 @@ func (m *Module) Read(ctx context.Context, userID, id int64) error {
 	}
 	return m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
 		result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, read_at)
- SELECT m.id, $1, `+messageTime+inboxFrom+` AND r.deleted_at IS NULL AND m.id = $2
+ SELECT m.id, $1, `+messageTime+inboxFrom+` AND m.deleted_at IS NULL AND m.id = $2
  ON CONFLICT (msg_id, user_id) DO UPDATE SET read_at = COALESCE(t_msg_recipient.read_at, EXCLUDED.read_at), updated_at = EXCLUDED.read_at
  WHERE t_msg_recipient.deleted_at IS NULL`, userID, id)
 		if err := affected(result, err); err != nil {
@@ -362,19 +500,36 @@ func (m *Module) Read(ctx context.Context, userID, id int64) error {
 	})
 }
 
+var errAlreadyDeleted = errors.New("message already deleted")
+
 func (m *Module) Delete(ctx context.Context, userID, id int64) error {
 	if userID <= 0 || id <= 0 {
 		return ErrInvalid
 	}
-	return m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
+	err := m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
 		result, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, deleted_at)
- SELECT m.id, $1, `+messageTime+inboxFrom+` AND m.id = $2
- ON CONFLICT (msg_id, user_id) DO UPDATE SET deleted_at = COALESCE(t_msg_recipient.deleted_at, EXCLUDED.deleted_at), updated_at = EXCLUDED.deleted_at`, userID, id)
-		if err := affected(result, err); err != nil {
+ SELECT m.id, $1, `+messageTime+inboxFrom+` AND m.deleted_at IS NULL AND m.id = $2
+ ON CONFLICT (msg_id, user_id) DO UPDATE SET deleted_at = COALESCE(t_msg_recipient.deleted_at, EXCLUDED.deleted_at), updated_at = EXCLUDED.deleted_at
+ WHERE t_msg_recipient.deleted_at IS NULL`, userID, id)
+		if err != nil {
 			return err
+		}
+		if result.RowsAffected() == 0 {
+			var alreadyDeleted bool
+			if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS (SELECT 1`+inboxFrom+` AND m.deleted_at IS NOT NULL AND m.id = $2)`, userID, id).Scan(&alreadyDeleted); err != nil {
+				return err
+			}
+			if alreadyDeleted {
+				return errAlreadyDeleted
+			}
+			return ErrNotFound
 		}
 		return m.refreshStatus(ctx, []int64{userID}, false)
 	})
+	if errors.Is(err, errAlreadyDeleted) {
+		return nil
+	}
+	return err
 }
 
 func (m *Module) ReadAll(ctx context.Context, userID int64) error {
@@ -383,7 +538,8 @@ func (m *Module) ReadAll(ctx context.Context, userID int64) error {
 	}
 	return m.statusTx(ctx, []int64{userID}, func(ctx context.Context) error {
 		_, err := m.store.SQL(ctx).Exec(ctx, `INSERT INTO t_msg_recipient (msg_id, user_id, read_at)
- SELECT m.id, $1, `+messageTime+inboxFrom+` AND r.deleted_at IS NULL AND r.read_at IS NULL
+ SELECT m.id, $1, `+messageTime+inboxFrom+` AND m.deleted_at IS NULL AND m.read_at IS NULL
+ ORDER BY m.id
  ON CONFLICT (msg_id, user_id) DO UPDATE SET read_at = COALESCE(t_msg_recipient.read_at, EXCLUDED.read_at), updated_at = EXCLUDED.read_at
  WHERE t_msg_recipient.deleted_at IS NULL`, userID)
 		if err != nil {
@@ -393,18 +549,92 @@ func (m *Module) ReadAll(ctx context.Context, userID int64) error {
 	})
 }
 
-// DeleteSent removes the published message for everyone. It is a separately
-// authorized management operation, never a recipient operation.
+// DeleteSent soft-withdraws the published message for everyone by setting withdrawn_at
+// and purges its t_msg_recipient rows so withdrawn records never linger in unread indexes.
+// Broadcast withdrawals advance the O(1) broadcast version anchor; targeted withdrawals
+// lock and refresh only the affected recipients.
 func (m *Module) DeleteSent(ctx context.Context, id int64) error {
 	if id <= 0 {
 		return ErrInvalid
 	}
-	return m.statusTx(ctx, nil, func(ctx context.Context) error {
-		result, err := m.store.SQL(ctx).Exec(ctx, `DELETE FROM t_msg WHERE id = $1`, id)
-		if err := affected(result, err); err != nil {
+	return m.store.MutationTx(ctx, func(ctx context.Context) error {
+		executor := m.store.SQL(ctx)
+		var scopeCode int16
+		err := executor.QueryRow(ctx, `UPDATE t_msg
+ SET withdrawn_at = `+messageTime+`, updated_at = `+messageTime+`
+ WHERE id = $1 AND withdrawn_at IS NULL
+ RETURNING scope`, id).Scan(&scopeCode)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		if err != nil {
 			return err
 		}
-		return m.refreshStatus(ctx, nil, false)
+		const deleteMessageRecipientsSQL = `WITH doomed AS (
+ SELECT msg_id, user_id FROM t_msg_recipient WHERE msg_id = $1 ORDER BY msg_id, user_id FOR UPDATE
+) DELETE FROM t_msg_recipient r USING doomed WHERE r.msg_id = doomed.msg_id AND r.user_id = doomed.user_id`
+		if scopeCode == msgScopeAll {
+			if _, err := executor.Exec(ctx, deleteMessageRecipientsSQL, id); err != nil {
+				return err
+			}
+			return m.advanceBroadcastState(ctx)
+		}
+		rows, err := executor.Query(ctx, `SELECT user_id FROM t_msg_recipient WHERE msg_id = $1 ORDER BY user_id`, id)
+		if err != nil {
+			return err
+		}
+		var recipients []int64
+		for rows.Next() {
+			var userID int64
+			if err := rows.Scan(&userID); err != nil {
+				rows.Close()
+				return err
+			}
+			recipients = append(recipients, userID)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(recipients) == 0 {
+			return nil
+		}
+		// Lock t_user (FOR KEY SHARE) before t_user_msg_status (FOR UPDATE) to keep lock
+		// order aligned with statusTx and user deletion.
+		userRows, err := executor.Query(ctx, `SELECT id FROM t_user WHERE id = ANY($1) ORDER BY id FOR KEY SHARE`, recipients)
+		if err != nil {
+			return err
+		}
+		for userRows.Next() {
+		}
+		userRows.Close()
+		if err := userRows.Err(); err != nil {
+			return err
+		}
+		lockRows, err := executor.Query(ctx, `SELECT user_id FROM t_user_msg_status WHERE user_id = ANY($1) ORDER BY user_id FOR UPDATE`, recipients)
+		if err != nil {
+			return err
+		}
+		var existing []int64
+		for lockRows.Next() {
+			var userID int64
+			if err := lockRows.Scan(&userID); err != nil {
+				lockRows.Close()
+				return err
+			}
+			existing = append(existing, userID)
+		}
+		lockRows.Close()
+		if err := lockRows.Err(); err != nil {
+			return err
+		}
+		if _, err := executor.Exec(ctx, deleteMessageRecipientsSQL, id); err != nil {
+			return err
+		}
+		if len(existing) == 0 {
+			return nil
+		}
+		return m.refreshStatus(ctx, existing, false)
 	})
 }
 
@@ -420,21 +650,21 @@ func affected(result pgconn.CommandTag, err error) error {
 
 func (m *Module) RecipientOptions(ctx context.Context, query string) ([]RecipientOption, error) {
 	query = strings.TrimSpace(query)
-	if utf8.RuneCountInString(query) > 200 {
+	if strings.ContainsRune(query, 0) || utf8.RuneCountInString(query) > 64 {
 		return nil, ErrInvalid
 	}
-	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT id, username FROM t_user WHERE position(lower($1) in lower(username)) > 0 ORDER BY id LIMIT 50`, query)
+	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT id, username FROM t_user WHERE ($1 = '' OR position(lower($1) in username) > 0) ORDER BY id LIMIT 50`, query)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	values := make([]RecipientOption, 0)
+	items := make([]RecipientOption, 0)
 	for rows.Next() {
-		var value RecipientOption
-		if err := rows.Scan(&value.ID, &value.Username); err != nil {
+		var item RecipientOption
+		if err := rows.Scan(&item.ID, &item.Username); err != nil {
 			return nil, err
 		}
-		values = append(values, value)
+		items = append(items, item)
 	}
-	return values, rows.Err()
+	return items, rows.Err()
 }

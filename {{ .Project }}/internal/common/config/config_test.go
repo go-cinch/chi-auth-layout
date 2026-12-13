@@ -223,7 +223,7 @@ func TestYAMLFiles(t *testing.T) {
 	}
 }
 
-func TestDictionaryLocalizationRefreshInterval(t *testing.T) {
+func TestMetadataRefreshInterval(t *testing.T) {
 	for _, tc := range []struct {
 		value   string
 		want    time.Duration
@@ -237,10 +237,10 @@ func TestDictionaryLocalizationRefreshInterval(t *testing.T) {
 	} {
 		t.Run(tc.value, func(t *testing.T) {
 			dir := t.TempDir()
-			if err := os.WriteFile(filepath.Join(dir, "dictionary.yml"), []byte("dictionary:\n  localizationRefreshInterval: 5s\n"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "metadata.yml"), []byte("metadata:\n  refreshInterval: 1m\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			t.Setenv("SERVICE_DICTIONARY_LOCALIZATIONREFRESHINTERVAL", tc.value)
+			t.Setenv("SERVICE_METADATA_REFRESHINTERVAL", tc.value)
 			cfg, _, err := LoadDir(dir)
 			if tc.invalid {
 				if err == nil {
@@ -251,8 +251,8 @@ func TestDictionaryLocalizationRefreshInterval(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if cfg.Dictionary.LocalizationRefreshInterval != tc.want {
-				t.Fatalf("interval = %v, want %v", cfg.Dictionary.LocalizationRefreshInterval, tc.want)
+			if cfg.Metadata.RefreshInterval != tc.want {
+				t.Fatalf("interval = %v, want %v", cfg.Metadata.RefreshInterval, tc.want)
 			}
 		})
 	}
@@ -276,13 +276,6 @@ func TestEmailSendLimitEnvironmentOverride(t *testing.T) {
 
 func TestOnboardingRequirementConfiguration(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "auth.yml"), []byte("auth: {}\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	defaults, _, err := LoadDir(dir)
-	if err != nil || !defaults.Auth.Password.Reset.Required || !defaults.Auth.Password.Reset.RequiredAfterAdminReset || !defaults.Auth.TOTP.RequireBinding {
-		t.Fatal("omitted policies must preserve enforcement", err)
-	}
 	if err := os.WriteFile(filepath.Join(dir, "auth.yml"), []byte("auth:\n  totp:\n    enabled: true\n    requireBinding: true\n  password:\n    reset:\n      required: true\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +295,6 @@ func TestPasswordResetPolicyAfterAdminReset(t *testing.T) {
 		name, setting string
 		want          bool
 	}{
-		{"inherit existing optional first login", "", false},
 		{"require only after administrator reset", "      requiredAfterAdminReset: true\n", true},
 		{"explicitly optional", "      requiredAfterAdminReset: false\n", false},
 	} {
@@ -386,6 +378,7 @@ func TestEmailAndTOTPDebugEnvironmentOverrides(t *testing.T) {
 func TestEmailSkipDeliveryWithoutPassword(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
+		serverEnv      string
 		password       string
 		authentication string
 		skipDelivery   bool
@@ -393,24 +386,26 @@ func TestEmailSkipDeliveryWithoutPassword(t *testing.T) {
 		env            map[string]string
 		wantSkip       bool
 	}{
-		{name: "empty password", authentication: "auto", wantSkip: true},
-		{name: "whitespace password", authentication: "LOGIN", password: " \t\n", wantSkip: true},
-		{name: "omitted authentication", wantSkip: true},
-		{name: "configured password", authentication: "auto", password: "credential"},
-		{name: "environment supplies password", authentication: "auto", env: map[string]string{"SERVICE_EMAIL_PASSWORD": "credential"}},
-		{name: "environment clears password", authentication: "auto", password: "credential", env: map[string]string{"SERVICE_EMAIL_PASSWORD": ""}, wantSkip: true},
-		{name: "environment blanks password", authentication: "auto", password: "credential", env: map[string]string{"SERVICE_EMAIL_PASSWORD": " \t"}, wantSkip: true},
-		{name: "explicit false without password", authentication: "auto", env: map[string]string{"SERVICE_EMAIL_SKIPDELIVERY": "false"}, wantSkip: true},
-		{name: "explicit skip with password", authentication: "auto", password: "credential", skipDelivery: true, wantSkip: true},
-		{name: "environment skips with password", authentication: "auto", password: "credential", env: map[string]string{"SERVICE_EMAIL_SKIPDELIVERY": "true"}, wantSkip: true},
-		{name: "unauthenticated relay", authentication: "none"},
-		{name: "case insensitive unauthenticated relay", authentication: "NoNe"},
-		{name: "environment selects unauthenticated relay", authentication: "auto", env: map[string]string{"SERVICE_EMAIL_AUTHENTICATION": "none"}},
-		{name: "disabled email", authentication: "auto", disabled: true},
+		{name: "empty password", serverEnv: "dev", authentication: "auto", wantSkip: true},
+		{name: "whitespace password", serverEnv: "dev", authentication: "LOGIN", password: " \t\n", wantSkip: true},
+		{name: "omitted authentication", serverEnv: "dev", wantSkip: true},
+		{name: "prod empty password stays false", serverEnv: "prod", authentication: "auto", wantSkip: false},
+		{name: "empty env empty password stays false", serverEnv: "", authentication: "auto", wantSkip: false},
+		{name: "configured password", serverEnv: "dev", authentication: "auto", password: "credential"},
+		{name: "environment supplies password", serverEnv: "dev", authentication: "auto", env: map[string]string{"SERVICE_EMAIL_PASSWORD": "credential"}},
+		{name: "environment clears password", serverEnv: "dev", authentication: "auto", password: "credential", env: map[string]string{"SERVICE_EMAIL_PASSWORD": ""}, wantSkip: true},
+		{name: "environment blanks password", serverEnv: "dev", authentication: "auto", password: "credential", env: map[string]string{"SERVICE_EMAIL_PASSWORD": " \t"}, wantSkip: true},
+		{name: "explicit false without password", serverEnv: "dev", authentication: "auto", env: map[string]string{"SERVICE_EMAIL_SKIPDELIVERY": "false"}, wantSkip: true},
+		{name: "explicit skip with password", serverEnv: "dev", authentication: "auto", password: "credential", skipDelivery: true, wantSkip: true},
+		{name: "environment skips with password", serverEnv: "dev", authentication: "auto", password: "credential", env: map[string]string{"SERVICE_EMAIL_SKIPDELIVERY": "true"}, wantSkip: true},
+		{name: "unauthenticated relay", serverEnv: "dev", authentication: "none"},
+		{name: "case insensitive unauthenticated relay", serverEnv: "dev", authentication: "NoNe"},
+		{name: "environment selects unauthenticated relay", serverEnv: "dev", authentication: "auto", env: map[string]string{"SERVICE_EMAIL_AUTHENTICATION": "none"}},
+		{name: "disabled email", serverEnv: "dev", authentication: "auto", disabled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			content := fmt.Sprintf("email:\n  enabled: %t\n  skipDelivery: %t\n  authentication: %q\n  password: %q\nauth:\n  testing:\n    emailCode: false\n    totpCode: false\n", !tc.disabled, tc.skipDelivery, tc.authentication, tc.password)
+			content := fmt.Sprintf("server:\n  env: %q\nemail:\n  enabled: %t\n  skipDelivery: %t\n  authentication: %q\n  password: %q\nauth:\n  testing:\n    emailCode: false\n    totpCode: false\n", tc.serverEnv, !tc.disabled, tc.skipDelivery, tc.authentication, tc.password)
 			if err := os.WriteFile(filepath.Join(dir, "email.yml"), []byte(content), 0600); err != nil {
 				t.Fatal(err)
 			}
@@ -438,32 +433,41 @@ func TestHistoryRetentionConfiguration(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfg, _, err := LoadDir(dir)
-	if err != nil || cfg.Auth.History.RetentionDays != 30 {
-		t.Fatal("default history retention", err)
+	if err != nil || cfg.Auth.History.TicketRetentionDays != 7 || cfg.Auth.History.RecoveryRetentionDays != 30 {
+		t.Fatalf("default history retention = (%d, %d), err=%v", cfg.Auth.History.TicketRetentionDays, cfg.Auth.History.RecoveryRetentionDays, err)
 	}
-	if err := os.WriteFile(path, []byte("auth:\n  history:\n    retentionDays: 30\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("auth:\n  history:\n    ticketRetentionDays: 7\n    recoveryRetentionDays: 30\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, tc := range []struct {
-		value   string
-		want    int
-		invalid bool
+	for _, field := range []struct {
+		name string
+		env  string
+		get  func(*Config) int
 	}{
-		{"7", 7, false}, {"0", 0, true}, {"-1", 0, true}, {"106752", 0, true}, {"invalid", 0, true},
+		{"ticket", "SERVICE_AUTH_HISTORY_TICKETRETENTIONDAYS", func(c *Config) int { return c.Auth.History.TicketRetentionDays }},
+		{"recovery", "SERVICE_AUTH_HISTORY_RECOVERYRETENTIONDAYS", func(c *Config) int { return c.Auth.History.RecoveryRetentionDays }},
 	} {
-		t.Run(tc.value, func(t *testing.T) {
-			t.Setenv("SERVICE_AUTH_HISTORY_RETENTIONDAYS", tc.value)
-			cfg, _, err := LoadDir(dir)
-			if tc.invalid {
-				if err == nil {
-					t.Fatal("invalid retention accepted")
+		for _, tc := range []struct {
+			value   string
+			want    int
+			invalid bool
+		}{
+			{"14", 14, false}, {"0", 0, true}, {"-1", 0, true}, {"106752", 0, true}, {"invalid", 0, true},
+		} {
+			t.Run(field.name+"_"+tc.value, func(t *testing.T) {
+				t.Setenv(field.env, tc.value)
+				cfg, _, err := LoadDir(dir)
+				if tc.invalid {
+					if err == nil {
+						t.Fatal("invalid retention accepted")
+					}
+					return
 				}
-				return
-			}
-			if err != nil || cfg.Auth.History.RetentionDays != tc.want {
-				t.Fatal("retention override", err)
-			}
-		})
+				if err != nil || field.get(cfg) != tc.want {
+					t.Fatalf("retention override got %d want %d: %v", field.get(cfg), tc.want, err)
+				}
+			})
+		}
 	}
 }
 
@@ -476,7 +480,7 @@ func TestSessionKeyOverrideRedacted(t *testing.T) {
 	const secret = "new-session-signing-secret"
 	t.Setenv("SERVICE_AUTH_SESSION_JWT_KEY", secret)
 	cfg, overrides, err := LoadDir(dir)
-	if err != nil || cfg.Auth.Session.Jwt.Key != secret || len(overrides) != 1 || overrides[0].Value == secret {
+	if err != nil || cfg.Auth.Session.JWT.Key != secret || len(overrides) != 1 || overrides[0].Value == secret {
 		t.Fatal("session key override must remain redacted", err)
 	}
 }

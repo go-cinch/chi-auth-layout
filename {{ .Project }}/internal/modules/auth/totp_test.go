@@ -9,6 +9,7 @@ import (
 )
 
 func TestTOTPRFC6238VectorsAndReplay(t *testing.T) {
+	t.Parallel()
 	secret := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte("12345678901234567890"))
 	for _, tc := range []struct {
 		at   int64
@@ -45,6 +46,7 @@ func TestTOTPRFC6238VectorsAndReplay(t *testing.T) {
 }
 
 func TestTOTPEnrollmentMaterial(t *testing.T) {
+	t.Parallel()
 	secret, err := newTOTPSecret()
 	if err != nil || len(secret) != 32 {
 		t.Fatal("secret generation failed")
@@ -59,6 +61,7 @@ func TestTOTPEnrollmentMaterial(t *testing.T) {
 }
 
 func TestConfiguredTOTPPeriod(t *testing.T) {
+	t.Parallel()
 	secret := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte("12345678901234567890"))
 	// RFC 4226's counter-2 vector: with a 60-second period, Unix 120 is step 2.
 	step, err := verifyTOTP(secret, "359152", time.Unix(120, 0), -1, time.Minute)

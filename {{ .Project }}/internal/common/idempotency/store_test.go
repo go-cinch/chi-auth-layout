@@ -2,6 +2,7 @@ package idempotency
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,18 +67,23 @@ func TestMemoryStoreClaimIsAtomic(t *testing.T) {
 	}
 }
 
-func TestTransactionalAndLegacyClaims(t *testing.T) {
-	s := NewMemoryStore()
-	for _, step := range []struct {
-		reserve func(context.Context, string, time.Duration) (bool, error)
-		key     string
-		want    bool
-	}{
-		{s.Claim, "legacy", true}, {s.AllowTransactional, "legacy", false},
-		{s.AllowTransactional, "new", true}, {s.AllowTransactional, "new", true}, {s.Claim, "new", false},
-	} {
-		if ok, err := step.reserve(t.Context(), step.key, time.Hour); ok != step.want || err != nil {
-			t.Fatalf("reserve %s = %v, %v", step.key, ok, err)
+func TestMemoryStoreCapacityCap(t *testing.T) {
+	store := NewMemoryStore()
+	store.capacity = 2
+	now := time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)
+	store.now = func() time.Time { return now }
+
+	for _, key := range []string{"k1", "k2"} {
+		ok, err := store.Claim(t.Context(), key, time.Minute)
+		if err != nil || !ok {
+			t.Fatalf("Claim(%s) = %v, %v", key, ok, err)
 		}
+	}
+	if ok, err := store.Claim(t.Context(), "k3", time.Minute); ok || !errors.Is(err, ErrCapacityExceeded) {
+		t.Fatalf("over capacity Claim(k3) = %v, %v", ok, err)
+	}
+	now = now.Add(2 * time.Minute)
+	if ok, err := store.Claim(t.Context(), "k3", time.Minute); !ok || err != nil {
+		t.Fatalf("Claim(k3) after expiry = %v, %v", ok, err)
 	}
 }

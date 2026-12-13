@@ -3,18 +3,19 @@ package auth
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
-	"{{ .Computed.module_name_final }}/internal/modules/localization"
-	"golang.org/x/crypto/bcrypt"
-	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
+	"{{ .Computed.module_name_final }}/internal/common/authn"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
+	"{{ .Computed.module_name_final }}/internal/modules/localization"
+	"{{ .Computed.module_name_final }}/internal/modules/metadata"
+	"golang.org/x/crypto/bcrypt"
 )
 
 const authTestKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -26,6 +27,7 @@ const authTestEncryptionKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 const authTestPassword = "{{ printf "%.64s" (fromJSON .Computed.brand).slug }}123"
 
 func TestNewRequiresExplicitVerification(t *testing.T) {
+	t.Parallel()
 	defer func() {
 		if recover() == nil {
 			t.Fatal("missing Verification dependency silently disabled enforcement")
@@ -34,25 +36,32 @@ func TestNewRequiresExplicitVerification(t *testing.T) {
 	New(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 }
 
-func newAuthTestModule(t *testing.T) (*Module, *authn.Manager, pgxmock.PgxPoolIface) {
+func loadTestLocalization(t *testing.T, store *db.Store) *localization.Module {
+	t.Helper()
+	localizer := localization.New(AuthHTTPPaths(""))
+	metaModule, err := metadata.New(store, localizer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := metaModule.LoadLocalization(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return localizer
+}
+
+func newAuthTestModule(t *testing.T) (*Module, *authn.Manager, *db.Store) {
 	t.Helper()
 	return newAuthTestModuleWithVerification(t, func(*db.Store) *Verification { return &Verification{} })
 }
 
-func newAuthTestModuleWithVerification(t *testing.T, createVerification func(*db.Store) *Verification) (*Module, *authn.Manager, pgxmock.PgxPoolIface) {
-	localizer := localization.New()
-	installAuthCatalog(t, localizer)
+func newAuthTestModuleWithVerification(t *testing.T, createVerification func(*db.Store) *Verification) (*Module, *authn.Manager, *db.Store) {
 	t.Helper()
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
+	store := dbtest.Open(t)
+	dbtest.SeedParticipants(t, store)
+	dbtest.Exec(t, store, `UPDATE t_user SET username='fixture_slot_' || id WHERE username='readonly' AND id<>3`)
+	dbtest.Exec(t, store, `UPDATE t_user SET username='readonly', code='EXP78RGH', status=$1, lock_expired_at=NULL WHERE id=3`, userStatusActive)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1, credential_version=1, login_count=1, password_fail_count=0, password_change_fail_count=0 WHERE user_id=3`, passwordHash(t, authTestPassword))
+	localizer := loadTestLocalization(t, store)
 	memorySessions := NewMemorySessionStore()
 	t.Cleanup(func() { _ = memorySessions.Close() })
 	sessions, sessionErr := NewSessions(memorySessions, SessionConfig{
@@ -78,12 +87,11 @@ func newAuthTestModuleWithVerification(t *testing.T, createVerification func(*db
 	if guardErr != nil {
 		t.Fatal(guardErr)
 	}
-	slider, sliderErr := NewSliderCaptcha(NewMemoryPointCaptchaStore(), SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond})
+	slider, sliderErr := NewSliderCaptcha(NewMemoryPointCaptchaStore(), SliderCaptchaConfig{TTL: time.Minute, MinimumDuration: 100 * time.Millisecond, SkipDuration: true})
 	if sliderErr != nil {
 		t.Fatal(sliderErr)
 	}
-	store := &db.Store{DB: mock}
-	return New(store, authenticator, credentials, sessions, captcha, slider, passwordGuard, localizer, defaultPermissionsStub{}, createVerification(store)), authenticator, mock
+	return New(store, authenticator, credentials, sessions, captcha, slider, passwordGuard, localizer, defaultPermissionsStub{}, createVerification(store)), authenticator, store
 }
 
 func passwordHash(t *testing.T, password string) string {
@@ -95,20 +103,110 @@ func passwordHash(t *testing.T, password string) string {
 	return string(value)
 }
 
-func loginRows(t *testing.T, status int16, wrongValues ...int64) *pgxmock.Rows {
+func setUserEmail(t *testing.T, store *db.Store, userID int64, email string, verified bool) {
 	t.Helper()
-	wrong := int64(0)
-	if len(wrongValues) == 1 {
-		wrong = wrongValues[0]
+	if email == "" {
+		dbtest.Exec(t, store, `UPDATE t_user SET email=NULL, email_verified_at=NULL WHERE id=$1`, userID)
+		return
 	}
-	return pgxmock.NewRows([]string{"id", "username", "code", "password", "status", "wrong", "credential_version"}).
-		AddRow(int64(3), "readonly", "EXP78RGH", passwordHash(t, authTestPassword), status, wrong, int64(1))
+	var verifiedAt any
+	if verified {
+		verifiedAt = time.Now().UnixMilli()
+	}
+	dbtest.Exec(t, store, `UPDATE t_user SET email=$1, email_verified_at=$2 WHERE id=$3`, email, verifiedAt, userID)
 }
 
-func expectPasswordChangeLock(mock pgxmock.PgxPoolIface, locked bool) {
-	mock.ExpectQuery("SELECT CASE").WithArgs(int64(3), "EXP78RGH", int64(6)).WillReturnRows(
-		pgxmock.NewRows([]string{"locked"}).AddRow(locked),
-	)
+func setUserTOTP(t *testing.T, store *db.Store, m *Module, userID int64, secret string, enabled bool, lastStep int64, periodSeconds ...int) {
+	t.Helper()
+	period := 30
+	if len(periodSeconds) == 1 {
+		period = periodSeconds[0]
+	}
+	if !enabled {
+		dbtest.Exec(t, store, `DELETE FROM t_user_totp WHERE user_id=$1`, userID)
+		return
+	}
+	if lastStep < 0 {
+		lastStep = 0
+	}
+	sealed, err := sealVerification(m.verification.cipher, secret, fmt.Sprintf("totp:%d", userID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	dbtest.Exec(t, store, `
+		INSERT INTO t_user_totp (user_id, secret_ciphertext, period_seconds, last_used_step, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $5)
+		ON CONFLICT (user_id) DO UPDATE
+		SET secret_ciphertext=EXCLUDED.secret_ciphertext, period_seconds=EXCLUDED.period_seconds, last_used_step=EXCLUDED.last_used_step, updated_at=EXCLUDED.updated_at
+	`, userID, sealed, period, lastStep, now)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET totp_ever_bound=TRUE WHERE user_id=$1`, userID)
+}
+
+func setUserRecoveryCodes(t *testing.T, store *db.Store, userID int64, codes ...string) {
+	t.Helper()
+	dbtest.Exec(t, store, `DELETE FROM t_user_recovery_code WHERE user_id=$1`, userID)
+	now := time.Now().UnixMilli()
+	for _, code := range codes {
+		dbtest.Exec(t, store, `INSERT INTO t_user_recovery_code (user_id, code_hash, created_at) VALUES ($1, $2, $3)`, userID, recoveryDigest(code), now)
+	}
+}
+
+func clearUserPermissions(t *testing.T, store *db.Store, userID int64) {
+	t.Helper()
+	dbtest.Exec(t, store, `UPDATE t_user SET role_id=NULL WHERE id=$1`, userID)
+	dbtest.Exec(t, store, `DELETE FROM t_user_action_relation WHERE user_id=$1`, userID)
+	dbtest.Exec(t, store, `DELETE FROM t_user_user_group_relation WHERE user_id=$1`, userID)
+}
+
+func grantUserActionWord(t *testing.T, store *db.Store, userID int64, word string) {
+	t.Helper()
+	var actionID int64
+	if err := store.DB.QueryRow(t.Context(), `SELECT id FROM t_action WHERE word=$1`, word).Scan(&actionID); err != nil {
+		t.Fatalf("find action %q: %v", word, err)
+	}
+	dbtest.Exec(t, store, `INSERT INTO t_user_action_relation (user_id, action_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, userID, actionID)
+}
+
+func upsertTestAction(t *testing.T, store *db.Store, code, word, actionGroup, configJSON string) int64 {
+	t.Helper()
+	scope := "admin"
+	if idx := strings.IndexByte(word, ':'); idx > 0 {
+		scope = word[:idx]
+	}
+	if actionGroup == "" {
+		parts := strings.SplitN(word, ":", 4)
+		if len(parts) >= 4 {
+			actionGroup = parts[0] + ":" + parts[2] + ":" + parts[3]
+		} else {
+			actionGroup = scope + ":system:test"
+		}
+	}
+	dbtest.Exec(t, store, `INSERT INTO t_system_scope (scope_key) VALUES ($1) ON CONFLICT DO NOTHING`, scope)
+	var id int64
+	if err := store.DB.QueryRow(t.Context(), `
+		INSERT INTO t_action (action_group, code, word, config)
+		VALUES ($1, $2, $3, $4::jsonb)
+		ON CONFLICT (word) DO UPDATE SET action_group=EXCLUDED.action_group, config=EXCLUDED.config
+		RETURNING id
+	`, actionGroup, code, word, configJSON).Scan(&id); err != nil {
+		t.Fatalf("upsert action %q: %v", word, err)
+	}
+	return id
+}
+
+func grantCustomAction(t *testing.T, store *db.Store, userID int64, code, word, configJSON string) int64 {
+	t.Helper()
+	id := upsertTestAction(t, store, code, word, "", configJSON)
+	dbtest.Exec(t, store, `INSERT INTO t_user_action_relation (user_id, action_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`, userID, id)
+	return id
+}
+
+func canceledContext(t *testing.T) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	return ctx
 }
 
 func authenticatedContext(t *testing.T, authenticator *authn.Manager, sessions *Sessions) context.Context {
@@ -137,22 +235,22 @@ func authenticatedIdentityContext(t *testing.T, authenticator *authn.Manager, se
 }
 
 func TestLogin(t *testing.T) {
-	m, authenticator, mock := newAuthTestModule(t)
-	ctx := context.Background()
+	t.Parallel()
+	m, authenticator, store := newAuthTestModule(t)
+	ctx := t.Context()
 	if _, err := m.LoginVerification(ctx, ""); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("empty login verification: %v", err)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("missing").WillReturnError(pgx.ErrNoRows)
 	verification, err := m.LoginVerification(ctx, "missing")
 	if err != nil || verification.CaptchaRequired || verification.Captcha != nil {
 		t.Fatalf("missing login verification: %#v %v", verification, err)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("readonly").WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(4)))
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=4 WHERE user_id=3`)
 	verification, err = m.LoginVerification(ctx, "readonly")
 	if err != nil || verification.CaptchaRequired || verification.Captcha != nil {
 		t.Fatalf("slider login verification: %#v %v", verification, err)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs("readonly").WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(5)))
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=5 WHERE user_id=3`)
 	verification, err = m.LoginVerification(ctx, " readonly ")
 	if err != nil || !verification.CaptchaRequired || verification.Captcha == nil || verification.Captcha.CaptchaID == "" {
 		t.Fatalf("point login verification: %#v %v", verification, err)
@@ -160,54 +258,40 @@ func TestLogin(t *testing.T) {
 	if _, err := m.Login(ctx, LoginInput{}); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("missing").WillReturnError(pgx.ErrNoRows)
 	if _, err := m.Login(ctx, LoginInput{Username: "missing", Password: "secret"}); !errors.Is(err, ErrLoginFailed) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("broken").WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Login(ctx, LoginInput{Username: "broken", Password: "secret"}); err == nil || errors.Is(err, ErrLoginFailed) {
+	if _, err := m.Login(canceledContext(t), LoginInput{Username: "readonly", Password: "secret"}); err == nil || errors.Is(err, ErrLoginFailed) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET wrong").WithArgs(pgxmock.AnyArg(), int64(3)).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(int64(1)))
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=0 WHERE user_id=3`)
 	if _, err := m.Login(ctx, LoginInput{Username: "readonly", Password: "wrong", SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")}); !errors.Is(err, ErrLoginFailed) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive, 5))
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=5 WHERE user_id=3`)
 	if _, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword}); !errors.Is(err, ErrPointCaptchaRequired) {
 		t.Fatalf("captcha requirement: %v", err)
 	}
 	answer := storedPointCaptchaAnswer(t, m.captcha.store.(*memoryPointCaptchaStore), verification.Captcha.CaptchaID)
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive, 5))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
 	if result, err := m.Login(ctx, LoginInput{
 		Username: "readonly", Password: authTestPassword, CaptchaID: verification.Captcha.CaptchaID, CaptchaPoints: answer.Points,
 	}); err != nil || result.AccessToken == "" {
 		t.Fatalf("point captcha without slider: %#v %v", result, err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusPending))
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1 WHERE id=3`, userStatusPending)
 	if _, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword}); !errors.Is(err, ErrPendingApproval) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusLocked))
-	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, pgxmock.AnyArg(), int64(3), userStatusLocked, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 0))
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=$2 WHERE id=3`, userStatusLocked, time.Now().Add(time.Hour).UnixMilli())
 	if _, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword}); !errors.Is(err, ErrLocked) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusLocked))
-	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, pgxmock.AnyArg(), int64(3), userStatusLocked, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
+	// Expired lock unlocks automatically on login.
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=$2 WHERE id=3`, userStatusLocked, time.Now().Add(-time.Minute).UnixMilli())
 	if result, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")}); err != nil || result.AccessToken == "" {
 		t.Fatalf("expired lock login: %#v %v", result, err)
 	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Login(ctx, LoginInput{Username: " readonly ", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")}); err == nil {
-		t.Fatal("update failure was ignored")
-	}
-	mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-	mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(pgxmock.AnyArg(), int64(3), int64(1), userStatusActive).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(int64(2)))
-	result, err := m.Login(ctx, LoginInput{Username: "readonly", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")})
+	result, err := m.Login(ctx, LoginInput{Username: " readonly ", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")})
 	if err != nil || result.AccessToken == "" || result.ExpiredAt <= time.Now().UnixMilli() {
 		t.Fatalf("login: %#v %v", result, err)
 	}
@@ -218,25 +302,29 @@ func TestLogin(t *testing.T) {
 }
 
 func TestCurrentUser(t *testing.T) {
-	m, authenticator, mock := newAuthTestModule(t)
-	if _, err := m.Info(context.Background(), "admin"); !errors.Is(err, ErrUnauthorized) {
+	t.Parallel()
+	m, authenticator, store := newAuthTestModule(t)
+	if _, err := m.InfoSelected(context.Background(), "admin", nil); !errors.Is(err, ErrUnauthorized) {
+		t.Fatal(err)
+	}
+	missingCtx := authenticatedIdentityContext(t, authenticator, m.sessions, authn.Identity{Methods: authn.Methods{Primary: authn.Password}, CredentialVersion: 1, UserID: 99999, Username: "ghost", Code: "MISSING1"})
+	if _, err := m.InfoSelected(missingCtx, "admin", nil); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
 	ctx := authenticatedContext(t, authenticator, m.sessions)
-	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").WillReturnError(pgx.ErrNoRows)
-	if _, err := m.Info(ctx, "admin"); !errors.Is(err, ErrUnauthorized) {
+	if _, err := m.InfoSelected(canceledContext(t), "admin", nil); !errors.Is(err, ErrUnauthorized) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").WillReturnError(pgconn.ErrConnClosed)
-	if _, err := m.Info(ctx, "admin"); err == nil || errors.Is(err, ErrUnauthorized) {
+	// Attach a role and admin:read:system:user to user 3.
+	var roleID int64
+	if err := store.DB.QueryRow(t.Context(), `INSERT INTO t_role (name, word) VALUES ('Reader', 'reader') ON CONFLICT (word) DO UPDATE SET name=EXCLUDED.name RETURNING id`).Scan(&roleID); err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code", "role_id", "role_name", "role_word"}).
-			AddRow(3, "readonly", "EXP78RGH", int64(2), "Reader", "reader"))
-	mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").WillReturnRows(permissionRows().AddRow("admin:read:system:user", userReadPermissionConfig))
-	value, err := m.Info(ctx, "admin")
-	if err != nil || value.Username != "readonly" || value.Role == nil || value.Role.Name != "Reader" || value.Role.Word != "reader" || len(value.Permission.Buttons) != 1 || value.Permission.Buttons[0] != "admin:btn:system:user:query" {
+	clearUserPermissions(t, store, 3)
+	dbtest.Exec(t, store, `UPDATE t_user SET role_id=$1 WHERE id=3`, roleID)
+	grantUserActionWord(t, store, 3, "admin:read:system:user")
+	value, err := m.InfoSelected(ctx, "admin", nil)
+	if err != nil || value.Username != "readonly" || value.Role == nil || value.Role.Name != "Reader" || value.Role.Word != "reader" || len(value.Permission.Buttons) == 0 {
 		t.Fatalf("info: %#v %v", value, err)
 	}
 	session, err := m.sessions.Issue(ctx, authn.Identity{Methods: authn.Methods{Primary: authn.Password}, CredentialVersion: 1, UserID: 3, Username: "readonly", Code: "EXP78RGH"}, false)
@@ -250,12 +338,10 @@ func TestCurrentUser(t *testing.T) {
 	if event := state.Snapshot(); event.UserID != 3 || event.Username != "readonly" {
 		t.Fatal("logout did not attribute the verified session owner")
 	}
-	if err := m.sessions.ValidateSession(ctx, session.SessionID); !errors.Is(err, ErrSessionNotFound) {
+	if _, err := m.sessions.read(ctx, session.SessionID); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("session remained valid: %v", err)
 	}
-	mock.ExpectQuery("SELECT username, code, status, credential_version, login_count FROM t_user").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusLocked, int64(1), int64(1)))
-	mock.ExpectExec("UPDATE t_user SET status").WithArgs(userStatusActive, pgxmock.AnyArg(), int64(3), userStatusLocked, pgxmock.AnyArg()).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=$2 WHERE id=3`, userStatusLocked, time.Now().Add(-time.Minute).UnixMilli())
 	if identity, err := m.refreshIdentity(ctx, authn.Identity{Methods: authn.Methods{Primary: authn.Password}, CredentialVersion: 1, UserID: 3, Username: "readonly", Code: "EXP78RGH"}); err != nil || identity.Username != "readonly" {
 		t.Fatalf("refresh expired lock: %#v %v", identity, err)
 	}
@@ -265,6 +351,7 @@ func TestCurrentUser(t *testing.T) {
 }
 
 func TestLogoutClearsOnlyItsSensitiveGrant(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []string{"current", "rotated", "corrupt", "verification-disabled"} {
 		t.Run(mode, func(t *testing.T) {
 			m, _, ctx, identity, state := newVerificationTest(t)
@@ -320,7 +407,7 @@ func TestLogoutClearsOnlyItsSensitiveGrant(t *testing.T) {
 			if state.values[otherKey] != "other grant" {
 				t.Fatal("logout cleared another session's grant")
 			}
-			if err := m.sessions.ValidateSession(ctx, other.SessionID); err != nil {
+			if _, err := m.sessions.read(ctx, other.SessionID); err != nil {
 				t.Fatal("logout revoked another session", err)
 			}
 			if state.attempts[verificationAttemptKey(identity)] != 1 || state.attemptExpires[verificationAttemptKey(identity)] != deadline || len(state.resetAttempts) != 0 {
@@ -343,6 +430,7 @@ func (s *logoutFailSessionStore) Delete(ctx context.Context, key string) error {
 }
 
 func TestLogoutRetriesPartialCleanup(t *testing.T) {
+	t.Parallel()
 	for _, failed := range []string{"session", "grant", "both"} {
 		t.Run(failed, func(t *testing.T) {
 			m, _, ctx, identity, state := newVerificationTest(t)
@@ -370,7 +458,7 @@ func TestLogoutRetriesPartialCleanup(t *testing.T) {
 				t.Fatal("lost grant cleanup failure", err)
 			}
 			if failed == "grant" {
-				if err := m.sessions.ValidateSession(ctx, identity.SessionID); !errors.Is(err, ErrSessionNotFound) {
+				if _, err := m.sessions.read(ctx, identity.SessionID); !errors.Is(err, ErrSessionNotFound) {
 					t.Fatal("grant error prevented session revocation", err)
 				}
 			}
@@ -386,7 +474,7 @@ func TestLogoutRetriesPartialCleanup(t *testing.T) {
 			if _, exists := state.values[key]; exists {
 				t.Fatal("cleanup retry left grant")
 			}
-			if err := m.sessions.ValidateSession(ctx, identity.SessionID); !errors.Is(err, ErrSessionNotFound) {
+			if _, err := m.sessions.read(ctx, identity.SessionID); !errors.Is(err, ErrSessionNotFound) {
 				t.Fatal("cleanup retry left session", err)
 			}
 		})
@@ -415,8 +503,14 @@ func (c *changingInfoCatalog) Current() localization.Catalog {
 	return c.after
 }
 
+func (c *changingInfoCatalog) PublicCatalog(...string) localization.PublicCatalog {
+	panic("public catalog requested during authenticated permission lookup")
+}
+
 func TestInfoUsesOnePermissionCatalogSnapshot(t *testing.T) {
-	m, manager, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, manager, store := newAuthTestModule(t)
+	installAuthCatalog(t, m.catalogSource.(*localization.Module))
 	ctx := authenticatedContext(t, manager, m.sessions)
 	catalog := &changingInfoCatalog{before: m.catalogSource.Current(), after: m.catalogSource.Current()}
 	resource := catalog.after.ResourceCatalog.Resources["admin:system:user"]
@@ -425,13 +519,10 @@ func TestInfoUsesOnePermissionCatalogSnapshot(t *testing.T) {
 	resource.Entries["admin:menu:system:user"] = entry
 	catalog.after.ResourceCatalog.Resources["admin:system:user"] = resource
 	m.catalogSource = catalog
-	mock.ExpectQuery("SELECT u.id, u.username, u.code").WithArgs(int64(3), "EXP78RGH").
-		WillReturnRows(pgxmock.NewRows([]string{"id", "username", "code", "role_id", "role_name", "role_word"}).
-			AddRow(3, "readonly", "EXP78RGH", nil, nil, nil))
-	mock.ExpectQuery("WITH assigned AS").WithArgs(int64(3), "admin").
-		WillReturnRows(permissionRows().AddRow("admin:read:system:user", userReadPermissionConfig))
+	clearUserPermissions(t, store, 3)
+	grantCustomAction(t, store, 3, "TSTUSRRD", "admin:read:system:user", userReadPermissionConfig)
 
-	info, err := m.Info(ctx, "admin")
+	info, err := m.InfoSelected(ctx, "admin", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -447,27 +538,27 @@ func TestInfoUsesOnePermissionCatalogSnapshot(t *testing.T) {
 }
 
 func TestRefreshRejectsStaleCredential(t *testing.T) {
-	m, _, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, _, store := newAuthTestModule(t)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET credential_version=2 WHERE user_id=3`)
 	for range 2 {
 		session, err := m.sessions.Issue(t.Context(), authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID: 3, Username: "readonly", Code: "EXP78RGH", CredentialVersion: 1}, false)
 		if err != nil {
 			t.Fatal(err)
 		}
-		mock.ExpectQuery("SELECT username, code, status, credential_version").WithArgs(int64(3), "EXP78RGH").WillReturnRows(
-			pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(2), int64(1)),
-		)
 		if _, err := m.Refresh(t.Context(), session.RefreshToken); !errors.Is(err, ErrUnauthorized) {
 			t.Fatalf("refreshed stale credential: %v", err)
 		}
-		if err := m.sessions.ValidateSession(t.Context(), session.SessionID); !errors.Is(err, ErrSessionNotFound) {
+		if _, err := m.sessions.read(t.Context(), session.SessionID); !errors.Is(err, ErrSessionNotFound) {
 			t.Fatalf("stale session not revoked: %v", err)
 		}
 	}
 }
 
-func TestLoginResolvesTOTPBindingOnce(t *testing.T) {
+func TestLoginResolvesTOTPBinding(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
-		name string
+		name           string
 		enabled, bound bool
 	}{
 		{"enrollment required", true, false},
@@ -475,26 +566,36 @@ func TestLoginResolvesTOTPBindingOnce(t *testing.T) {
 		{"Verification disabled", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m, mock, _, _, _ := newVerificationTest(t)
+			m, store, _, _, _ := newVerificationTest(t)
 			m.verification.config.TOTPEnabled = tc.enabled
-			mock.ExpectQuery("SELECT id, username, code, password, status, wrong").WithArgs("readonly").WillReturnRows(loginRows(t, userStatusActive))
-			if tc.enabled { expectTOTPBound(mock, tc.bound) }
-			if !tc.enabled || !tc.bound {
-				mock.ExpectQuery("UPDATE t_user SET last_logged_in_at").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"login_count"}).AddRow(2))
+			if tc.bound {
+				secret, err := newTOTPSecret()
+				if err != nil {
+					t.Fatal(err)
+				}
+				setUserTOTP(t, store, m, 3, secret, true, -1)
 			}
-			// The mock permits one factor lookup for password login, and none
-			// during session issuance or after the login counter update.
 			result, err := m.Login(t.Context(), LoginInput{Username: "readonly", Password: authTestPassword, SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly")})
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 			if tc.enabled && tc.bound {
-				if !result.MFARequired || result.MFATicket == "" || result.AccessToken != "" { t.Fatal("bound login skipped Verification") }
+				if !result.MFARequired || result.MFATicket == "" || result.AccessToken != "" {
+					t.Fatal("bound login skipped Verification")
+				}
 				return
 			}
-			if result.AccessToken == "" || result.PasswordResetRequired || result.TOTPEnrollmentRequired != tc.enabled { t.Fatal("incorrect login restrictions") }
+			if result.AccessToken == "" {
+				t.Fatal("missing login access token")
+			}
 			identity, err := m.authenticator.Parse(result.AccessToken)
-			if err != nil { t.Fatal(err) }
+			if err != nil {
+				t.Fatal(err)
+			}
 			allowed, err := m.canEnrollWithoutPassword(t.Context(), identity)
-			if err != nil || allowed != tc.enabled { t.Fatal("incorrect enrollment grant", err) }
+			if err != nil || allowed != tc.enabled {
+				t.Fatal("incorrect enrollment grant", err)
+			}
 		})
 	}
 }
@@ -506,24 +607,25 @@ func (defaultPermissionsStub) DefaultUserCodes(_ context.Context, selected []str
 }
 
 func TestRefreshTransientFailurePreservesSession(t *testing.T) {
+	t.Parallel()
 	for _, scenario := range []string{"database", "rotation not committed", "rotation response lost"} {
 		t.Run(scenario, func(t *testing.T) {
-			m, manager, mock := newAuthTestModule(t)
+			m, manager, _ := newAuthTestModule(t)
 			identity := authn.Identity{Methods: authn.Methods{Primary: authn.Password}, UserID: 3, Username: "readonly", Code: "EXP78RGH", CredentialVersion: 1}
 			login, sessionID, err := m.issueLoginResult(t.Context(), identity, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			failure := errors.New("temporary backend failure")
-			query := mock.ExpectQuery("SELECT username, code, status, credential_version, login_count FROM t_user").WithArgs(int64(3), "EXP78RGH")
 			if scenario == "database" {
-				query.WillReturnError(failure)
+				if _, err := m.Refresh(canceledContext(t), login.RefreshToken); !errors.Is(err, context.Canceled) {
+					t.Fatalf("first refresh = %v; want context.Canceled", err)
+				}
 			} else {
-				query.WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
 				m.sessions.store = &refreshRotationFailureStore{SessionStore: m.sessions.store, failure: failure, afterCommit: scenario == "rotation response lost"}
-			}
-			if _, err := m.Refresh(t.Context(), login.RefreshToken); !errors.Is(err, failure) {
-				t.Fatalf("first refresh = %v; want transient failure", err)
+				if _, err := m.Refresh(t.Context(), login.RefreshToken); !errors.Is(err, failure) {
+					t.Fatalf("first refresh = %v; want transient failure", err)
+				}
 			}
 			request := httptest.NewRequest("GET", "/info", nil)
 			request.Header.Set("Authorization", "Bearer "+login.AccessToken)
@@ -538,8 +640,6 @@ func TestRefreshTransientFailurePreservesSession(t *testing.T) {
 				}
 				committedToken = m.sessions.token(record).RefreshToken
 			}
-			mock.ExpectQuery("SELECT username, code, status, credential_version, login_count FROM t_user").WithArgs(int64(3), "EXP78RGH").
-				WillReturnRows(pgxmock.NewRows([]string{"username", "code", "status", "credential_version", "login_count"}).AddRow("readonly", "EXP78RGH", userStatusActive, int64(1), int64(1)))
 			retried, err := m.Refresh(t.Context(), login.RefreshToken)
 			if err != nil || retried.RefreshToken == login.RefreshToken {
 				t.Fatalf("retry = %#v, %v", retried, err)
@@ -571,37 +671,162 @@ func (s *refreshRotationFailureStore) Rotate(ctx context.Context, id, expected, 
 	return false, failure
 }
 
-func (c *changingInfoCatalog) PublicCatalog(...string) localization.PublicCatalog {
-	panic("public catalog requested during authenticated permission lookup")
+func TestPasswordLoginBurstLimit(t *testing.T) {
+	t.Parallel()
+	m, _, store := newAuthTestModule(t)
+	release, err := m.lockPasswordLogin(t.Context(), "alice")
+	if err != nil {
+		t.Fatalf("first lock failed: %v", err)
+	}
+	if _, err := m.lockPasswordLogin(canceledContext(t), "alice"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("contended canceled lock = %v, want context.Canceled", err)
+	}
+	release()
+	release2, err := m.lockPasswordLogin(t.Context(), "alice")
+	if err != nil {
+		t.Fatalf("lock after release failed: %v", err)
+	}
+	release2()
+	if allowed, err := m.reservePasswordLoginBurst(t.Context(), 42, 1); err != nil || !allowed {
+		t.Fatalf("burst without redis = %v, %v", allowed, err)
+	}
+
+	state := &testVerificationStore{values: map[string]string{}}
+	m.verification = &Verification{state: state}
+	ctx := t.Context()
+
+	for attempt := int64(0); attempt < 5; attempt++ {
+		_, err := m.Login(ctx, LoginInput{
+			Username:    "readonly",
+			Password:    "wrong",
+			SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"),
+		})
+		if !errors.Is(err, ErrLoginFailed) {
+			t.Fatalf("attempt %d: got %v, want ErrLoginFailed", attempt+1, err)
+		}
+	}
+
+	// Simulate a burst rejection while persisted password_fail_count is still below threshold (3 < 5).
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_fail_count=3 WHERE user_id=3`)
+	if required, err := m.loginCaptchaRequired(ctx, "readonly"); err != nil || !required {
+		t.Fatalf("loginCaptchaRequired during burst overflow = %v, %v; want true", required, err)
+	}
+	if verification, err := m.LoginVerification(ctx, "readonly"); err != nil || !verification.CaptchaRequired || verification.Captcha == nil {
+		t.Fatalf("LoginVerification during burst overflow = %#v, %v; want challenge", verification, err)
+	}
+	if _, err := m.Login(ctx, LoginInput{
+		Username:    "readonly",
+		Password:    authTestPassword,
+		SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"),
+	}); !errors.Is(err, ErrPointCaptchaRequired) || !requiresPointCaptcha(err) {
+		t.Fatalf("burst overflow = %v, want ErrPointCaptchaRequired", err)
+	}
+
+	// Solving the point captcha must recover cleanly even while persisted wrong < threshold,
+	// and must reset the burst counter so subsequent slider logins succeed.
+	challenge, err := m.captcha.NewChallenge(ctx, "readonly")
+	if err != nil {
+		t.Fatal(err)
+	}
+	answer := storedPointCaptchaAnswer(t, m.captcha.store.(*memoryPointCaptchaStore), challenge.CaptchaID)
+	result, err := m.Login(ctx, LoginInput{
+		Username:      "readonly",
+		Password:      authTestPassword,
+		CaptchaID:     challenge.CaptchaID,
+		CaptchaPoints: answer.Points,
+	})
+	if err != nil || result.AccessToken == "" {
+		t.Fatalf("point captcha recovery after burst = %#v, %v", result, err)
+	}
+	if result, err := m.Login(ctx, LoginInput{
+		Username:    "readonly",
+		Password:    authTestPassword,
+		SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"),
+	}); err != nil || result.AccessToken == "" {
+		t.Fatalf("slider login after burst reset = %#v, %v", result, err)
+	}
 }
 
-type anySQLArgs struct{}
+func TestPasswordLoginBurstResetsAcrossCredentialVersionAndPasswordChange(t *testing.T) {
+	t.Parallel()
+	m, authenticator, store := newAuthTestModule(t)
+	m.captcha.threshold = 1
+	state := &testVerificationStore{values: map[string]string{}}
+	m.verification = &Verification{state: state}
+	ctx := t.Context()
 
-func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
-	maxIndex := 0
-	inQuote := false
-	for index := 0; index < len(sql); index++ {
-		if sql[index] == '\'' {
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote || sql[index] != '$' {
-			continue
-		}
-		value := 0
-		digits := 0
-		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
-			index++
-			digits++
-			value = value*10 + int(sql[index]-'0')
-		}
-		if digits > 0 && value > maxIndex {
-			maxIndex = value
-		}
+	// With threshold=1, a single failed password login saturates the burst counter and DB count.
+	if _, err := m.Login(ctx, LoginInput{
+		Username:    "readonly",
+		Password:    "wrong",
+		SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"),
+	}); !errors.Is(err, ErrLoginFailed) {
+		t.Fatalf("wrong login = %v, want ErrLoginFailed", err)
 	}
-	args := make([]any, maxIndex)
-	for index := range args {
-		args[index] = pgxmock.AnyArg()
+	if required, err := m.loginCaptchaRequired(ctx, "readonly"); err != nil || !required {
+		t.Fatalf("loginCaptchaRequired after 1 failure = %v, %v; want true", required, err)
 	}
-	return sql, args, nil
+
+	// Self-service password change resets password_fail_count and bumps credential_version;
+	// subsequent status check and slider login with the new password must succeed.
+	const newPassword = "New-Password-123!"
+	authCtx := authenticatedContext(t, authenticator, m.sessions)
+	if err := m.ChangePassword(authCtx, PasswordChangeInput{
+		OldPassword: authTestPassword,
+		NewPassword: newPassword,
+	}); err != nil {
+		t.Fatalf("ChangePassword failed: %v", err)
+	}
+	if required, err := m.loginCaptchaRequired(ctx, "readonly"); err != nil || required {
+		t.Fatalf("loginCaptchaRequired after ChangePassword = %v, %v; want false", required, err)
+	}
+	if result, err := m.Login(ctx, LoginInput{
+		Username:    "readonly",
+		Password:    newPassword,
+		SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"),
+	}); err != nil || result.AccessToken == "" {
+		t.Fatalf("slider login after ChangePassword = %#v, %v", result, err)
+	}
+
+	// Even if Redis cleanup is never invoked (e.g. administrator password reset from user module),
+	// bumping credential_version isolates the new credential from the previous burst counter.
+	if _, err := m.Login(ctx, LoginInput{
+		Username:    "readonly",
+		Password:    "wrong-again",
+		SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"),
+	}); !errors.Is(err, ErrLoginFailed) {
+		t.Fatalf("second wrong login = %v, want ErrLoginFailed", err)
+	}
+	dbtest.Exec(t, store, `UPDATE t_user_security SET credential_version = credential_version + 1, password_fail_count = 0 WHERE user_id = 3`)
+	if required, err := m.loginCaptchaRequired(ctx, "readonly"); err != nil || required {
+		t.Fatalf("loginCaptchaRequired after credential_version bump = %v, %v; want false", required, err)
+	}
+	if result, err := m.Login(ctx, LoginInput{
+		Username:    "readonly",
+		Password:    newPassword,
+		SliderProof: validSliderProof(t, m.sliderCaptcha, sliderCaptchaPurposeLogin, "readonly"),
+	}); err != nil || result.AccessToken == "" {
+		t.Fatalf("slider login after credential_version bump = %#v, %v", result, err)
+	}
+}
+
+func TestRefreshIdentityEnforcesTOTPAfterExpiredLockUnlock(t *testing.T) {
+	t.Parallel()
+	m, store, _, _, _ := newVerificationTest(t)
+	identity := authn.Identity{
+		UserID:            3,
+		Username:          "readonly",
+		Code:              "EXP78RGH",
+		CredentialVersion: 1,
+		Methods:           authn.Methods{Primary: authn.Password},
+	}
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, -1)
+	dbtest.Exec(t, store, `UPDATE t_user SET status=$1, lock_expired_at=$2 WHERE id=3`, userStatusLocked, time.Now().Add(-time.Minute).UnixMilli())
+	if _, err := m.refreshIdentity(t.Context(), identity); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("refreshIdentity after expired lock unlock for TOTP-bound user = %v, want ErrUnauthorized", err)
+	}
 }

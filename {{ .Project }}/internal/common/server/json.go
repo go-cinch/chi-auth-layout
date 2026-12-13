@@ -55,7 +55,3 @@ func WriteError(w http.ResponseWriter, r *http.Request, status int, err error) {
 	w.Header().Set("Content-Language", i18n.Locale(r.Context(), r.Header.Get("Accept-Language")))
 	WriteJSON(w, status, ErrorResponse{ErrorCode: apperror.Code(err), Msg: ErrorMessage(r, err)})
 }
-
-func WriteNoContent(w http.ResponseWriter) {
-	w.WriteHeader(http.StatusNoContent)
-}

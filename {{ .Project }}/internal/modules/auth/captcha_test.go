@@ -66,6 +66,7 @@ func storedPointCaptchaAnswer(t *testing.T, store *memoryPointCaptchaStore, id s
 }
 
 func TestPointCaptchaChallengeAndVerify(t *testing.T) {
+	t.Parallel()
 	store := NewMemoryPointCaptchaStore().(*memoryPointCaptchaStore)
 	manager := newPointCaptchaTestManager(t, store)
 	if manager.Required(4) || !manager.Required(5) {
@@ -134,6 +135,7 @@ func TestPointCaptchaChallengeAndVerify(t *testing.T) {
 }
 
 func TestPointCaptchaSkipAnswer(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"verify", "check", "verify-password", "check-password"} {
 		t.Run(operation, func(t *testing.T) {
 			for _, enabled := range []bool{false, true} {
@@ -171,6 +173,7 @@ func TestPointCaptchaSkipAnswer(t *testing.T) {
 }
 
 func TestPointCaptchaE2ETestSkipsOnlyTheAnswer(t *testing.T) {
+	t.Parallel()
 	store := NewMemoryPointCaptchaStore().(*memoryPointCaptchaStore)
 	manager, err := NewPointCaptcha(store, newPointCaptchaTestDictionary(), 1, time.Minute, 300, 180, 20, true)
 	if err != nil {
@@ -195,6 +198,7 @@ func TestPointCaptchaE2ETestSkipsOnlyTheAnswer(t *testing.T) {
 }
 
 func TestPointCaptchaCheckRejectsWrongOrderAndPreservesCorrectAnswer(t *testing.T) {
+	t.Parallel()
 	store := NewMemoryPointCaptchaStore().(*memoryPointCaptchaStore)
 	manager := newPointCaptchaTestManager(t, store)
 	answer := pointCaptchaAnswer{
@@ -229,6 +233,7 @@ func TestPointCaptchaCheckRejectsWrongOrderAndPreservesCorrectAnswer(t *testing.
 }
 
 func TestPointCaptchaRefreshAndStores(t *testing.T) {
+	t.Parallel()
 	store := NewMemoryPointCaptchaStore().(*memoryPointCaptchaStore)
 	manager := newPointCaptchaTestManager(t, store)
 	challenge, err := manager.NewChallenge(t.Context(), "readonly")
@@ -260,6 +265,7 @@ func TestPointCaptchaRefreshAndStores(t *testing.T) {
 }
 
 func TestPointCaptchaPurposeBinding(t *testing.T) {
+	t.Parallel()
 	manager, err := NewPointCaptcha(NewMemoryPointCaptchaStore(), newPointCaptchaTestDictionary(), 1, time.Minute, 300, 180, 20, false)
 	if err != nil {
 		t.Fatal(err)
@@ -278,6 +284,7 @@ func TestPointCaptchaPurposeBinding(t *testing.T) {
 }
 
 func TestNewPointCaptchaValidation(t *testing.T) {
+	t.Parallel()
 	validStore := NewMemoryPointCaptchaStore()
 	validDictionary := newPointCaptchaTestDictionary()
 	for name, item := range map[string]struct {
@@ -311,6 +318,7 @@ func (s failingCaptchaStore) Put(_ context.Context, _, _ string, _ time.Duration
 func (s failingCaptchaStore) Take(_ context.Context, _ string) (string, error) { return "", s.err }
 
 func TestPointCaptchaStoreFailures(t *testing.T) {
+	t.Parallel()
 	expected := errors.New("store unavailable")
 	manager := newPointCaptchaTestManager(t, failingCaptchaStore{err: expected})
 	if _, err := manager.NewChallenge(t.Context(), "readonly"); !errors.Is(err, expected) {
@@ -324,8 +332,30 @@ func TestPointCaptchaStoreFailures(t *testing.T) {
 	}
 }
 
+func TestMemoryPointCaptchaStoreCapacityCap(t *testing.T) {
+	t.Parallel()
+	now := time.Date(2026, time.September, 21, 0, 0, 0, 0, time.UTC)
+	captchas := NewMemoryPointCaptchaStore().(*memoryPointCaptchaStore)
+	captchas.capacity = 2
+	captchas.now = func() time.Time { return now }
+	if err := captchas.Put(t.Context(), "p1", "v1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := captchas.Put(t.Context(), "p2", "v2", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := captchas.Put(t.Context(), "p3", "v3", time.Minute); !errors.Is(err, ErrPointCaptchaCapacityExceeded) {
+		t.Fatalf("captcha capacity exceeded = %v", err)
+	}
+	now = now.Add(2 * time.Minute)
+	if err := captchas.Put(t.Context(), "p3", "v3", time.Minute); err != nil {
+		t.Fatalf("captcha put after expiry = %v", err)
+	}
+}
+
 {{ if .Computed.enable_redis_final -}}
 func TestRedisPointCaptchaStore(t *testing.T) {
+	t.Parallel()
 	client := &fakeRedisChallengeClient{values: make(map[string]string)}
 	store := NewRedisPointCaptchaStore(client)
 	if err := store.Put(t.Context(), "abc", "answer", time.Minute); err != nil {

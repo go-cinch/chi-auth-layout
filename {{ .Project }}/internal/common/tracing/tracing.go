@@ -27,11 +27,6 @@ func TraceIDFromContext(ctx context.Context) string {
 	return traceID
 }
 
-func SpanIDFromContext(ctx context.Context) string {
-	_, spanID := IDsFromContext(ctx)
-	return spanID
-}
-
 func SpanContextFromTraceIDHeader(header http.Header) (oteltrace.SpanContext, bool) {
 	return SpanContextFromTraceID(strings.TrimSpace(header.Get(HeaderTraceID)))
 }

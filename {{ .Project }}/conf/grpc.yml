@@ -3,4 +3,4 @@ grpc:
   # Default timeout for unary calls; streams retain the client's deadline.
   timeout: 30s
   shutdownTimeout: 10s
-  reflection: true
+  reflection: false

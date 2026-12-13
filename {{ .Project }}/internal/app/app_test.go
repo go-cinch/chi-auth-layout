@@ -51,7 +51,11 @@ func TestNewRejectsAmbiguousAuthenticationPath(t *testing.T) {
 func writeConfig(t *testing.T, content string) string {
 	t.Helper()
 	dir := t.TempDir()
- if !strings.Contains(content, "server:\n") { content = "server:\n  env: test\n  name: auth\n" + content } else { content = strings.Replace(content, "server:\n", "server:\n  env: test\n", 1) }
+	if !strings.Contains(content, "server:\n") {
+		content = "server:\n  env: test\n  name: auth\n" + content
+	} else {
+		content = strings.Replace(content, "server:\n", "server:\n  env: test\n", 1)
+	}
 	if err := os.WriteFile(filepath.Join(dir, "config.yml"), []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -13,7 +13,6 @@ import (
 
 type schemaNode struct {
 	types      map[string]bool
-	intFormat  string
 	nullable   bool
 	dateTimeOK bool
 	strCount   int
@@ -121,11 +120,7 @@ func (s *schemaNode) toOpenAPI() map[string]any {
 func (s *schemaNode) renderSingleType(t string) map[string]any {
 	switch t {
 	case "integer":
-		format := s.intFormat
-		if format == "" {
-			format = "int64"
-		}
-		return map[string]any{"type": "integer", "format": format}
+		return map[string]any{"type": "integer", "format": "int64"}
 	case "string":
 		out := map[string]any{"type": "string"}
 		if s.strCount > 0 && s.dateTimeOK {

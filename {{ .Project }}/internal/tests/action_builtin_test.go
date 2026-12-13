@@ -10,16 +10,17 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/modules/action"
-	"{{ .Computed.module_name_final }}/internal/modules/dictionary"
+	"{{ .Computed.module_name_final }}/internal/modules/metadata"
 )
 
 func TestActionBuiltinOperationConstraintPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	insert := func(scope, operation, builtinJSON string) error {
 		t.Helper()
-		config := `{"bindings":[],"ui":[],"endpoints":[]}`
+		config := `{"bindings":[]}`
 		if builtinJSON != "" {
-			config = `{"ui":[],"endpoints":[],"builtin":` + builtinJSON + `}`
+			config = `{"builtin":` + builtinJSON + `,"resource_keys":[]}`
 		}
 		_, err := store.DB.Exec(t.Context(), `INSERT INTO t_action(action_group,code,word,config) VALUES($1,$2,$3,$4)`, scope+":system:access", fmt.Sprintf("BILT%04d", len(scope)), scope+":"+operation+":system:access", config)
 		return err
@@ -29,7 +30,7 @@ func TestActionBuiltinOperationConstraintPostgres(t *testing.T) {
 		valid                    bool
 	}{
 		{"ordinary", "read", "", true},
-		{"all", "all", `"all"`, true},
+		{"all rejected", "all", `"all"`, false},
 		{"default", "default", `"default"`, true},
 		{"read all mismatch", "read", `"all"`, false},
 		{"read default mismatch", "read", `"default"`, false},
@@ -43,6 +44,9 @@ func TestActionBuiltinOperationConstraintPostgres(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			scope := "check" + strings.Repeat("x", index)
+			if _, err := store.DB.Exec(t.Context(), `INSERT INTO t_system_scope (scope_key, enabled, sort) VALUES ($1, FALSE, $2) ON CONFLICT (scope_key) DO NOTHING`, scope, 100+index); err != nil {
+				t.Fatal(err)
+			}
 			err := insert(scope, test.operation, test.builtin)
 			if test.valid {
 				if err != nil {
@@ -59,19 +63,20 @@ func TestActionBuiltinOperationConstraintPostgres(t *testing.T) {
 }
 
 func TestUpdateBuiltinAllPreservesStoredMarkerPostgres(t *testing.T) {
+	t.Parallel()
 	store := permissionDatabase(t)
 	localizer := testLocalization(t, store)
 	limits, _ := pagination.New(100, 100)
 	actions := action.New(store, limits, localizer)
-	dictionaries, err := dictionary.New(store, dictionary.NewMemoryValueCache(), dictionary.CacheTTL, limits, localizer)
+	metaModule, err := metadata.New(store, localizer)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := dictionaries.LoadLocalization(t.Context()); err != nil {
+	if err := metaModule.LoadLocalization(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	actions.SetDefinitionCatalog(dictionaries)
-	actions.SetNameLocalization(dictionaries)
+	actions.SetDefinitionCatalog(metaModule)
+	actions.SetNameLocalization(metaModule)
 	word := "admin:all:system:all"
 	value, err := actions.Update(t.Context(), 1, action.UpdateActionInput{Word: &word, Names: map[string]string{"en-US": "All permissions revised"}})
 	if err != nil {
@@ -88,7 +93,7 @@ func TestUpdateBuiltinAllPreservesStoredMarkerPostgres(t *testing.T) {
 	if err := json.Unmarshal(raw, &config); err != nil {
 		t.Fatal(err)
 	}
-	if config.Builtin != "" || config.PermissionScope != "*" || config.Bindings == nil || config.UI == nil || len(config.UI) != 0 || config.Endpoints == nil || len(config.Endpoints) != 0 {
+	if config.Builtin != "" || config.PermissionScope != "*" || config.Bindings == nil || config.UI != nil || config.Endpoints != nil {
 		t.Fatalf("stored all changed: %s", raw)
 	}
 	// A detail response may contain expanded arrays; submitting it must still persist a marker.

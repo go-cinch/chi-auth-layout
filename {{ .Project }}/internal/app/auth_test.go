@@ -50,7 +50,7 @@ func TestEmailQueueEndpointConfiguration(t *testing.T) {
 			cfg.Email.SkipDelivery = true
 			cfg.Auth.Testing.EmailQueueEndpoint = tc.enabled
 			cfg.Auth.Testing.EmailQueueToken = tc.token
-			cfg.Auth.Session.Jwt.Key = strings.Repeat("s", 32)
+			cfg.Auth.Session.JWT.Key = strings.Repeat("s", 32)
 			cfg.Auth.Email.CodeTTL = time.Minute
 			cfg.Auth.Email.ResendInterval = time.Second
 			cfg.Auth.Email.MaxAttempts = 3

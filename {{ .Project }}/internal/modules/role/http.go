@@ -188,13 +188,6 @@ func (m *Module) list(w http.ResponseWriter, r *http.Request) {
 		server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
 		return
 	}
-	if values, provided := query["group_exact"]; provided {
-		if len(values) != 1 {
-			server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)
-			return
-		}
-		input.GroupExact = &values[0]
-	}
 	if values, provided := query["groups_all"]; provided {
 		if len(values) != 1 {
 			server.WriteError(w, r, http.StatusBadRequest, apperror.InvalidQuery)

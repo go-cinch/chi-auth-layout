@@ -82,17 +82,17 @@ type EncryptedPasswordChangeInput struct {
 }
 
 type loginCredential struct {
-    Method string `json:"method,omitempty"`
-    BrowserUUID string `json:"browser_uuid,omitempty"`
-    VerificationID string `json:"verification_id,omitempty"`
-    VerificationCode string `json:"verification_code,omitempty"`
-	ChallengeID   string         `json:"challenge_id"`
-	Username      string         `json:"username"`
-	Password      string         `json:"password"`
-	RememberMe    bool           `json:"remember_me"`
-	CaptchaID     string         `json:"captcha_id,omitempty"`
-	CaptchaPoints []CaptchaPoint `json:"captcha_points,omitempty"`
-	SliderProof   string         `json:"slider_proof,omitempty"`
+	Method           string         `json:"method,omitempty"`
+	BrowserUUID      string         `json:"browser_uuid,omitempty"`
+	VerificationID   string         `json:"verification_id,omitempty"`
+	VerificationCode string         `json:"verification_code,omitempty"`
+	ChallengeID      string         `json:"challenge_id"`
+	Username         string         `json:"username"`
+	Password         string         `json:"password"`
+	RememberMe       bool           `json:"remember_me"`
+	CaptchaID        string         `json:"captcha_id,omitempty"`
+	CaptchaPoints    []CaptchaPoint `json:"captcha_points,omitempty"`
+	SliderProof      string         `json:"slider_proof,omitempty"`
 }
 
 type registerCredential struct {
@@ -229,7 +229,7 @@ func (c *Credentials) Open(ctx context.Context, input EncryptedLoginInput) (Logi
 	}
 	return LoginInput{
 		Username: payload.Username, Password: payload.Password, RememberMe: payload.RememberMe,
-        Method: payload.Method, BrowserUUID: payload.BrowserUUID, VerificationID: payload.VerificationID, VerificationCode: payload.VerificationCode,
+		Method: payload.Method, BrowserUUID: payload.BrowserUUID, VerificationID: payload.VerificationID, VerificationCode: payload.VerificationCode,
 		CaptchaID: payload.CaptchaID, CaptchaPoints: payload.CaptchaPoints, SliderProof: payload.SliderProof,
 	}, nil
 }
@@ -341,9 +341,9 @@ func decodeLoginCredential(plaintext []byte) (loginCredential, error) {
 		return loginCredential{}, errors.New("login credential must contain one JSON object")
 	}
 	if payload.ChallengeID == "" || payload.Username == "" ||
-        ((payload.Method == "" || payload.Method == "password") && (payload.Password == "" || payload.VerificationCode != "")) ||
-        (payload.Method == "email_code" && (payload.Password != "" || payload.VerificationID == "" || len(payload.VerificationCode) != 6 || !browserUUIDPattern.MatchString(payload.BrowserUUID))) ||
-        (payload.Method != "" && payload.Method != "password" && payload.Method != "email_code") {
+		((payload.Method == "" || payload.Method == "password") && (payload.Password == "" || payload.VerificationCode != "")) ||
+		(payload.Method == "email_code" && (payload.Password != "" || payload.VerificationID == "" || len(payload.VerificationCode) != 6 || !browserUUIDPattern.MatchString(payload.BrowserUUID))) ||
+		(payload.Method != "" && payload.Method != "password" && payload.Method != "email_code") {
 		return loginCredential{}, errors.New("login credential fields are required")
 	}
 	if len(payload.CaptchaID) > 128 || len(payload.CaptchaPoints) > pointCaptchaMaxTargetCount {
@@ -436,27 +436,62 @@ func readRSAPrivateKey(path string) (*rsa.PrivateKey, error) {
 	return privateKey, nil
 }
 
+const defaultMemoryChallengeCapacity = 10000
+
+var ErrChallengeCapacityExceeded = errors.New("credential challenge store capacity exceeded")
+
 type memoryChallenge struct {
 	keyID     string
 	expiredAt time.Time
 }
 
 type memoryChallengeStore struct {
-	mu     sync.Mutex
-	values map[string]memoryChallenge
+	mu          sync.Mutex
+	values      map[string]memoryChallenge
+	capacity    int
+	nextCleanup time.Time
+	now         func() time.Time
 }
 
 func NewMemoryChallengeStore() ChallengeStore {
-	return &memoryChallengeStore{values: make(map[string]memoryChallenge)}
+	return &memoryChallengeStore{values: make(map[string]memoryChallenge), capacity: defaultMemoryChallengeCapacity, now: time.Now}
 }
 
-func (s *memoryChallengeStore) Put(_ context.Context, id, keyID string, ttl time.Duration) error {
-	now := time.Now()
-	s.mu.Lock()
-	defer s.mu.Unlock()
+func (s *memoryChallengeStore) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+func (s *memoryChallengeStore) sweepExpiredLocked(now time.Time, ttl time.Duration) {
 	for currentID, challenge := range s.values {
 		if !challenge.expiredAt.After(now) {
 			delete(s.values, currentID)
+		}
+	}
+	interval := min(ttl, time.Minute)
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	s.nextCleanup = now.Add(interval)
+}
+
+func (s *memoryChallengeStore) Put(_ context.Context, id, keyID string, ttl time.Duration) error {
+	now := s.clock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.nextCleanup.IsZero() || !now.Before(s.nextCleanup) {
+		s.sweepExpiredLocked(now, ttl)
+	}
+	capacity := s.capacity
+	if capacity <= 0 {
+		capacity = defaultMemoryChallengeCapacity
+	}
+	if _, exists := s.values[id]; !exists && len(s.values) >= capacity {
+		s.sweepExpiredLocked(now, ttl)
+		if len(s.values) >= capacity {
+			return ErrChallengeCapacityExceeded
 		}
 	}
 	s.values[id] = memoryChallenge{keyID: keyID, expiredAt: now.Add(ttl)}
@@ -464,11 +499,12 @@ func (s *memoryChallengeStore) Put(_ context.Context, id, keyID string, ttl time
 }
 
 func (s *memoryChallengeStore) Take(_ context.Context, id string) (string, error) {
+	now := s.clock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	challenge, ok := s.values[id]
 	delete(s.values, id)
-	if !ok || !challenge.expiredAt.After(time.Now()) {
+	if !ok || !challenge.expiredAt.After(now) {
 		return "", ErrChallengeNotFound
 	}
 	return challenge.keyID, nil
@@ -535,30 +571,44 @@ func (c *Credentials) OpenPasswordReset(ctx context.Context, userID int64, input
 const totpSetupCredentialType = "totp-setup+jwe"
 
 func (c *Credentials) TOTPSetupChallenge(ctx context.Context, userID int64) (*CredentialChallenge, error) {
-    return c.challenge(ctx, totpSetupCredentialType, userID)
+	return c.challenge(ctx, totpSetupCredentialType, userID)
 }
 
 func (c *Credentials) OpenTOTPSetup(ctx context.Context, userID int64, input EncryptedLoginInput) (string, error) {
-    plaintext, err := c.decrypt(input.ChallengeID, input.Credential, totpSetupCredentialType, ErrInvalidCredential)
-    if err != nil { return "", err }
-    payload, err := decodeRegistrationPasswordCredential(plaintext)
-    if err != nil || subtle.ConstantTimeCompare([]byte(payload.ChallengeID), []byte(input.ChallengeID)) != 1 { return "", ErrInvalidCredential }
-    if err := c.consumeChallenge(ctx, input.ChallengeID, totpSetupCredentialType, userID, ErrInvalidCredential); err != nil { return "", err }
-    return payload.Password, nil
+	plaintext, err := c.decrypt(input.ChallengeID, input.Credential, totpSetupCredentialType, ErrInvalidCredential)
+	if err != nil {
+		return "", err
+	}
+	payload, err := decodeRegistrationPasswordCredential(plaintext)
+	if err != nil || subtle.ConstantTimeCompare([]byte(payload.ChallengeID), []byte(input.ChallengeID)) != 1 {
+		return "", ErrInvalidCredential
+	}
+	if err := c.consumeChallenge(ctx, input.ChallengeID, totpSetupCredentialType, userID, ErrInvalidCredential); err != nil {
+		return "", err
+	}
+	return payload.Password, nil
 }
 
 func (c *Credentials) EmailBindChallenge(ctx context.Context, userID int64) (*CredentialChallenge, error) {
-    return c.challenge(ctx, "email-bind+jwe", userID)
+	return c.challenge(ctx, "email-bind+jwe", userID)
 }
 
 func (c *Credentials) OpenEmailBind(ctx context.Context, userID int64, input EncryptedLoginInput) (EmailBindInput, error) {
-    raw, err := c.decrypt(input.ChallengeID, input.Credential, "email-bind+jwe", ErrInvalidCredential)
-    if err != nil { return EmailBindInput{}, err }
-    var payload EmailBindInput
-    decoder := json.NewDecoder(bytes.NewReader(raw))
-    decoder.DisallowUnknownFields()
-    if err := decoder.Decode(&payload); err != nil { return payload, ErrInvalidCredential }
-    if decoder.Decode(new(any)) != io.EOF || payload.ChallengeID != input.ChallengeID { return payload, ErrInvalidCredential }
-    if err := c.consumeChallenge(ctx, input.ChallengeID, "email-bind+jwe", userID, ErrInvalidCredential); err != nil { return payload, err }
-    return payload, nil
+	raw, err := c.decrypt(input.ChallengeID, input.Credential, "email-bind+jwe", ErrInvalidCredential)
+	if err != nil {
+		return EmailBindInput{}, err
+	}
+	var payload EmailBindInput
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&payload); err != nil {
+		return payload, ErrInvalidCredential
+	}
+	if decoder.Decode(new(any)) != io.EOF || payload.ChallengeID != input.ChallengeID {
+		return payload, ErrInvalidCredential
+	}
+	if err := c.consumeChallenge(ctx, input.ChallengeID, "email-bind+jwe", userID, ErrInvalidCredential); err != nil {
+		return payload, ErrInvalidCredential
+	}
+	return payload, nil
 }

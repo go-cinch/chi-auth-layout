@@ -1,15 +1,24 @@
 package auth
 
 import (
-	"github.com/jackc/pgx/v5"
-	"github.com/pashagolub/pgxmock/v5"
+	"encoding/json"
 	"testing"
+
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestEmailResetRequiresTicketPasswordAndPurpose(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
 	attachTestEmail(t, m)
+	dbtest.Exec(t, store, `UPDATE t_user_security SET password_hash=$1 WHERE user_id=3`, passwordHash(t, "current"))
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, 0)
+
 	const send = "/pub/totp/reset/email-code"
 	const confirm = "/pub/totp/reset/confirm"
 	begin := func() string {
@@ -21,12 +30,13 @@ func TestEmailResetRequiresTicketPasswordAndPurpose(t *testing.T) {
 		}
 		return p.MFATicket
 	}
-	post := func(path, ticket string, body any, want int) {
+	post := func(path, ticket string, body any, want int) []byte {
 		t.Helper()
 		response := emailHTTPHeader(t, m, ctx, "POST", path, body, "X-MFA-Ticket", ticket)
 		if response.Code != want {
-			t.Fatalf("%s: got %d want %d", path, response.Code, want)
+			t.Fatalf("%s: got %d want %d body=%s", path, response.Code, want, response.Body.String())
 		}
+		return response.Body.Bytes()
 	}
 	credential := func(payload map[string]string) EncryptedLoginInput {
 		challenge, err := m.credentials.challenge(ctx, loginCredentialType, 0)
@@ -37,42 +47,35 @@ func TestEmailResetRequiresTicketPasswordAndPurpose(t *testing.T) {
 		return encryptedEmailInput(t, m, challenge.ChallengeID, loginCredentialType, payload)
 	}
 	pwd := func(value string) EncryptedLoginInput {
-		return credential(map[string]string{"username": "owner", "method": "password", "password": value, "browser_uuid": emailTestUUID})
+		return credential(map[string]string{"username": "readonly", "method": "password", "password": value, "browser_uuid": emailTestUUID})
 	}
-	reset := func() EncryptedLoginInput {
-		return credential(map[string]string{"username": "owner", "method": "email_code", "browser_uuid": emailTestUUID, "verification_id": "ticket-id", "verification_code": "123456"})
+	reset := func(vid, code string) EncryptedLoginInput {
+		return credential(map[string]string{"username": "readonly", "method": "email_code", "browser_uuid": emailTestUUID, "verification_id": vid, "verification_code": code})
 	}
+
 	post(send, "invalid", nil, 400)
 	ticket := begin()
 	post(send, ticket, map[string]string{}, 400)
-	post(send, ticket, reset(), 400)
+	post(send, ticket, reset("ticket-id", "123456"), 400)
 	post(confirm, ticket, pwd("current"), 400)
-	mock.ExpectQuery("SELECT u.password,u.email").WithArgs(anySQLArgs{}).WillReturnError(pgx.ErrNoRows)
+
+	// Unbound email -> 503.
 	post(send, ticket, pwd("current"), 503)
-	mock.ExpectQuery("SELECT u.password,u.email").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password", "email"}).AddRow(passwordHash(t, "current"), "owner@example.test"))
+
+	// Bind email, wrong password -> 400, right password -> 200.
+	setUserEmail(t, store, 3, "owner@example.test", true)
 	post(send, ticket, pwd("wrong"), 400)
-	mock.ExpectQuery("SELECT u.password,u.email").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"password", "email"}).AddRow(passwordHash(t, "current"), "owner@example.test"))
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT email FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
-	for range 3 {
-		mock.ExpectExec("SELECT pg_advisory_xact_lock").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
+	raw := post(send, ticket, pwd("current"), 200)
+	var sent EmailCodeStatus
+	if err := json.Unmarshal(raw, &sent); err != nil || sent.VerificationID == "" {
+		t.Fatalf("send status = %s err=%v", raw, err)
 	}
-	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"at"}).AddRow(0))
-	for range 3 {
-		mock.ExpectExec("INSERT INTO t_auth_email_cooldown").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	}
-	mock.ExpectExec("UPDATE t_auth_email_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	mock.ExpectExec("INSERT INTO t_auth_email_code").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectEmailSeal(mock)
-	mock.ExpectCommit()
-	post(send, ticket, pwd("current"), 200)
-	mock.ExpectBegin()
-	mock.ExpectQuery("SELECT credential_version, status, login_count").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"version", "status", "count"}).AddRow(identity.CredentialVersion, userStatusActive, 1))
-	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow("owner@example.test"))
-	mock.ExpectQuery("SELECT code_hash").WithArgs("ticket-id", emailTestUUID, "totp_reset", m.emailCodes.digest("reset-ticket", ticket), "owner@example.test", identity.UserID, identity.CredentialVersion).WillReturnError(pgx.ErrNoRows)
-	mock.ExpectCommit()
-	post(confirm, ticket, reset(), 400)
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
+
+	// Wrong verification_id -> 400.
+	post(confirm, ticket, reset("wrong-ticket-id", "123456"), 400)
+
+	// Valid delivered code -> 200 and clears TOTP.
+	dbtest.Exec(t, store, `UPDATE t_auth_email_outbox SET status=$1 WHERE ticket_id=$2`, emailOutboxStatusDelivered, sent.VerificationID)
+	code := m.emailCodes.verificationCode(sent.VerificationID)
+	post(confirm, ticket, reset(sent.VerificationID, code), 200)
 }

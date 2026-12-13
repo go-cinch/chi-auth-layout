@@ -3,11 +3,11 @@ package email
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
-	"log/slog"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"strings"
 	"testing"
@@ -20,11 +20,11 @@ func smtpConfig() SMTPConfig {
 
 func TestSMTPConfiguration(t *testing.T) {
 	disabled, err := New(SMTPConfig{})
-	if err != nil || disabled.Ready() || !errors.Is(disabled.Send(context.Background(), "", "", ""), ErrUnavailable) {
+	if err != nil || disabled.Ready() || !errors.Is(disabled.SendHTML(context.Background(), "", "", "", ""), ErrUnavailable) {
 		t.Fatal("unconfigured SMTP must stay disabled", err)
 	}
 	var absent *Module
-	if absent.Ready() || !errors.Is(absent.Send(context.Background(), "", "", ""), ErrUnavailable) {
+	if absent.Ready() || !errors.Is(absent.SendHTML(context.Background(), "", "", "", ""), ErrUnavailable) {
 		t.Fatal("nil sender must fail closed")
 	}
 	for _, security := range []string{"tls", "starttls", "plain"} {
@@ -73,7 +73,7 @@ func TestSMTPDelivery(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			checkSMTPDelivery(t, scenario.dataResponse, scenario.quitResponse, scenario.wantSuccess, false)
-            checkSMTPDelivery(t, scenario.dataResponse, scenario.quitResponse, scenario.wantSuccess, true)
+			checkSMTPDelivery(t, scenario.dataResponse, scenario.quitResponse, scenario.wantSuccess, true)
 		})
 	}
 }
@@ -138,41 +138,55 @@ func checkSMTPDelivery(t *testing.T, dataResponse, quitResponse string, wantSucc
 		t.Fatal(err)
 	}
 	send := func() error {
-        if html { return module.SendHTML(context.Background(), "recipient@example.com", "Verification", "Your code: 123456", "<b>123456</b>") }
-        return module.Send(context.Background(), "recipient@example.com", "Verification", "Your code: 123456")
-    }
-    var logs bytes.Buffer
-    previousLogger := slog.Default()
-    slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
-    defer slog.SetDefault(previousLogger)
-    if err := send(); (err == nil) != wantSuccess {
+		if html {
+			return module.SendHTML(context.Background(), "recipient@example.com", "Verification", "Your code: 123456", "<b>123456</b>")
+		}
+		return module.SendHTML(context.Background(), "recipient@example.com", "Verification", "Your code: 123456", "")
+	}
+	var logs bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previousLogger)
+	if err := send(); (err == nil) != wantSuccess {
 		t.Fatalf("send success = %t, want %t", err == nil, wantSuccess)
 	}
-    if dataResponse == "250 accepted" && quitResponse == "221 bye" {
-        if logs.Len() != 0 { t.Fatalf("successful delivery logged an error: %s", logs.String()) }
-    } else {
-        var entry map[string]any
-        if err := json.Unmarshal(logs.Bytes(), &entry); err != nil { t.Fatal(err, logs.String()) }
-        outcome, safeError := "failure", "smtp transaction failed"
-        if wantSuccess { outcome, safeError = "success", "smtp connection cleanup failed after acceptance" }
-        if entry["operation"] != "email_send" || entry["outcome"] != outcome || entry["error"] != safeError || entry["accepted"] != wantSuccess {
-            t.Fatalf("incorrect delivery log: %v", entry)
-        }
-        stage, stageOK := entry["stage"].(string)
-        code, codeOK := entry["smtp_code"].(float64)
-        duration, durationOK := entry["duration_ms"].(float64)
-        if !stageOK || stage == "" || !codeOK || !durationOK || code != float64(int(code)) || duration < 0 || duration != float64(int64(duration)) {
-            t.Fatalf("wrong log field types or values: %v", entry)
-        }
-        wantMessage := fmt.Sprintf("email delivery %s: stage %s, smtp_code %d, accepted %t, duration %dms: %s", outcome, stage, int(code), wantSuccess, int64(duration), safeError)
-        if entry["msg"] != wantMessage { t.Fatalf("message and structured fields disagree: %v", entry) }
-        for _, secret := range []string{"recipient@example.com", "sender@example.com", "Verification", "123456", "<b>"} {
-            if strings.Contains(logs.String(), secret) { t.Fatalf("SMTP error leaked %q", secret) }
-        }
-    }
+	if dataResponse == "250 accepted" && quitResponse == "221 bye" {
+		if logs.Len() != 0 {
+			t.Fatalf("successful delivery logged an error: %s", logs.String())
+		}
+	} else {
+		var entry map[string]any
+		if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+			t.Fatal(err, logs.String())
+		}
+		outcome, safeError := "failure", "smtp transaction failed"
+		if wantSuccess {
+			outcome, safeError = "success", "smtp connection cleanup failed after acceptance"
+		}
+		if entry["operation"] != "email_send" || entry["outcome"] != outcome || entry["error"] != safeError || entry["accepted"] != wantSuccess {
+			t.Fatalf("incorrect delivery log: %v", entry)
+		}
+		stage, stageOK := entry["stage"].(string)
+		code, codeOK := entry["smtp_code"].(float64)
+		duration, durationOK := entry["duration_ms"].(float64)
+		if !stageOK || stage == "" || !codeOK || !durationOK || code != float64(int(code)) || duration < 0 || duration != float64(int64(duration)) {
+			t.Fatalf("wrong log field types or values: %v", entry)
+		}
+		wantMessage := fmt.Sprintf("email delivery %s: stage %s, smtp_code %d, accepted %t, duration %dms: %s", outcome, stage, int(code), wantSuccess, int64(duration), safeError)
+		if entry["msg"] != wantMessage {
+			t.Fatalf("message and structured fields disagree: %v", entry)
+		}
+		for _, secret := range []string{"recipient@example.com", "sender@example.com", "Verification", "123456", "<b>"} {
+			if strings.Contains(logs.String(), secret) {
+				t.Fatalf("SMTP error leaked %q", secret)
+			}
+		}
+	}
 	select {
 	case body := <-messages:
-        if html && (!strings.Contains(body,"multipart/alternative") || !strings.Contains(body,"text/html") || !strings.Contains(body,"text/plain")) { t.Fatal("missing multipart bodies") }
+		if html && (!strings.Contains(body, "multipart/alternative") || !strings.Contains(body, "text/html") || !strings.Contains(body, "text/plain")) {
+			t.Fatal("missing multipart bodies")
+		}
 		if !strings.Contains(body, "recipient@example.com") || !strings.Contains(body, "123456") || !strings.Contains(body, "Verification") {
 			t.Fatal("SMTP message lost its recipient or payload")
 		}
@@ -181,12 +195,12 @@ func checkSMTPDelivery(t *testing.T, dataResponse, quitResponse string, wantSucc
 	case <-time.After(time.Second):
 		t.Fatal("SMTP message missing")
 	}
-	if err := module.Send(context.Background(), "invalid recipient", "", ""); err == nil {
+	if err := module.SendHTML(context.Background(), "invalid recipient", "", "", ""); err == nil {
 		t.Fatal("invalid recipient accepted")
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := module.Send(ctx, "recipient@example.com", "", ""); err == nil {
+	if err := module.SendHTML(ctx, "recipient@example.com", "", "", ""); err == nil {
 		t.Fatal("canceled send must fail")
 	}
 }
@@ -204,7 +218,7 @@ func TestDebugDeliveryNeverConnectsToSMTP(t *testing.T) {
 	if err != nil || !sender.Ready() {
 		t.Fatal("debug sender unavailable", err)
 	}
-	if err := sender.Send(t.Context(), "recipient@example.com", "Verification", "000000"); err != nil {
+	if err := sender.SendHTML(t.Context(), "recipient@example.com", "Verification", "000000", ""); err != nil {
 		t.Fatal(err)
 	}
 	_ = listener.(*net.TCPListener).SetDeadline(time.Now().Add(50 * time.Millisecond))
@@ -218,24 +232,30 @@ func TestDebugDeliveryNeverConnectsToSMTP(t *testing.T) {
 	if err != nil || !sender.Ready() {
 		t.Fatal("debug mode requires SMTP settings", err)
 	}
-	if err := sender.Send(t.Context(), "recipient@example.com", "", ""); err != nil {
+	if err := sender.SendHTML(t.Context(), "recipient@example.com", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := sender.Send(ctx, "recipient@example.com", "", ""); !errors.Is(err, context.Canceled) {
+	if err := sender.SendHTML(ctx, "recipient@example.com", "", "", ""); !errors.Is(err, context.Canceled) {
 		t.Fatal("cancellation ignored", err)
 	}
 	sender, err = New(SMTPConfig{Debug: true})
-	if err != nil || sender.Ready() || !errors.Is(sender.Send(t.Context(), "", "", ""), ErrUnavailable) {
+	if err != nil || sender.Ready() || !errors.Is(sender.SendHTML(t.Context(), "", "", "", ""), ErrUnavailable) {
 		t.Fatal("debug enabled a disabled transport", err)
 	}
 }
 
 func TestHTMLDeliveryDebugAndDisabled(t *testing.T) {
-    m, _ := New(SMTPConfig{})
-    if !errors.Is(m.SendHTML(t.Context(),"test@example.com","Subject","Text","<p>Text</p>"),ErrUnavailable) { t.Fatal("disabled sender delivered") }
-    m, _ = New(SMTPConfig{Enabled:true,Debug:true})
-    if m.TestReady() { t.Fatal("debug test sender ready") }
-    if err := m.SendHTML(t.Context(),"test@example.com","Subject","Text","<p>Text</p>"); err != nil { t.Fatal(err) }
+	m, _ := New(SMTPConfig{})
+	if !errors.Is(m.SendHTML(t.Context(), "test@example.com", "Subject", "Text", "<p>Text</p>"), ErrUnavailable) {
+		t.Fatal("disabled sender delivered")
+	}
+	m, _ = New(SMTPConfig{Enabled: true, Debug: true})
+	if m.TestReady() {
+		t.Fatal("debug test sender ready")
+	}
+	if err := m.SendHTML(t.Context(), "test@example.com", "Subject", "Text", "<p>Text</p>"); err != nil {
+		t.Fatal(err)
+	}
 }

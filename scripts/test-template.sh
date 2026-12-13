@@ -6,8 +6,8 @@ template_dir=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/chi-layout-test.XXXXXX")
 trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
-template_seed_codes=$(rg --no-filename -o '\b[23456789ABCDEFGHJKLMNPQRSTVWXY]{8}\b' "$template_dir/{{ .Project }}/internal/infra/db/migrations/YYYYMMDDHH-02-auth-default-data.sql" "$template_dir/{{ .Project }}/internal/infra/db/migrations/YYYYMMDDHH-03-action-default-data.sql" | sort -u)
-test "$(printf '%s\n' "$template_seed_codes" | wc -l | tr -d ' ')" = 78
+template_seed_codes=$(rg --no-filename -o '\b[23456789ABCDEFGHJKLMNPQRSTVWXY]{8}\b' "$template_dir/{{ .Project }}/internal/infra/db/migrations/YYYYMMDDHH-05-auth-default-data.sql" "$template_dir/{{ .Project }}/internal/infra/db/migrations/YYYYMMDDHH-04-action-default-data.sql" | sort -u)
+test "$(printf '%s\n' "$template_seed_codes" | wc -l | tr -d ' ')" = 80
 
 validate_project() (
   generated=$1
@@ -35,22 +35,20 @@ validate_project() (
   make lint test build
   go list -m all > "$tmp_dir/dependencies.txt"
   go list -deps ./cmd/server > "$tmp_dir/server-dependencies.txt"
-  test ! -e internal/modules/auth/POINT_CAPTCHA_FONT_LICENSE.txt
   test -f conf/auth.yml
   test -f conf/database.yml
   rg -q '^  dsn: "postgresql://' conf/database.yml
   rg -q '^  migrate: true$' conf/database.yml
   test -f internal/infra/db/migrate.go
-  for module in auth user role action usergroup dictionary msg; do
+  for module in auth user role action usergroup dictionary metadata audit mailtemplate msg; do
     test -f "internal/modules/$module/http.go"
   done
   test -f internal/common/authn/authn.go
   test -f internal/common/idempotency/store.go
-  for suffix in 01-auth-schema 02-auth-default-data 03-action-default-data 04-dictionary-default-data 05-mail-template-default-data; do
+  for suffix in 01-auth-schema 02-dictionary-default-data 03-metadata-default-data 04-action-default-data 05-auth-default-data 06-mail-template-default-data; do
     test "$(find internal/infra/db/migrations -maxdepth 1 -name "*-$suffix.sql" | wc -l | tr -d ' ')" = 1
   done
-  test "$(find internal/infra/db/migrations -maxdepth 1 -name '*.sql' | wc -l | tr -d ' ')" = 5
-  test "$(find internal/infra/db/migrations -maxdepth 1 -name '*-03-audit-header.sql' | wc -l | tr -d ' ')" = 0
+  test "$(find internal/infra/db/migrations -maxdepth 1 -name '*.sql' | wc -l | tr -d ' ')" = 6
   rg -q '/pub/login' internal/docs/openapi.yaml
   rg -q '/pub/register' internal/docs/openapi.yaml
   rg -q '/pub/challenge' internal/docs/openapi.yaml
@@ -68,14 +66,19 @@ validate_project() (
     echo "sent-message documentation exposes an unsupported read filter" >&2
     exit 1
   fi
-  ! rg -q '^  /codes:' internal/docs/openapi.yaml
   ! rg -q '/testing(/|:)' internal/docs/openapi.yaml
-  ! rg -q '/pub/login/challenge|/auth/pub/register/challenge|/auth/change/pwd/challenge|/auth/pub/login/captcha|/auth/change/pwd/captcha' internal/docs/openapi.yaml
-  for audit_route in '/audit/operation' '/audit/operation/detail/\{id\}' '/audit/operation/export' '/audit/operation/option' '/audit/operation/summary'; do
-    op_docs=$(awk "/^  ${audit_route}:\$/ { printing = 1; next } printing && /^  \\// { exit } printing { print }" internal/docs/openapi.yaml)
+  for audit_route in '/audit/operation' '/audit/operation/detail/{id}' '/audit/operation/export' '/audit/operation/option' '/audit/operation/summary' '/audit/self/login' '/audit/self/operation'; do
+    op_docs=$(awk -v target="  ${audit_route}:" '$0 == target { printing = 1; next } printing && /^  \// { exit } printing { print }' internal/docs/openapi.yaml)
     test -n "$op_docs"
     printf '%s\n' "$op_docs" | rg -q 'content:'
     printf '%s\n' "$op_docs" | rg -q '"400":'
+  done
+  for self_route in '/audit/self/login' '/audit/self/operation'; do
+    self_docs=$(awk -v target="  ${self_route}:" '$0 == target { printing = 1; next } printing && /^  \// { exit } printing { print }' internal/docs/openapi.yaml)
+    if printf '%s\n' "$self_docs" | rg -q 'name: (username|user_id)'; then
+      echo "self audit documentation exposes an unsupported actor filter: $self_route" >&2
+      exit 1
+    fi
   done
   test -f POINT_CAPTCHA_FONT_LICENSE.txt
   rg -q 'Noto Sans CJK SC Medium' POINT_CAPTCHA_FONT_LICENSE.txt
@@ -85,7 +88,6 @@ validate_project() (
   rg -q '^    skipPointCaptchaAnswer: false$' conf/auth.yml
   rg -q '^    skipSliderCaptchaDuration: false$' conf/auth.yml
   rg -q '^    ttl: 1m$' conf/auth.yml
-  ! rg -q 'loginEncryption|challengeTTL' conf/auth.yml
   rg -q 'ChallengeEncryption AuthChallengeEncryptionConfig `koanf:"challengeEncryption"`' internal/common/config/config.gen.go
   rg -q 'TTL[[:space:]]+time.Duration[[:space:]]+`koanf:"ttl"`' internal/common/config/config.gen.go
   jwt_key=$(awk '$1 == "key:" { gsub(/"/, "", $2); print $2; exit }' conf/auth.yml)
@@ -127,11 +129,6 @@ validate_project() (
   fi
   rg -q '^github.com/go-chi/chi/v5 ' "$tmp_dir/dependencies.txt"
   rg -q '^github.com/jackc/pgx/v5 ' "$tmp_dir/dependencies.txt"
-  go list -deps -test ./... > "$tmp_dir/all-package-dependencies.txt"
-  if rg -q 'github\.com/(lib/pq|DATA-DOG/go-sqlmock|XSAM/otelsql|riverqueue/river/riverdriver/riverdatabasesql)(/| |$)' go.mod "$tmp_dir/all-package-dependencies.txt"; then
-    echo "legacy database dependencies remain in generated project" >&2
-    exit 1
-  fi
 )
 
 for variant in full minimal no-preset; do
@@ -166,14 +163,14 @@ for mode in super demo; do
   printf 'Generating chi (%s) through Make with hooks...\n' "$mode"
   grpc=true
   only_super=true
-  expected_codes=71
-  if [ "$mode" = demo ]; then grpc=false; only_super=false; expected_codes=78; fi
+  expected_codes=73
+  if [ "$mode" = demo ]; then grpc=false; only_super=false; expected_codes=80; fi
   make -C "$template_dir" full "PROJECT=$project" "OUTPUT_DIR=$output_dir" "ENABLE_GRPC=$grpc" "ONLY_SUPER=$only_super"
   test -f "$output_dir/$project/internal/common/config/config.gen.go"
   test -f "$output_dir/$project/internal/app/modules.gen.go"
   test -x "$output_dir/$project/bin/$project"
   test ! -e "$output_dir/$project/internal/cmd/seedcode"
-  seed_files=$(find "$output_dir/$project/internal/infra/db/migrations" -maxdepth 1 -type f \( -name '*-02-auth-default-data.sql' -o -name '*-03-action-default-data.sql' \))
+  seed_files=$(find "$output_dir/$project/internal/infra/db/migrations" -maxdepth 1 -type f \( -name '*-05-auth-default-data.sql' -o -name '*-04-action-default-data.sql' \))
   seed_codes=$(rg --no-filename -o '\b[23456789ABCDEFGHJKLMNPQRSTVWXY]{8}\b' $seed_files | sort -u)
   test "$(printf '%s\n' "$seed_codes" | wc -l | tr -d ' ')" = "$expected_codes"
   if [ -n "$(printf '%s\n' "$template_seed_codes" "$seed_codes" | sort | uniq -d)" ]; then

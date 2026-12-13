@@ -17,30 +17,51 @@ const (
 )
 
 func (m *Manager) AuthenticateRequest(r *http.Request) (*http.Request, error) {
-	parts := strings.Fields(r.Header.Get("Authorization"))
-	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
-		return nil, ErrUnauthorized
-	}
-	identity, err := m.Parse(parts[1])
+	identity, err := m.authenticateBearer(r.Context(), r.Header.Get("Authorization"))
 	if err != nil {
-		return nil, ErrUnauthorized
-	}
-	if resolver, ok := m.sessions.(interface {
-		ResolveIdentity(context.Context, Identity) (Identity, error)
-	}); ok {
-		identity, err = resolver.ResolveIdentity(r.Context(), identity)
-		if err != nil {
-			return nil, err
-		}
-	} else if m.sessions != nil {
-		if err := m.sessions.ValidateIdentity(r.Context(), identity); err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	if identity.PasswordResetRequired && (m.restrictedHTTPAllowed == nil || !m.restrictedHTTPAllowed(r.Method, r.URL.Path)) {
 		return nil, ErrPasswordResetRequired
 	}
 	return r.WithContext(context.WithValue(r.Context(), identityContextKey{}, identity)), nil
+}
+
+// AuthenticateBearer verifies a Bearer token for non-HTTP transports such as gRPC.
+// Restricted password-reset identities are denied outside HTTP recovery endpoints.
+func (m *Manager) AuthenticateBearer(ctx context.Context, authorization string) (context.Context, error) {
+	identity, err := m.authenticateBearer(ctx, authorization)
+	if err != nil {
+		return ctx, err
+	}
+	if identity.PasswordResetRequired {
+		return ctx, ErrPasswordResetRequired
+	}
+	return context.WithValue(ctx, identityContextKey{}, identity), nil
+}
+
+func (m *Manager) authenticateBearer(ctx context.Context, authorization string) (Identity, error) {
+	parts := strings.Fields(authorization)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return Identity{}, ErrUnauthorized
+	}
+	identity, err := m.Parse(parts[1])
+	if err != nil {
+		return Identity{}, ErrUnauthorized
+	}
+	if resolver, ok := m.sessions.(interface {
+		ResolveIdentity(context.Context, Identity) (Identity, error)
+	}); ok {
+		identity, err = resolver.ResolveIdentity(ctx, identity)
+		if err != nil {
+			return Identity{}, err
+		}
+	} else if m.sessions != nil {
+		if err := m.sessions.ValidateIdentity(ctx, identity); err != nil {
+			return Identity{}, err
+		}
+	}
+	return identity, nil
 }
 
 // SetHTTPSecurityPolicy installs a business-owned guard enforced independently

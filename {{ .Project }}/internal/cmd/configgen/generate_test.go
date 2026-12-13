@@ -17,7 +17,7 @@ func TestRunGeneratesAndUpdates(t *testing.T) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(configDir, "server.yml")
-	content := "http:\n  timeout: 5s\n  ratio: 0.5\n  profiler:\n    enabled: false\nitems:\n- name: first\nauth:\n  totp:\n    period: 30s\n    enrollmentTTL: 5m\n  verification:\n    sensitiveLifetime: 1h\n    rateLimit:\n      window: 5m\n      maxAttempts: 10\n  session:\n    refresh:\n      retryWindow: 10s\n"
+	content := "http:\n  timeout: 5s\n  ratio: 0.5\n  profiler:\n    enabled: false\nitems:\n- name: first\nemail:\n  helo: localhost\nauth:\n  totp:\n    period: 30s\n    enrollmentTTL: 5m\n  verification:\n    sensitiveLifetime: 1h\n    rateLimit:\n      window: 5m\n      maxAttempts: 10\n  session:\n    jwt:\n      key: secret\n    refresh:\n      retryWindow: 10s\n"
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func TestRunGeneratesAndUpdates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"time.Duration", "float64", "HTTPProfilerConfig", "[]ItemsItemConfig", "AuthSessionRefreshConfig", "AuthVerificationRateLimitConfig", "AuthTOTPConfig", "EnrollmentTTL", "`koanf:\"retryWindow\"`"} {
+	for _, expected := range []string{"time.Duration", "float64", "HTTPProfilerConfig", "[]ItemsItemConfig", "AuthSessionJWTConfig", "AuthSessionRefreshConfig", "AuthVerificationRateLimitConfig", "AuthTOTPConfig", "EnrollmentTTL", "HELO", "`koanf:\"jwt\"`", "`koanf:\"helo\"`", "`koanf:\"retryWindow\"`"} {
 		if !bytes.Contains(generated, []byte(expected)) {
 			t.Fatalf("generated source missing %q:\n%s", expected, generated)
 		}
@@ -78,7 +78,7 @@ func TestRunErrors(t *testing.T) {
 }
 
 func TestDurationConversion(t *testing.T) {
-	source := []byte("package config\n\ntype Config struct {\n\tTimeout string `koanf:\"timeout\"`\n\tChallengeTTL string `koanf:\"challengeTTL\"`\n\tRetryWindow string `koanf:\"retryWindow\"`\n\tTOTPPeriod string `koanf:\"totpPeriod\"`\n\tWindow string `koanf:\"window\"`\n\tSensitiveLifetime string `koanf:\"sensitiveLifetime\"`\n}\n")
+	source := []byte("package config\n\ntype Config struct {\n\tTimeout string `koanf:\"timeout\"`\n\tTTL string `koanf:\"ttl\"`\n\tRetryWindow string `koanf:\"retryWindow\"`\n\tTOTPPeriod string `koanf:\"totpPeriod\"`\n\tWindow string `koanf:\"window\"`\n\tSensitiveLifetime string `koanf:\"sensitiveLifetime\"`\n}\n")
 	converted, err := addDurationTypes(source)
 	if err != nil || bytes.Count(converted, []byte("time.Duration")) != 6 {
 		t.Fatalf("converted source = %s, %v", converted, err)

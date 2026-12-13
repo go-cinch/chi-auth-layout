@@ -46,22 +46,24 @@ with tempfile.TemporaryDirectory(prefix='auth-branding-') as temporary:
             'from': f'no-reply@{domain}', 'fromName': title,
         }.items():
             assert f'  {key}: "{value}"\n' in email_config, key
-        sql = (project / 'internal/infra/db/migrations/YYYYMMDDHH-04-dictionary-default-data.sql').read_text()
-        values = re.findall(r"'((?:''|[^'])*)'::jsonb", sql)
-        catalogs = [json.loads(value.replace("''", "'")) for value in values]
-        assert len(catalogs) == 3, 'all SQL JSON values must remain parseable'
-        messages = catalogs[2]['messages']
-        assert messages['en-US']['frontend']['app']['journey']['description'] == f'Sign in to {title} Admin and pick up where you left off'
-        assert messages['zh-CN']['frontend']['app']['journey']['description'] == f'进入 {title} Admin，继续今天的工作'
-        assert f'How to use {lower}' in sql
-        assert f'如何使用 {lower}' in sql
-        preference_blocks = re.findall(r'\$preferences\$(.*?)\$preferences\$', sql, re.S)
-        assert len(preference_blocks) == 4, 'all UI preference seed JSON must be checked'
-        for raw_preferences in preference_blocks:
-            preferences = json.loads(raw_preferences)
-            assert preferences['copyright']['company_site_link'] == f'https://{domain}'
-        mail_sql = (project / 'internal/infra/db/migrations/YYYYMMDDHH-05-mail-template-default-data.sql').read_text()
-        mail_templates = re.findall(r'\$template\$(.*?)\$template\$', mail_sql, re.S)
+        sql = (project / 'internal/infra/db/migrations/YYYYMMDDHH-02-dictionary-default-data.sql').read_text()
+        entries = dict(re.findall(r"'([A-Z0-9_]+)',\s*'[^']+',\s*\$json\$(.*?)\$json\$::JSONB", sql, re.S))
+        assert len(entries) == 8, 'all SQL JSON dictionary values must remain parseable'
+        parsed_entries = {key: json.loads(raw) for key, raw in entries.items()}
+        meta_sql = (project / 'internal/infra/db/migrations/YYYYMMDDHH-03-metadata-default-data.sql').read_text()
+        locale_entries = dict(re.findall(r"INSERT INTO t_system_locale[^\n]*\n\s*'([A-Za-z0-9-]+)',\s*'[^']+',\s*(?:TRUE|FALSE),\s*\d+,\s*\$json\$(.*?)\$json\$::JSONB", meta_sql, re.S))
+        assert set(locale_entries.keys()) == {'zh-CN', 'en-US'}, 'all SQL JSON locale messages must remain parseable'
+        zh_messages = json.loads(locale_entries['zh-CN'])
+        en_messages = json.loads(locale_entries['en-US'])
+        assert en_messages['frontend']['app']['journey']['description'] == f'Sign in to {title} Admin and pick up where you left off'
+        assert zh_messages['frontend']['app']['journey']['description'] == f'进入 {title} Admin，继续今天的工作'
+        assert f'How to use {lower}' in meta_sql
+        assert f'如何使用 {lower}' in meta_sql
+        preference_keys = [key for key in parsed_entries if key.startswith('UI_PREFERENCES_')]
+        assert len(preference_keys) == 5, 'all UI preference seed JSON must be checked'
+        assert parsed_entries['UI_PREFERENCES_PC_BASE']['copyright']['company_site_link'] == f'https://{domain}'
+        mail_sql = (project / 'internal/infra/db/migrations/YYYYMMDDHH-06-mail-template-default-data.sql').read_text()
+        mail_templates = re.findall(r'\$json\$(.*?)\$json\$', mail_sql, re.S)
         assert mail_templates, 'mail template seed JSON must be checked'
         for value in mail_templates:
             template = json.loads(value)
@@ -123,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix='auth-branding-') as temporary:
         'ftp://cdn.example/logo.png', '/relative/logo.png', 'javascript:alert(1)',
         'https://cdn.example/"onerror="alert(1)', "https://cdn.example/'logo.png",
         'https://cdn.example/<svg>', 'https://cdn.example/has space.png',
-        'https://cdn.example/$template$/logo.png', 'https://cdn.example/logo.png\nother',
+        'https://cdn.example/$template$/logo.png', 'https://cdn.example/$json$/logo.png', 'https://cdn.example/logo.png\nother',
         'data:text/html;base64,PHNjcmlwdD4=',
     ]):
         project = output / f'invalid-logo-{index}'

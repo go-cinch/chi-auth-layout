@@ -3,14 +3,15 @@ package action
 import (
 	"context"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
-	"time"
 	"unicode/utf8"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
+
+const maxActionGroupResults = 20
 
 type ListActionGroupsResult struct {
 	Items []string `json:"items"`
@@ -21,33 +22,49 @@ func (m *Module) ListGroups(ctx context.Context, keyword string) (*ListActionGro
 	if utf8.RuneCountInString(keyword) > 50 {
 		return nil, ErrInvalid
 	}
-	value := &ListActionGroupsResult{Items: make([]string, 0)}
-	query := `SELECT MIN(action_group) FROM t_action WHERE BTRIM(action_group) <> ''`
-	args := make([]any, 0, 1)
-	if keyword != "" {
-		args = append(args, like(keyword))
-		clause := `LOWER(action_group) LIKE LOWER($1) ESCAPE '!'`
-		if matched := matchingLabelWords(m.catalogSource.Current().Labels(i18n.Locale(ctx, ""), "groups"), keyword); len(matched) > 0 {
-			args = append(args, matched)
-			clause += " OR action_group = ANY($2)"
+	if m.catalogSource == nil {
+		return nil, errors.New("action localization catalog is unavailable")
+	}
+	catalog := m.catalogSource.Select([]string{"frontend_messages", "group_order", "default_locale"})
+	registered := catalog.GroupKeys()
+	if len(registered) == 0 {
+		return &ListActionGroupsResult{Items: make([]string, 0)}, nil
+	}
+	ordered := make([]string, 0, len(registered))
+	seen := make(map[string]bool, len(registered))
+	for _, group := range catalog.GroupOrder {
+		if registered[group] && !seen[group] {
+			seen[group] = true
+			ordered = append(ordered, group)
 		}
-		query += " AND (" + clause + ")"
 	}
-	query += ` GROUP BY LOWER(action_group) ORDER BY LOWER(action_group) LIMIT 20`
-	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
-	if err != nil {
-		return nil, fmt.Errorf("list action groups: %w", err)
+	remaining := make([]string, 0, len(registered)-len(ordered))
+	for group := range registered {
+		if !seen[group] {
+			remaining = append(remaining, group)
+		}
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var group string
-		if err := rows.Scan(&group); err != nil {
-			return nil, fmt.Errorf("scan action group: %w", err)
+	sort.Strings(remaining)
+	ordered = append(ordered, remaining...)
+
+	value := &ListActionGroupsResult{Items: make([]string, 0, min(len(ordered), maxActionGroupResults))}
+	var matchedLabels map[string]bool
+	lowerKeyword := strings.ToLower(keyword)
+	if lowerKeyword != "" {
+		matched := matchingLabelWords(catalog.Labels(i18n.Locale(ctx, ""), "groups"), keyword)
+		matchedLabels = make(map[string]bool, len(matched))
+		for _, group := range matched {
+			matchedLabels[group] = true
+		}
+	}
+	for _, group := range ordered {
+		if lowerKeyword != "" && !strings.Contains(strings.ToLower(group), lowerKeyword) && !matchedLabels[group] {
+			continue
 		}
 		value.Items = append(value.Items, group)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list action groups: %w", err)
+		if len(value.Items) >= maxActionGroupResults {
+			break
+		}
 	}
 	return value, nil
 }
@@ -90,7 +107,7 @@ func (m *Module) ReconcilePermissionGroups(ctx context.Context, moves map[string
 	}
 	sort.Strings(keys)
 	for _, from := range keys {
-		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET action_group = $2, updated_at = $3 WHERE action_group = $1`, from, moves[from], time.Now().UnixMilli()); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_action SET action_group = $2, updated_at = `+db.NowMSExpr+` WHERE scope = SPLIT_PART($1, ':', 1) AND action_group = $1`, from, moves[from]); err != nil {
 			return false, err
 		}
 	}
@@ -98,7 +115,7 @@ func (m *Module) ReconcilePermissionGroups(ctx context.Context, moves map[string
 		return true, nil
 	}
 	var used bool
-	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM t_action WHERE action_group = ANY($1))`, removed).Scan(&used)
+	err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM UNNEST($1::text[]) AS target(action_group) JOIN t_action AS a ON a.scope = SPLIT_PART(target.action_group, ':', 1) AND a.action_group = target.action_group)`, removed).Scan(&used)
 	return !used, err
 }
 

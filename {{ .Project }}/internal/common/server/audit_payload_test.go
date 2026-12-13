@@ -89,3 +89,20 @@ func TestAuditInlineFiles(t *testing.T) {
 		t.Fatal("file captured")
 	}
 }
+
+func TestAuditPayloadStripsNullBytes(t *testing.T) {
+	policy := redact.New()
+	req := httptest.NewRequest(http.MethodDelete, "https://auth.example/user/1?x=%00&k%00=v%00", nil)
+	req.Header.Set("X-Any", `{"a":"\u0000","pass\u0000word":"secret"}`)
+	headers := auditHeaders(req, policy, config.DefaultAudit().PayloadLimit)
+	if strings.Contains(string(headers), `\u0000`) || strings.Contains(string(headers), "secret") {
+		t.Fatalf("unsafe headers JSON: %s", headers)
+	}
+	bodyBuf := &auditBuffer{limit: config.DefaultAudit().PayloadLimit}
+	_, _ = bodyBuf.Write([]byte(`{"note":"hi\u0000there"}`))
+	req.Header.Set("Content-Type", "application/json")
+	requestJSON := auditRequest(req, bodyBuf, policy)
+	if strings.Contains(string(requestJSON), `\u0000`) || !strings.Contains(string(requestJSON), `"note":"hithere"`) {
+		t.Fatalf("unsafe request JSON: %s", requestJSON)
+	}
+}

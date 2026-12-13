@@ -6,6 +6,7 @@ import (
 )
 
 func TestRenderTranslationEscapesContextsAndDoesNotRecurse(t *testing.T) {
+	t.Parallel()
 	input := testInput()
 	input.Content.HTML = "<a href=\"\x7b\x7burl\x7d\x7d\">\x7b\x7bcode\x7d\x7d</a>"
 	input.Values["url"] = "javascript:alert(1)"
@@ -17,6 +18,7 @@ func TestRenderTranslationEscapesContextsAndDoesNotRecurse(t *testing.T) {
 }
 
 func TestRenderedAccountMasking(t *testing.T) {
+	t.Parallel()
 	token := "\x7b\x7baccount\x7d\x7d"
 	for _, tc := range []struct{ input, want string }{
 		{"example-user", "ex***"}, {"用户张三", "用户***"}, {"a", "a***"}, {"ab", "ab***"}, {"👩界用户", "👩界***"},

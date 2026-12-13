@@ -10,6 +10,13 @@ import (
 
 type contextTxKey struct{}
 
+var ErrNestedTransaction = errors.New("nested database transaction is not supported")
+
+func (s *Store) InTx(ctx context.Context) bool {
+	_, ok := ctx.Value(contextTxKey{}).(pgx.Tx)
+	return ok
+}
+
 func (s *Store) SQL(ctx context.Context) SQLExecutor {
 	if tx, ok := ctx.Value(contextTxKey{}).(pgx.Tx); ok {
 		return tx
@@ -18,6 +25,9 @@ func (s *Store) SQL(ctx context.Context) SQLExecutor {
 }
 
 func (s *Store) Tx(ctx context.Context, handler func(context.Context) error) error {
+	if s.InTx(ctx) {
+		return ErrNestedTransaction
+	}
 	tx, err := s.DB.Begin(ctx)
 	if err != nil {
 		return err

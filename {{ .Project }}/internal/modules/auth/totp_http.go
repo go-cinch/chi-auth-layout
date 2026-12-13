@@ -31,7 +31,7 @@ func writeVerificationError(w http.ResponseWriter, r *http.Request, err error) {
 		status = http.StatusNotFound
 	case errors.Is(err, ErrUnauthorized):
 		status = http.StatusUnauthorized
-	case errors.Is(err, ErrLoginMFARequired), errors.Is(err, ErrPasswordVerificationRequired), errors.Is(err, ErrStepUpRequired), errors.Is(err, ErrTOTPEnrollmentRequired), errors.Is(err, apperror.Forbidden):
+	case errors.Is(err, ErrLoginMFARequired), errors.Is(err, ErrPasswordVerificationRequired), errors.Is(err, ErrStepUpRequired), errors.Is(err, ErrTOTPEnrollmentRequired), errors.Is(err, authn.ErrPermissionAdministrationRequired), errors.Is(err, authn.ErrPermissionGrantRequired), errors.Is(err, apperror.Forbidden):
 		status = http.StatusForbidden
 	case errors.Is(err, ErrVerificationRateLimited):
 		status = http.StatusTooManyRequests
@@ -45,31 +45,6 @@ func writeVerificationError(w http.ResponseWriter, r *http.Request, err error) {
 		status, err = http.StatusInternalServerError, apperror.Internal
 	}
 	server.WriteError(w, r, status, err)
-}
-
-func (m *Module) totpStatus(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	result, err := m.TOTPStatus(r.Context())
-	if err != nil {
-		writeVerificationError(w, r, err)
-		return
-	}
-	server.WriteOK(w, result)
-}
-
-func (m *Module) totpChallenge(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-store")
-	if !m.totpEnabled() {
-		writeVerificationError(w, r, ErrVerificationUnavailable)
-		return
-	}
-	identity, _ := authn.FromContext(r.Context())
-	result, err := m.credentials.TOTPSetupChallenge(r.Context(), identity.UserID)
-	if err != nil {
-		writeVerificationError(w, r, err)
-		return
-	}
-	server.WriteOK(w, result)
 }
 
 func (m *Module) totpSetup(w http.ResponseWriter, r *http.Request) {

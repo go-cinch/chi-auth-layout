@@ -1,166 +1,168 @@
 package audit
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
-	"regexp"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
+	"{{ .Computed.module_name_final }}/internal/common/auditctx"
+	"{{ .Computed.module_name_final }}/internal/common/config"
+	"{{ .Computed.module_name_final }}/internal/common/pagination"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 func TestConfiguredAuditChartWindow(t *testing.T) {
-	m, mock := setup(t)
+	t.Parallel()
+	m, _ := openModule(t)
 	m.settings.MaxWindow = 4 * time.Hour
 	from, to := int64(1000), int64(1000)+int64(4*time.Hour/time.Millisecond)+1
 	if _, err := m.Summary(t.Context(), Filter{Kind: "login", From: &from, To: &to}, "trend"); !errors.Is(err, ErrFilter) {
 		t.Fatal("paired chart range ignored maximum", err)
 	}
-	mock.ExpectQuery("SELECT MIN.*MAX").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"first", "last"}).AddRow(from, to))
-	if _, err := m.Summary(t.Context(), Filter{Kind: "login", From: &from}, "trend"); !errors.Is(err, ErrFilter) {
-		t.Fatal("derived chart range ignored maximum", err)
+	wantTo := from + int64(4*time.Hour/time.Millisecond)
+	summary, err := m.Summary(t.Context(), Filter{Kind: "login", From: &from}, "trend")
+	if err != nil {
+		t.Fatalf("from-only summary failed: %v", err)
+	}
+	if summary.From == nil || summary.To == nil || *summary.From != from || *summary.To != wantTo {
+		t.Fatalf("clamped summary bounds = [%v,%v], want [%d,%d]", summary.From, summary.To, from, wantTo)
 	}
 }
 
 func TestSummaryChartsShareOptionalBounds(t *testing.T) {
+	t.Parallel()
+	m, _ := openModule(t)
+	m.settings.MaxWindow = 2 * time.Hour
 	for _, test := range []struct {
-		name        string
-		from, to    *int64
-		first, last any
-		start, end  int64
+		name     string
+		from, to *int64
+		wantFrom int64
+		wantTo   int64
 	}{
-		{"from", auditTime(3600000), nil, int64(3600000), int64(7199999), 3600000, 7200000},
-		{"to", nil, auditTime(7200000), int64(3600000), int64(7199999), 3600000, 7200000},
-		{"empty_from", auditTime(3600000), nil, nil, nil, 3600000, 3600001},
-		{"empty_to", nil, auditTime(7200000), nil, nil, 7199999, 7200000},
+		{"from", auditTime(3600000), nil, 3600000, 3600000 + int64(2*time.Hour/time.Millisecond)},
+		{"to", nil, auditTime(10800000), 10800000 - int64(2*time.Hour/time.Millisecond), 10800000},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			m, mock := setup(t)
-			clause := kindWhere("login") + " AND occurred_at >= $2"
-			bound := test.from
-			if bound == nil {
-				clause = kindWhere("login") + " AND occurred_at < $2"
-				bound = test.to
-			}
-			// Both charts share one extent lookup and retain the original SQL bounds.
-			mock.ExpectQuery(regexp.QuoteMeta("SELECT MIN(occurred_at), MAX(occurred_at) FROM t_audit_event"+clause)).WithArgs("login", *bound).
-				WillReturnRows(pgxmock.NewRows([]string{"first", "last"}).AddRow(test.first, test.last)).RowsWillBeClosed()
-			mock.ExpectQuery("SELECT width_bucket.*"+regexp.QuoteMeta(clause+" GROUP BY 1")).WithArgs("login", *bound, pgxmock.AnyArg()).
-				WillReturnRows(pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"})).RowsWillBeClosed()
-			mock.ExpectQuery("SELECT width_bucket.*"+regexp.QuoteMeta(clause+" GROUP BY 1")).WithArgs("login", *bound, pgxmock.AnyArg()).
-				WillReturnRows(pgxmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"})).RowsWillBeClosed()
 			value, err := m.Summary(t.Context(), Filter{Kind: "login", From: test.from, To: test.to}, "trend", "heatmap")
 			if err != nil {
 				t.Fatal(err)
 			}
-			if value.From != test.from || value.To != test.to {
-				t.Fatal("chart allocation changed public bounds")
+			if value.From == nil || value.To == nil || *value.From != test.wantFrom || *value.To != test.wantTo {
+				t.Fatalf("summary bounds = [%v,%v], want [%d,%d]", value.From, value.To, test.wantFrom, test.wantTo)
 			}
-			if len(value.Trend) != 1 || value.Trend[0].At != test.start/3600000*3600000 || value.Trend[0].EndedAt != test.end || value.BucketMS != 3600000 {
+			if len(value.Trend) != 2 || value.BucketMS != 3600000 {
 				t.Fatalf("trend: %+v", value)
 			}
-			if len(value.Heatmap) != 1 || value.Heatmap[0].StartedAt != test.start || value.Heatmap[0].EndedAt != test.end {
+			if len(value.Heatmap) != 2 {
 				t.Fatalf("heatmap: %+v", value.Heatmap)
 			}
 		})
 	}
 }
 
-func TestSummaryChartReadErrors(t *testing.T) {
-	for _, field := range []string{"trend", "heatmap"} {
-		for _, failure := range []string{"scan", "iteration"} {
-			t.Run(field+"/"+failure, func(t *testing.T) {
-				m, mock := setup(t)
-				rows := pgxmock.NewRows([]string{"bucket", "success", "failure", "mfa_challenge"})
-				if failure == "scan" {
-					rows.AddRow("invalid integer", 1, 0, 0)
-				} else {
-					rows.AddRow(0, 1, 0, 0).RowError(0, pgconn.ErrConnClosed)
-				}
-				mock.ExpectQuery("SELECT").WithArgs(anySQLArgs{}).WillReturnRows(rows).RowsWillBeClosed()
-				_, err := m.Summary(t.Context(), Filter{Kind: "login", From: auditTime(1), To: auditTime(3600000)}, field)
-				if err == nil {
-					t.Fatal("lost chart read error")
-				}
-				if failure == "iteration" && !errors.Is(err, pgconn.ErrConnClosed) {
-					t.Fatal(err)
-				}
-			})
-		}
-	}
-}
+func TestSummaryMetricsBreakdownsAndTx(t *testing.T) {
+	t.Parallel()
+	m, store := openModule(t)
+	ctx := t.Context()
 
-func expectSummary(mock pgxmock.PgxPoolIface, fail int) {
-	queries := []string{"SELECT COUNT", "SELECT width_bucket", "SELECT width_bucket", "SELECT module", "SELECT username", "SELECT username", "SELECT ip"}
-	rows := []*pgxmock.Rows{
-		pgxmock.NewRows([]string{"total", "success", "failed", "users", "ips", "average", "p95"}).AddRow(11, 7, 3, 2, 3, 20.5, 40.0),
-		pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}).AddRow(1, 7, 3, 1),
-		pgxmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"}).AddRow(1, 11, 3, 1),
-		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("auth", 10, 3),
-		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("alice", 7, 5),
-		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("alice", 7, 5),
-		pgxmock.NewRows([]string{"name", "total", "failed"}).AddRow("127.0.0.1", 10, 3),
+	const base int64 = 1760000000000 // aligned cleanly inside a range
+	// Seed 11 login events:
+	// - alice: 5 failures + 2 successes (total 7, failed 5)
+	// - bob: 2 failures + 1 success (total 3, failed 2)
+	// - carol: 1 mfa_challenge (total 1, failed 0, success 0)
+	// Overall: total=11, success=3, failed=7, mfa_challenge=1, completed=10, success_rate=30.0
+	for i := range 5 {
+		mustRecord(t, m, auditctx.Event{
+			Kind: "login", UserID: 1, Username: "alice", Module: "auth", Method: http.MethodPost,
+			Path: "/pub/login", IP: "127.0.0.1", Status: 401, DurationMS: 20, OccurredAt: base + int64(i)*1000,
+		})
 	}
-	for i, q := range queries {
-		e := mock.ExpectQuery(q).WithArgs(anySQLArgs{})
-		if i == fail {
-			e.WillReturnError(pgconn.ErrConnClosed)
-			break
-		}
-		e.WillReturnRows(rows[i])
+	for i := range 2 {
+		mustRecord(t, m, auditctx.Event{
+			Kind: "login", UserID: 1, Username: "alice", Module: "auth", Method: http.MethodPost,
+			Path: "/pub/login", IP: "127.0.0.1", Status: 200, DurationMS: 10, OccurredAt: base + int64(10+i)*1000,
+		})
 	}
-}
+	for i := range 2 {
+		mustRecord(t, m, auditctx.Event{
+			Kind: "login", UserID: 2, Username: "bob", Module: "auth", Method: http.MethodPost,
+			Path: "/pub/login", IP: "10.0.0.2", Status: 401, DurationMS: 40, OccurredAt: base + int64(20+i)*1000,
+		})
+	}
+	mustRecord(t, m, auditctx.Event{
+		Kind: "login", UserID: 2, Username: "bob", Module: "auth", Method: http.MethodPost,
+		Path: "/pub/login", IP: "10.0.0.2", Status: 200, DurationMS: 30, OccurredAt: base + 30000,
+	})
+	mustRecord(t, m, auditctx.Event{
+		Kind: "login", UserID: 3, Username: "carol", Module: "auth", Method: http.MethodPost,
+		Path: "/pub/login", IP: "10.0.0.3", Status: 403, ErrorCode: "AUTH_LOGIN_MFA_REQUIRED", DurationMS: 15, OccurredAt: base + 40000,
+	})
 
-func TestSummary(t *testing.T) {
 	for _, span := range []int64{3600000, 7 * 86400000} {
-		m, mock := setup(t)
-		expectSummary(mock, -1)
-		s, err := m.Summary(t.Context(), Filter{Kind: "login", From: auditTime(1), To: auditTime(span), Timezone: "Asia/Shanghai"})
-		if err != nil || s.Total != 11 || s.Failed != 3 || s.SuccessRate != 70 || len(s.Heatmap) == 0 || s.Heatmap[0].StartedAt != 1 || s.Heatmap[len(s.Heatmap)-1].EndedAt != span || s.Heatmap[0].Count != 11 || s.Heatmap[0].MFAChallenge != 1 || s.Trend[0].MFAChallenge != 1 || len(s.Modules) != 1 || len(s.RepeatedFailures) != 1 {
-			t.Fatal(s, err)
+		s, err := m.Summary(ctx, Filter{Kind: "login", From: auditTime(base), To: auditTime(base + span), Timezone: "Asia/Shanghai"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Total != 11 || s.Success != 3 || s.Failed != 7 || s.UniqueUsers != 3 || s.UniqueIPs != 3 || s.SuccessRate != 30 {
+			t.Fatalf("metrics mismatch: %+v", s)
+		}
+		if len(s.Heatmap) == 0 || s.Heatmap[0].StartedAt != base || s.Heatmap[len(s.Heatmap)-1].EndedAt != base+span || s.Heatmap[0].Count != 11 || s.Heatmap[0].Failed != 7 || s.Heatmap[0].MFAChallenge != 1 {
+			t.Fatalf("heatmap mismatch: %+v", s.Heatmap[0])
+		}
+		if len(s.Trend) == 0 || s.Trend[0].Success != 3 || s.Trend[0].Failure != 7 || s.Trend[0].MFAChallenge != 1 {
+			t.Fatalf("trend mismatch: %+v", s.Trend[0])
+		}
+		if len(s.Modules) != 1 || s.Modules[0].Name != "auth" || len(s.Accounts) != 3 || len(s.RepeatedFailures) != 1 || s.RepeatedFailures[0].Name != "alice" || len(s.Sources) != 3 {
+			t.Fatalf("breakdowns mismatch: modules=%+v accounts=%+v repeated=%+v sources=%+v", s.Modules, s.Accounts, s.RepeatedFailures, s.Sources)
 		}
 	}
-	for fail := 0; fail < 7; fail++ {
-		m, mock := setup(t)
-		expectSummary(mock, fail)
-		if _, err := m.Summary(t.Context(), Filter{Kind: "operation"}); err == nil {
-			t.Fatalf("query %d failure ignored", fail)
+
+	// Standalone repeated_failures query uses HAVING >= 5.
+	rf, err := m.Summary(ctx, Filter{Kind: "login", From: auditTime(base), To: auditTime(base + 3600000)}, "repeated_failures")
+	if err != nil || len(rf.RepeatedFailures) != 1 || rf.RepeatedFailures[0].Name != "alice" {
+		t.Fatalf("standalone repeated_failures = %+v, %v", rf, err)
+	}
+
+	// Summary called inside an existing transaction reuses caller's tx.
+	if err := store.Tx(ctx, func(txCtx context.Context) error {
+		s, err := m.Summary(txCtx, Filter{Kind: "login", From: auditTime(base), To: auditTime(base + 3600000)}, "metrics", "modules")
+		if err != nil || s.Total != 11 {
+			return errors.New("in-tx summary mismatch")
 		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Raw schema propagates query errors.
+	raw := openRawModule(t)
+	if _, err := raw.Summary(ctx, Filter{Kind: "operation"}); err == nil {
+		t.Fatal("expected Summary error on raw schema")
 	}
 }
 
 func TestBreakdownRejectsIdentifiers(t *testing.T) {
-	m, _ := setup(t)
+	t.Parallel()
+	limits, _ := pagination.New(100, 100)
+	m := New(&db.Store{}, limits, config.DefaultAudit())
 	if _, err := m.breakdown(t.Context(), "", nil, "injected", 0); err == nil {
 		t.Fatal("accepted unsafe identifier")
 	}
 }
 
-func TestSummarySelectionSkipsUnrequestedQueries(t *testing.T) {
+func TestSummarySelectionFields(t *testing.T) {
+	t.Parallel()
+	m, _ := openModule(t)
 	for _, fields := range [][]string{
-		{"metrics", "trend", "modules"}, {"metrics"}, {"trend"}, {"heatmap"}, {"accounts"}, {"sources"}, {"repeated_failures"}, {"modules"}} {
+		{"metrics", "trend", "modules"}, {"accounts", "repeated_failures"}, {"metrics"}, {"trend"}, {"heatmap"}, {"accounts"}, {"sources"}, {"repeated_failures"}, {"modules"},
+	} {
 		t.Run(strings.Join(fields, ","), func(t *testing.T) {
-			m, mock := setup(t)
 			has := func(field string) bool { return slices.Contains(fields, field) }
-			if has("metrics") {
-				mock.ExpectQuery("SELECT COUNT").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"total", "success", "failed", "users", "ips", "avg", "p95"}).AddRow(0, 0, 0, 0, 0, 0, 0))
-			}
-			if has("trend") {
-				mock.ExpectQuery("SELECT width_bucket").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}))
-			}
-			if has("heatmap") {
-				mock.ExpectQuery("SELECT width_bucket").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"index", "count", "failed", "mfa_challenge"}))
-			}
-			for _, item := range []struct{ field, column string }{
-				{"modules", "module"}, {"repeated_failures", "username"}, {"accounts", "username"}, {"sources", "ip"}} {
-				if has(item.field) {
-					mock.ExpectQuery("SELECT " + item.column).WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"name", "total", "failed"}))
-				}
-			}
 			value, err := m.Summary(t.Context(), Filter{Kind: "operation", From: auditTime(1), To: auditTime(3600000)}, fields...)
 			if err != nil {
 				t.Fatal(err)
@@ -195,22 +197,31 @@ func TestSummarySelectionSkipsUnrequestedQueries(t *testing.T) {
 			}
 		})
 	}
-	m, _ := setup(t)
 	if _, err := m.Summary(t.Context(), Filter{Kind: "login"}, "unknown"); err == nil {
 		t.Fatal("accepted unknown field")
 	}
 }
 
 func TestLoginAccountRankingLimitAndTies(t *testing.T) {
-	m, mock := setup(t)
-	mock.ExpectQuery(regexp.QuoteMeta("GROUP BY username ORDER BY 3 DESC,2 DESC,1 LIMIT 10")).WithArgs(anySQLArgs{}).
-		WithArgs("login", int64(1), int64(1000)).
-		WillReturnRows(pgxmock.NewRows([]string{"username", "total", "failed"}).
-			AddRow("most-failures", 3, 3).
-			AddRow("larger-total", 6, 2).
-			AddRow("alpha", 3, 2).
-			AddRow("bravo", 3, 2)).
-		RowsWillBeClosed()
+	t.Parallel()
+	m, _ := openModule(t)
+	recordUser := func(username string, total, failed int) {
+		for i := range total {
+			status := 200
+			if i < failed {
+				status = 401
+			}
+			mustRecord(t, m, auditctx.Event{
+				Kind: "login", Username: username, Module: "auth", Method: http.MethodPost,
+				Path: "/pub/login", Status: status, OccurredAt: 100 + int64(i),
+			})
+		}
+	}
+	recordUser("bravo", 3, 2)
+	recordUser("alpha", 3, 2)
+	recordUser("larger-total", 6, 2)
+	recordUser("most-failures", 3, 3)
+
 	result, err := m.Summary(t.Context(), Filter{Kind: "login", From: auditTime(1), To: auditTime(1000)}, "accounts")
 	if err != nil {
 		t.Fatal(err)
@@ -224,12 +235,11 @@ func TestLoginAccountRankingLimitAndTies(t *testing.T) {
 	if !slices.Equal(result.Accounts, want) {
 		t.Fatalf("ranked accounts = %+v, want %+v", result.Accounts, want)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestDailyTrendUsesActualDayLength(t *testing.T) {
+	t.Parallel()
+	m, _ := openModule(t)
 	location, err := time.LoadLocation("America/New_York")
 	if err != nil {
 		t.Fatal(err)
@@ -244,8 +254,6 @@ func TestDailyTrendUsesActualDayLength(t *testing.T) {
 		start := time.Date(2026, tc.month, tc.day, 0, 0, 0, 0, location)
 		end := start.AddDate(0, 0, 1)
 		from, to := start.Add(-time.Hour).UnixMilli(), end.Add(time.Hour).UnixMilli()
-		m, mock := setup(t)
-		mock.ExpectQuery("SELECT width_bucket").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"index", "success", "failure", "mfa_challenge"}))
 		s, err := m.Summary(t.Context(), Filter{Kind: "login", Timezone: location.String(), From: &from, To: &to}, "trend")
 		if err != nil {
 			t.Fatal(err)
@@ -258,5 +266,23 @@ func TestDailyTrendUsesActualDayLength(t *testing.T) {
 		if !slices.Equal(s.Trend, want) {
 			t.Fatalf("%s daily intervals = %+v, want %+v", start, s.Trend, want)
 		}
+	}
+}
+
+func TestSummaryHeatmapExcludesUpperBound(t *testing.T) {
+	t.Parallel()
+	m, _ := openModule(t)
+	from := int64(3600000)
+	end := int64(7200000)
+	mustRecord(t, m, auditctx.Event{Kind: "login", Username: "in", Module: "auth", Method: http.MethodPost, Path: "/pub/login", Status: 200, OccurredAt: from + 100})
+	mustRecord(t, m, auditctx.Event{Kind: "login", Username: "in-fail", Module: "auth", Method: http.MethodPost, Path: "/pub/login", Status: 401, OccurredAt: from + 200})
+	mustRecord(t, m, auditctx.Event{Kind: "login", Username: "at-end", Module: "auth", Method: http.MethodPost, Path: "/pub/login", Status: 401, OccurredAt: end})
+
+	s, err := m.Summary(t.Context(), Filter{Kind: "login", From: &from, To: &end}, "heatmap")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Heatmap) != 1 || s.Heatmap[0].Count != 2 || s.Heatmap[0].Failed != 1 {
+		t.Fatalf("heatmap included upper boundary event: %+v", s.Heatmap)
 	}
 }

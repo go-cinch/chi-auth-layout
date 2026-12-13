@@ -61,6 +61,7 @@ func rewriteSessionForTest(t *testing.T, sessions *Sessions, sessionID string, c
 }
 
 func TestSessionsIssueRotateAndRevoke(t *testing.T) {
+	t.Parallel()
 	sessions, issued, identity := issueSessionForTest(t, true)
 	if issued.SessionID == "" || issued.RefreshToken == "" || !issued.RememberMe || !issued.ExpiredAt.After(time.Now().Add(29*24*time.Hour)) {
 		t.Fatalf("issued session = %#v", issued)
@@ -97,18 +98,30 @@ func TestSessionsIssueRotateAndRevoke(t *testing.T) {
 	if err != nil || afterRetries.Generation != 2 || afterRetries.RotatedAt != rotated.RotatedAt {
 		t.Fatalf("retry moved the rotation window: %#v, %v", afterRetries, err)
 	}
-	if err := sessions.RevokeRefresh(t.Context(), issued.RefreshToken); err != nil {
+	if err := revokeRefreshForTest(t.Context(), sessions, issued.RefreshToken); err != nil {
 		t.Fatal(err)
 	}
 	if err := sessions.ValidateIdentity(t.Context(), identity); !errors.Is(err, authn.ErrUnauthorized) {
 		t.Fatalf("revoked identity = %v", err)
 	}
-	if err := sessions.RevokeRefresh(t.Context(), renewed.RefreshToken); err != nil {
+	if err := revokeRefreshForTest(t.Context(), sessions, renewed.RefreshToken); err != nil {
 		t.Fatalf("repeated logout = %v", err)
 	}
 }
 
+func revokeRefreshForTest(ctx context.Context, s *Sessions, token string) error {
+	sessionID, _, err := s.parseRefresh(token)
+	if errors.Is(err, ErrSessionNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.Revoke(ctx, sessionID)
+}
+
 func TestSessionsConcurrentRefreshConverges(t *testing.T) {
+	t.Parallel()
 	sessions, issued, identity := issueSessionForTest(t, false)
 	record, err := sessions.ReadRefresh(t.Context(), issued.RefreshToken)
 	if err != nil {
@@ -148,6 +161,7 @@ func TestSessionsConcurrentRefreshConverges(t *testing.T) {
 }
 
 func TestSessionsPendingRefreshCannotUndoRevocation(t *testing.T) {
+	t.Parallel()
 	for _, logout := range []bool{false, true} {
 		name := "revoke"
 		if logout {
@@ -160,14 +174,14 @@ func TestSessionsPendingRefreshCannotUndoRevocation(t *testing.T) {
 				t.Fatal(err)
 			}
 			if logout {
-				err = sessions.RevokeRefresh(t.Context(), issued.RefreshToken)
+				err = revokeRefreshForTest(t.Context(), sessions, issued.RefreshToken)
 			} else {
 				err = sessions.Revoke(t.Context(), issued.SessionID)
 			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := sessions.ValidateSession(t.Context(), issued.SessionID); !errors.Is(err, ErrSessionNotFound) {
+			if _, err := sessions.read(t.Context(), issued.SessionID); !errors.Is(err, ErrSessionNotFound) {
 				t.Fatalf("session was not deleted before pending refresh: %v", err)
 			}
 			if _, err := sessions.Renew(t.Context(), record, identity); !errors.Is(err, ErrSessionNotFound) {
@@ -181,6 +195,7 @@ func TestSessionsPendingRefreshCannotUndoRevocation(t *testing.T) {
 }
 
 func TestSessionsRetryWindowAndReplayRevocation(t *testing.T) {
+	t.Parallel()
 	for _, oldGeneration := range []int64{1, 2} {
 		t.Run(string(rune('0'+oldGeneration)), func(t *testing.T) {
 			sessions, issued, identity := issueSessionForTest(t, false)
@@ -217,6 +232,7 @@ func TestSessionsRetryWindowAndReplayRevocation(t *testing.T) {
 }
 
 func TestSessionsAcceptedRefreshCrossesRetryBoundary(t *testing.T) {
+	t.Parallel()
 	for _, readAfterRotation := range []bool{false, true} {
 		name := "accepted_before_rotation"
 		if readAfterRotation {
@@ -254,6 +270,7 @@ func TestSessionsAcceptedRefreshCrossesRetryBoundary(t *testing.T) {
 }
 
 func TestSessionsStaleInFlightDoesNotRevokeNewerGeneration(t *testing.T) {
+	t.Parallel()
 	sessions, issued, identity := issueSessionForTest(t, false)
 	pending, err := sessions.ReadRefresh(t.Context(), issued.RefreshToken)
 	if err != nil {
@@ -300,6 +317,7 @@ func (s *sessionDelayedReadStore) Get(ctx context.Context, id string) (string, e
 }
 
 func TestSessionsSlowStorageReadCrossesRetryBoundary(t *testing.T) {
+	t.Parallel()
 	sessions, issued, identity := issueSessionForTest(t, false)
 	sessions.retryWindow = 5 * time.Millisecond
 	first, err := sessions.ReadRefresh(t.Context(), issued.RefreshToken)
@@ -357,6 +375,7 @@ func TestSessionsSlowStorageReadCrossesRetryBoundary(t *testing.T) {
 }
 
 func TestSessionsRejectInvalidValues(t *testing.T) {
+	t.Parallel()
 	store := NewMemorySessionStore()
 	t.Cleanup(func() { _ = store.Close() })
 	if _, err := NewSessions(nil, sessionTestConfig()); err == nil {
@@ -395,7 +414,7 @@ func TestSessionsRejectInvalidValues(t *testing.T) {
 			t.Fatalf("invalid token accepted: %q, %v", token, err)
 		}
 	}
-	if err := sessions.ValidateSession(t.Context(), ""); !errors.Is(err, ErrSessionNotFound) {
+	if _, err := sessions.read(t.Context(), ""); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("empty session accepted: %v", err)
 	}
 	if _, err := sessions.Renew(t.Context(), refreshSession{}, authn.Identity{}); !errors.Is(err, ErrSessionNotFound) {
@@ -404,12 +423,13 @@ func TestSessionsRejectInvalidValues(t *testing.T) {
 	if err := sessions.Revoke(t.Context(), "invalid"); err != nil {
 		t.Fatalf("invalid session revocation = %v", err)
 	}
-	if err := sessions.RevokeRefresh(t.Context(), "invalid"); err != nil {
+	if err := revokeRefreshForTest(t.Context(), sessions, "invalid"); err != nil {
 		t.Fatalf("invalid token logout = %v", err)
 	}
 }
 
 func TestSessionCredentialVersionAndIssuerBinding(t *testing.T) {
+	t.Parallel()
 	sessions, issued, identity := issueSessionForTest(t, false)
 	record, err := sessions.ReadRefresh(t.Context(), issued.RefreshToken)
 	if err != nil {
@@ -437,7 +457,7 @@ func TestSessionCredentialVersionAndIssuerBinding(t *testing.T) {
 			if _, err := other.ReadRefresh(t.Context(), issued.RefreshToken); !errors.Is(err, ErrSessionNotFound) {
 				t.Fatalf("foreign refresh token accepted: %v", err)
 			}
-			if err := other.RevokeRefresh(t.Context(), issued.RefreshToken); err != nil {
+			if err := revokeRefreshForTest(t.Context(), other, issued.RefreshToken); err != nil {
 				t.Fatal(err)
 			}
 			if err := sessions.ValidateIdentity(t.Context(), identity); err != nil {
@@ -454,6 +474,7 @@ func TestSessionCredentialVersionAndIssuerBinding(t *testing.T) {
 }
 
 func TestSessionsRejectTamperedAndExpiredRecords(t *testing.T) {
+	t.Parallel()
 	for name, mutate := range map[string]func(map[string]any){
 		"identity": func(value map[string]any) { value["username"] = "attacker" },
 		"version":  func(value map[string]any) { value["credential_version"] = float64(2) },
@@ -487,7 +508,7 @@ func TestSessionsRejectTamperedAndExpiredRecords(t *testing.T) {
 			if err := sessions.ValidateIdentity(t.Context(), identity); !errors.Is(err, authn.ErrUnauthorized) {
 				t.Fatalf("tampered identity authenticated: %v", err)
 			}
-			if err := sessions.RevokeRefresh(t.Context(), issued.RefreshToken); err != nil {
+			if err := revokeRefreshForTest(t.Context(), sessions, issued.RefreshToken); err != nil {
 				t.Fatalf("logout could not delete corrupt record: %v", err)
 			}
 			if _, err := sessions.store.Get(t.Context(), id); !errors.Is(err, ErrSessionNotFound) {
@@ -554,6 +575,7 @@ func (s *sessionFailureStore) Rotate(ctx context.Context, id, expected, value st
 }
 
 func TestSessionsStorageFailuresRemainRetryable(t *testing.T) {
+	t.Parallel()
 	failure := errors.New("temporary session storage outage")
 	for _, operation := range []string{"read", "delete", "rotate", "committed rotate", "CAS conflict"} {
 		t.Run(operation, func(t *testing.T) {
@@ -576,11 +598,11 @@ func TestSessionsStorageFailuresRemainRetryable(t *testing.T) {
 				store.getErr = nil
 			case "delete":
 				store.deleteErr = failure
-				if err := sessions.RevokeRefresh(t.Context(), issued.RefreshToken); !errors.Is(err, failure) {
+				if err := revokeRefreshForTest(t.Context(), sessions, issued.RefreshToken); !errors.Is(err, failure) {
 					t.Fatalf("logout failure = %v", err)
 				}
 				store.deleteErr = nil
-				if err := sessions.RevokeRefresh(t.Context(), issued.RefreshToken); err != nil {
+				if err := revokeRefreshForTest(t.Context(), sessions, issued.RefreshToken); err != nil {
 					t.Fatalf("logout retry = %v", err)
 				}
 				if err := sessions.ValidateIdentity(t.Context(), identity); !errors.Is(err, authn.ErrUnauthorized) {

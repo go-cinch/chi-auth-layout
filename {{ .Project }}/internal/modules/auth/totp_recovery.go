@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
 
 // RecoverTOTPLogin uses a password-verified ticket to replace lost Verification credentials.
@@ -66,8 +67,8 @@ func validRecoveryCode(value string) bool {
 }
 
 func (m *Module) verifyRecoveryCode(txCtx context.Context, identity authn.Identity, recoveryCode string) (bool, error) {
-	var recoveryID int64
-	err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT recovery.id FROM t_user_recovery_code AS recovery JOIN t_user_totp AS factor ON factor.user_id = recovery.user_id WHERE recovery.user_id = $1 AND recovery.code_hash = $2 FOR UPDATE OF recovery`, identity.UserID, recoveryDigest(recoveryCode)).Scan(&recoveryID)
+	var matched int
+	err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT 1 FROM t_user_recovery_code AS recovery JOIN t_user_totp AS factor ON factor.user_id = recovery.user_id WHERE recovery.user_id = $1 AND recovery.code_hash = $2 FOR UPDATE OF recovery`, identity.UserID, recoveryDigest(recoveryCode)).Scan(&matched)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrVerificationInvalid
 	}
@@ -100,7 +101,7 @@ func (m *Module) replaceVerifiedFactor(ctx context.Context, pending mfaPending, 
 		identity := pending.Identity
 		var version, loginCount int64
 		var status int16
-		err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT credential_version, status, login_count FROM t_user WHERE id = $1 AND code = $2 FOR UPDATE`, identity.UserID, identity.Code).Scan(&version, &status, &loginCount)
+		err := m.store.SQL(txCtx).QueryRow(txCtx, `SELECT s.credential_version, u.status, s.login_count FROM t_user AS u JOIN t_user_security AS s ON s.user_id = u.id WHERE u.id = $1 AND u.code = $2 FOR NO KEY UPDATE OF u, s`, identity.UserID, identity.Code).Scan(&version, &status, &loginCount)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrUnauthorized
 		}
@@ -120,7 +121,7 @@ func (m *Module) replaceVerifiedFactor(ctx context.Context, pending mfaPending, 
 		if _, err := m.store.SQL(txCtx).Exec(txCtx, `DELETE FROM t_user_totp WHERE user_id = $1`, identity.UserID); err != nil {
 			return err
 		}
-		if _, err := m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user SET credential_version = credential_version + 1, totp_recovery_pending = $3, updated_at = $1 WHERE id = $2`, time.Now().UnixMilli(), identity.UserID, byRecoveryCode); err != nil {
+		if _, err := m.store.SQL(txCtx).Exec(txCtx, `UPDATE t_user_security SET credential_version = credential_version + 1, totp_recovery_pending = $2, updated_at = `+db.NowMSExpr+` WHERE user_id = $1`, identity.UserID, byRecoveryCode); err != nil {
 			return err
 		}
 		identity.CredentialVersion++
@@ -130,7 +131,6 @@ func (m *Module) replaceVerifiedFactor(ctx context.Context, pending mfaPending, 
 		if err != nil {
 			return err
 		}
-		result.TOTPEnrollmentRequired = true
 		return m.grantTOTPEnrollment(txCtx, identity, newSessionID)
 	})
 	if err != nil {
@@ -172,8 +172,8 @@ func newRecoveryCodes() ([]string, error) {
 	return codes, nil
 }
 
-func recoveryDigest(value string) string {
+func recoveryDigest(value string) []byte {
 	normalized := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(value)), "-", "")
 	sum := sha256.Sum256([]byte(normalized))
-	return hex.EncodeToString(sum[:])
+	return sum[:]
 }

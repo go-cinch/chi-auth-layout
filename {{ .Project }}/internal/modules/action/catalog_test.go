@@ -9,13 +9,9 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
-	"{{ .Computed.module_name_final }}/internal/modules/localization"
-
 	"{{ .Computed.module_name_final }}/internal/common/authn"
-
 	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
 
 type catalogPolicy struct {
@@ -26,13 +22,32 @@ type catalogPolicy struct {
 
 func (p *catalogPolicy) PermissionPaths(_ context.Context, scope string, _ report.Fields) (PermissionPaths, error) {
 	p.calls++
-	return PermissionPaths{Btn: []string{scope + ":btn:system:user:query"}, HTTP: []localization.HTTPPath{ {Method: "GET", Path: "/user"}}, GRPC: []string{}}, p.failure
+	return PermissionPaths{
+		Btn:  []string{scope + ":btn:system:user:query"},
+		HTTP: []localization.HTTPPath{ {Method: "GET", Path: "/user"}},
+		GRPC: []string{},
+	}, p.failure
+}
+
+func (p *catalogPolicy) GrantableCatalog(_ context.Context, _ localization.Catalog) (GrantableCatalog, error) {
+	if p.failure != nil {
+		return GrantableCatalog{}, p.failure
+	}
+	return GrantableCatalog{
+		Super:    true,
+		Bindings: []ResourceBinding{ {ResourceKey: "admin:system:user", Operation: "read"}},
+	}, nil
 }
 
 func TestCatalogFieldSelectionAndEffectivePermissions(t *testing.T) {
-	m, mock := newTestModule(t)
+	t.Parallel()
+	m, store := newTestModule(t)
+	clearActions(t, store)
+	id := insertActionRow(t, store, "CATACT01", "admin:system:user", "admin:read:system:user", `{"bindings":[]}`)
+
 	policy := &catalogPolicy{actionPolicy: actionPolicy{allowed: true}}
 	m.SetPermissionAdministration(policy)
+
 	value, err := m.Catalog(t.Context(), report.Fields{"scopes", "operations"})
 	if err != nil || value.Scopes == nil || value.Operations == nil || value.ResourceCatalog.Resources != nil {
 		t.Fatalf("%v %v", value, err)
@@ -44,14 +59,19 @@ func TestCatalogFieldSelectionAndEffectivePermissions(t *testing.T) {
 	if err != nil || value.ResourceCatalog.Resources == nil {
 		t.Fatal(value, err)
 	}
-	mock.ExpectQuery("SELECT id, word FROM t_action ORDER BY id").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id", "word"}).AddRow(4, "admin:read:system:user"))
 	value, err = m.Catalog(t.Context(), report.Fields{"defined_actions"})
-	if err != nil || value.DefinedActions == nil {
-		t.Fatal(value, err)
+	if err != nil || len(value.DefinedActions) != 1 || value.DefinedActions[0].ID != id || value.DefinedActions[0].Word != "admin:read:system:user" {
+		t.Fatalf("defined_actions: %#v %v", value, err)
 	}
+	authCtx := authenticatedContext(t)
+	value, err = m.Catalog(authCtx, report.Fields{"grantable"})
+	if err != nil || value.Grantable == nil || !value.Grantable.Super || len(value.Grantable.Bindings) != 1 {
+		t.Fatalf("grantable: %#v %v", value, err)
+	}
+
 	effective, err := m.Effective(t.Context(), "admin", report.Fields{"http"})
 	if err != nil || effective.Scope != "admin" || effective.Btn != nil || effective.HTTP == nil {
-		t.Fatal(value, err)
+		t.Fatalf("effective: %#v %v", effective, err)
 	}
 	calls := policy.calls
 	for _, fields := range []report.Fields{ {}, {"unknown"}, {"btn", "btn"}} {
@@ -65,8 +85,9 @@ func TestCatalogFieldSelectionAndEffectivePermissions(t *testing.T) {
 	if calls != policy.calls {
 		t.Fatal("invalid requests loaded permissions")
 	}
-	policy.failure = pgconn.ErrConnClosed
-	if _, err := m.Effective(t.Context(), "admin", report.Fields{"btn"}); !errors.Is(err, pgconn.ErrConnClosed) {
+	injected := errors.New("policy down")
+	policy.failure = injected
+	if _, err := m.Effective(t.Context(), "admin", report.Fields{"btn"}); !errors.Is(err, injected) {
 		t.Fatal(err)
 	}
 	policy.allowed = false
@@ -76,19 +97,30 @@ func TestCatalogFieldSelectionAndEffectivePermissions(t *testing.T) {
 }
 
 func TestCatalogHTTP(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModule(t)
 	policy := &catalogPolicy{actionPolicy: actionPolicy{allowed: true}}
 	m.SetPermissionAdministration(policy)
-
 	handler := m.HTTP()
 
 	for _, test := range []struct {
 		path   string
 		status int
 	}{
-		{"/catalog", 200}, {"/catalog?f=resource_catalog", 200}, {"/effective?scope=admin&f=btn,http,grpc", 200},
-		{"/catalog?f=", 400}, {"/catalog?f=unknown", 400}, {"/catalog?f=scopes,scopes", 400}, {"/catalog?f=scopes&f=operations", 400}, {"/catalog?x=%zz", 400},
-		{"/effective", 400}, {"/effective?scope=admin&scope=mini", 400}, {"/effective?scope=unknown", 400}, {"/effective?scope=admin&f=", 400}, {"/effective?scope=admin&f=Btn", 400},
+		{"/catalog", 200},
+		{"/catalog?f=resource_catalog", 200},
+		{"/effective?scope=admin", 200},
+		{"/effective?scope=admin&f=btn,http,grpc", 200},
+		{"/catalog?f=", 400},
+		{"/catalog?f=unknown", 400},
+		{"/catalog?f=scopes,scopes", 400},
+		{"/catalog?f=scopes&f=operations", 400},
+		{"/catalog?x=%zz", 400},
+		{"/effective", 400},
+		{"/effective?scope=admin&scope=mini", 400},
+		{"/effective?scope=unknown", 400},
+		{"/effective?scope=admin&f=", 400},
+		{"/effective?scope=admin&f=Btn", 400},
 	} {
 		response := httptest.NewRecorder()
 		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, test.path, nil))
@@ -104,14 +136,24 @@ func TestCatalogHTTP(t *testing.T) {
 		}
 	}
 	policy.allowed = false
-	response := httptest.NewRecorder()
-	handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/catalog", nil))
-	if response.Code != 403 {
-		t.Fatal(response.Code)
+	for _, target := range []string{"/catalog", "/effective?scope=admin"} {
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, httptest.NewRequest(http.MethodGet, target, nil))
+		if response.Code != http.StatusForbidden {
+			t.Fatalf("%s: %d", target, response.Code)
+		}
+	}
+	policy.allowed = true
+	policy.failure = errors.New("boom")
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/effective?scope=admin", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("effective 500: %d", w.Code)
 	}
 }
 
 func TestEffectiveFullSelectionPreservesEmptyCollections(t *testing.T) {
+	t.Parallel()
 	value := EffectiveResult{Scope: "admin", Btn: []string{}, HTTP: []localization.HTTPPath{}, GRPC: []string{}}
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -144,6 +186,7 @@ func (s *narrowCatalogSource) Select(fields []string) localization.Catalog {
 }
 
 func TestCatalogLoadsOnlySelectedMetadata(t *testing.T) {
+	t.Parallel()
 	m, _ := newTestModule(t)
 	source := &narrowCatalogSource{source: m.catalogSource.(*localization.Module)}
 	m.catalogSource = source

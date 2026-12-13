@@ -122,6 +122,91 @@ func (m *Module) ConsumeStream(ctx context.Context) {
 	}
 }
 
+type decodedDelivery struct {
+	msg        redis.XMessage
+	event      auditctx.Event
+	deliveryID string
+}
+
+func (m *Module) persistBatch(ctx context.Context, items []decodedDelivery) (err error) {
+{{- if .Computed.enable_trace_final }}
+	ctx, endTrace := tracing.StartConsumer(ctx, "audit.persist_batch",
+		attribute.String("messaging.system", "redis_stream"),
+		attribute.String("messaging.destination.name", m.settings.Stream),
+		attribute.Int("messaging.batch.message_count", len(items)),
+	)
+	defer func() {
+		if ctx.Err() != nil {
+			endTrace(nil)
+			return
+		}
+		endTrace(err)
+	}()
+{{- end }}
+	txCtx, cancel := context.WithTimeout(ctx, m.settings.RecordTimeout)
+	defer cancel()
+	return m.store.Tx(txCtx, func(tx context.Context) error {
+		for _, item := range items {
+			if err := m.writeEvents(tx, item.event, item.deliveryID); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (m *Module) finishDelivery(ctx context.Context, consumer string, msg redis.XMessage) error {
+	writeErr := m.persistDelivery(ctx, msg.Values)
+	if ctx.Err() != nil {
+		return ctx.Err() // Leave the entry pending for another worker.
+	}
+	if writeErr != nil {
+		slog.ErrorContext(ctx, "audit stream delivery failed: "+writeErr.Error(), "operation", "write_audit_delivery",
+			"outcome", "failure", "stream", m.settings.Stream, "entry_id", msg.ID, "error", writeErr)
+	}
+	return m.stream.Finish(ctx, consumer, msg.ID, writeErr != nil)
+}
+
+func (m *Module) processMessages(ctx context.Context, consumer string, messages []redis.XMessage) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	if len(messages) == 1 {
+		return m.finishDelivery(ctx, consumer, messages[0])
+	}
+	valid := make([]decodedDelivery, 0, len(messages))
+	ids := make([]string, 0, len(messages))
+	for _, msg := range messages {
+		event, deliveryID, err := decodeDelivery(msg.Values)
+		if err != nil {
+			slog.ErrorContext(ctx, "audit stream delivery failed: "+err.Error(), "operation", "write_audit_delivery",
+				"outcome", "failure", "stream", m.settings.Stream, "entry_id", msg.ID, "error", err)
+			if finishErr := m.stream.Finish(ctx, consumer, msg.ID, true); finishErr != nil {
+				return finishErr
+			}
+			continue
+		}
+		valid = append(valid, decodedDelivery{msg: msg, event: event, deliveryID: deliveryID})
+		ids = append(ids, msg.ID)
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	if err := m.persistBatch(ctx, valid); err == nil {
+		return m.stream.FinishCommitted(ctx, consumer, ids)
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	// Fall back to per-entry retry and dead-lettering so one poison message cannot drop valid siblings.
+	for _, item := range valid {
+		if err := m.finishDelivery(ctx, consumer, item.msg); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (m *Module) readDeliveries(ctx context.Context, consumer string) error {
 	cursor := "0-0"
 	var nextClaim time.Time
@@ -143,18 +228,8 @@ func (m *Module) readDeliveries(ctx context.Context, consumer string) error {
 				return err
 			}
 		}
-		for _, msg := range messages {
-			writeErr := m.persistDelivery(ctx, msg.Values)
-			if ctx.Err() != nil {
-				return ctx.Err() // Leave the entry pending for another worker.
-			}
-			if writeErr != nil {
-				slog.ErrorContext(ctx, "audit stream delivery failed: "+writeErr.Error(), "operation", "write_audit_delivery",
-					"outcome", "failure", "stream", m.settings.Stream, "entry_id", msg.ID, "error", writeErr)
-			}
-			if err := m.stream.Finish(ctx, consumer, msg.ID, writeErr != nil); err != nil {
-				return err
-			}
+		if err := m.processMessages(ctx, consumer, messages); err != nil {
+			return err
 		}
 	}
 	return ctx.Err()

@@ -16,7 +16,8 @@ func WithMutationRecorder(ctx context.Context, prepare func(context.Context) con
 }
 
 func HasMutationRecorder(ctx context.Context) bool {
-	return ctx.Value(mutationRecorderKey{}) != nil
+	_, ok := ctx.Value(mutationRecorderKey{}).(mutationRecorder)
+	return ok
 }
 
 func (s *Store) MutationTx(ctx context.Context, change func(context.Context) error) error {
@@ -25,11 +26,15 @@ func (s *Store) MutationTx(ctx context.Context, change func(context.Context) err
 		return s.Tx(ctx, change)
 	}
 	return s.Tx(ctx, func(tx context.Context) error {
+		tx = context.WithValue(tx, mutationRecorderKey{}, nil)
 		if recorder.prepare != nil {
 			tx = recorder.prepare(tx)
 		}
 		if err := change(tx); err != nil {
 			return err
+		}
+		if recorder.record == nil {
+			return nil
 		}
 		return recorder.record(tx)
 	})

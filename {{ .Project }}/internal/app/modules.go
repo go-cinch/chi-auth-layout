@@ -11,6 +11,7 @@ import (
 	dictionarymodule "{{ .Computed.module_name_final }}/internal/modules/dictionary"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 	mailtemplatemodule "{{ .Computed.module_name_final }}/internal/modules/mailtemplate"
+	metadatamodule "{{ .Computed.module_name_final }}/internal/modules/metadata"
 	msgmodule "{{ .Computed.module_name_final }}/internal/modules/msg"
 	rolemodule "{{ .Computed.module_name_final }}/internal/modules/role"
 	usermodule "{{ .Computed.module_name_final }}/internal/modules/user"
@@ -19,12 +20,16 @@ import (
 
 func (a *Application) initializeDictionary(ctx context.Context, cfg *config.Config, dictionaryCache dictionarymodule.ValueCache) error {
 	localizer := localization.New(authmodule.AuthHTTPPaths(a.authPath))
-	dictionaryModule, err := dictionarymodule.New(a.db, dictionaryCache, cfg.Dictionary.CacheTTL, a.pagination, localizer)
+	metadataModule, err := metadatamodule.New(a.db, localizer)
+	if err != nil {
+		return fmt.Errorf("initialize metadata module: %w", err)
+	}
+	if err := metadataModule.LoadLocalization(ctx); err != nil {
+		return fmt.Errorf("initialize localization: %w", err)
+	}
+	dictionaryModule, err := dictionarymodule.New(a.db, dictionaryCache, cfg.Dictionary.CacheTTL, a.pagination)
 	if err != nil {
 		return fmt.Errorf("initialize dictionary module: %w", err)
-	}
-	if err := dictionaryModule.LoadLocalization(ctx); err != nil {
-		return fmt.Errorf("initialize localization: %w", err)
 	}
 	if _, err := dictionaryModule.TimezoneOptions(ctx); err != nil {
 		return fmt.Errorf("initialize timezone dictionary: %w", err)
@@ -32,6 +37,7 @@ func (a *Application) initializeDictionary(ctx context.Context, cfg *config.Conf
 	if _, err := dictionaryModule.UIPreferenceDefaults(ctx, dictionarymodule.UIPreferenceClient); err != nil {
 		return fmt.Errorf("initialize UI preference dictionary: %w", err)
 	}
+	a.metadataModule = metadataModule
 	a.dictionaryModule = dictionaryModule
 	a.localization = localizer
 	return nil
@@ -57,27 +63,41 @@ func (a *Application) wireBusinessModules() {
 		a.auditModule.UseRedisStream(a.rds)
 	}
 {{- end }}
-	if a.dictionaryModule != nil {
-		a.actionModule.SetNameLocalization(a.dictionaryModule)
-		a.actionModule.SetGroupStorage(a.dictionaryModule)
-		a.actionModule.SetDefinitionCatalog(a.dictionaryModule)
-		a.dictionaryModule.SetPermissionGroups(a.actionModule)
-		a.dictionaryModule.SetResourcePermissions(a.actionModule)
+	if a.metadataModule != nil {
+		a.authModule.SetCatalogRefresher(a.metadataModule)
+		a.actionModule.SetNameLocalization(a.metadataModule)
+		a.actionModule.SetGroupStorage(a.metadataModule)
+		a.actionModule.SetDefinitionCatalog(a.metadataModule)
+		a.metadataModule.SetPermissionGroups(a.actionModule)
+		a.metadataModule.SetResourcePermissions(a.actionModule)
 	}
 	a.roleModule = rolemodule.New(a.db, a.pagination, a.actionModule)
 	a.userModule = usermodule.New(a.db, a.pagination, a.credentials, a.passwordGuard, a.actionModule, a.roleModule)
 	a.groupModule = groupmodule.New(a.db, a.pagination, a.actionModule, a.userModule)
 	a.actionModule.SetPermissionAdministration(a.authModule)
-	if a.dictionaryModule != nil {
-		a.dictionaryModule.SetPermissionAdministration(a.authModule)
+	if a.metadataModule != nil {
+		a.metadataModule.SetPermissionAdministration(a.authModule)
 	}
 	a.userModule.SetPermissionAdministration(a.authModule)
 	a.roleModule.SetPermissionAdministration(a.authModule)
 	a.groupModule.SetPermissionAdministration(a.authModule)
 	a.msgModule = msgmodule.New(a.db, a.pagination)
 	a.mailTemplateModule = mailtemplatemodule.New(a.db, a.pagination)
+	a.mailTemplateModule.SetPublishGuard(a.authModule)
+	if a.localization != nil {
+		a.mailTemplateModule.SetLocales(a.localization)
+	}
 	if a.emailCodes != nil {
 		a.mailTemplateModule.SetTestSender(a.emailCodes)
 		a.emailCodes.SetEmailTemplates(a.mailTemplateModule)
+		if a.localization != nil {
+			a.emailCodes.SetLocales(a.localization)
+		}
+		if a.auditModule != nil {
+			a.emailCodes.SetAuditHistoryCleanup(a.auditModule.CleanupHistory)
+		}
+		if a.msgModule != nil {
+			a.emailCodes.SetMsgHistoryCleanup(a.msgModule.CleanupHistory)
+		}
 	}
 }

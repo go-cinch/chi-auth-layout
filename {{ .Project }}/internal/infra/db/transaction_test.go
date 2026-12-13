@@ -17,9 +17,21 @@ func TestTransactions(t *testing.T) {
 	if store.SQL(t.Context()) != store.DB {
 		t.Fatal("SQL() did not return the database")
 	}
+	if store.InTx(t.Context()) {
+		t.Fatal("InTx() was true outside transaction")
+	}
 	if err := store.Tx(t.Context(), func(ctx context.Context) error {
+		if !store.InTx(ctx) {
+			t.Fatal("InTx() was false inside transaction")
+		}
 		if _, ok := store.SQL(ctx).(pgx.Tx); !ok {
 			t.Fatal("SQL() did not return the transaction")
+		}
+		if err := store.Tx(ctx, func(context.Context) error {
+			t.Fatal("nested transaction callback must not run")
+			return nil
+		}); !errors.Is(err, ErrNestedTransaction) {
+			t.Fatalf("nested Tx error = %v, want %v", err, ErrNestedTransaction)
 		}
 		return nil
 	}); err != nil {

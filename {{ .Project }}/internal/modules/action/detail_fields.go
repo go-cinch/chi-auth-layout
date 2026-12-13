@@ -10,7 +10,7 @@ import (
 	"{{ .Computed.module_name_final }}/internal/common/report"
 )
 
-var detailFields = []string{"id", "created_at", "updated_at", "code", "name", "names", "group", "word", "scope", "config", "resource", "menu", "button"}
+var detailFields = []string{"id", "created_at", "updated_at", "code", "name", "names", "group", "word", "scope", "config", "manageable"}
 
 // GetSelected preserves the complete detail when fields is nil. Explicit
 // selections load only the requested columns and their server-owned dependencies.
@@ -33,9 +33,9 @@ func (m *Module) GetSelected(ctx context.Context, id int64, fields report.Fields
 	if err != nil {
 		return nil, fmt.Errorf("query action detail: %w", err)
 	}
-	needsMappings := fields.Has("config") || fields.Has("resource") || fields.Has("menu") || fields.Has("button")
+	needsConfig := fields.Has("config")
 	catalogFields := report.Fields{}
-	if needsMappings {
+	if needsConfig {
 		catalogFields = append(catalogFields, "resource_catalog")
 	}
 	if fields.Has("name") || fields.Has("names") {
@@ -49,14 +49,19 @@ func (m *Module) GetSelected(ctx context.Context, id int64, fields report.Fields
 	}
 	if len(catalogFields) > 0 {
 		catalog := m.catalogSource.Select(catalogFields)
-		if needsMappings {
-			value.deriveSelectedDisplay(catalog, fields, nil)
+		if needsConfig {
+			value.deriveDisplay(catalog)
 		}
 		if fields.Has("name") {
 			value.localizeName(catalog, i18n.Locale(ctx, ""))
 		}
 		if fields.Has("names") {
 			value.loadNames(catalog)
+		}
+	}
+	if fields.Has("manageable") {
+		if err := m.enrichManageable(ctx, []*Action{value}); err != nil {
+			return nil, err
 		}
 	}
 	return value, nil
@@ -71,14 +76,15 @@ func detailProjection(value *Action, fields report.Fields) report.Projection {
 	p.Add("group", "action_group", &value.Group)
 	p.Add("word", "word", &value.Word)
 	p.Add("scope", "scope", &value.Scope)
-	needsConfig := fields.Has("name") || fields.Has("config") || fields.Has("resource") || fields.Has("menu") || fields.Has("button")
+	needsConfig := fields.Has("name") || fields.Has("config")
 	if (needsConfig || fields.Has("names")) && !fields.Has("word") {
 		p.Require("word", &value.Word)
 	}
 	if needsConfig {
-		// Mapping displays are resolved from the captured catalog; the stored
-		// UI and endpoint projections are neither needed nor authoritative.
-		p.Require("config - 'ui' - 'endpoints'", &value.Config)
+		p.Require("config", &value.Config)
+	}
+	if !fields.Has("id") && fields.Has("manageable") {
+		p.Require("id", &value.ID)
 	}
 	return p
 }

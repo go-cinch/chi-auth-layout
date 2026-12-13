@@ -6,7 +6,6 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/jackc/pgx/v5/pgtype"
 	"{{ .Computed.module_name_final }}/internal/common/report"
 	"{{ .Computed.module_name_final }}/internal/modules/localization"
 )
@@ -14,16 +13,13 @@ import (
 // Config stores selected logical features and generated display projections.
 // FeatureKeys nil selects the registered set; an explicit empty array selects none.
 type Config struct {
-	PermissionScopes []string           `json:"permission_scopes,omitempty"`
-	PermissionScope  string             `json:"permission_scope,omitempty"`
-	Bindings         *[]ResourceBinding `json:"bindings,omitempty"`
-	ResourceKey      string             `json:"resource_key,omitempty"`
-	Operation        string             `json:"operation,omitempty"`
-	Builtin          string             `json:"builtin,omitempty"`
-	FeatureKeys      []string           `json:"feature_keys" nullable:"true"`
-	ResourceKeys     *[]string          `json:"resource_keys,omitempty"`
-	UI               []UIBinding        `json:"ui"`
-	Endpoints        []Endpoint         `json:"endpoints"`
+	PermissionScope string             `json:"permission_scope,omitempty"`
+	Bindings        *[]ResourceBinding `json:"bindings,omitempty"`
+	Builtin         string             `json:"builtin,omitempty"`
+	FeatureKeys     []string           `json:"feature_keys" nullable:"true"`
+	ResourceKeys    *[]string          `json:"resource_keys,omitempty"`
+	UI              []UIBinding        `json:"ui"`
+	Endpoints       []Endpoint         `json:"endpoints"`
 }
 
 type ResourceBinding struct {
@@ -35,9 +31,6 @@ type ResourceBinding struct {
 func configBindings(config Config) ([]ResourceBinding, bool) {
 	if config.Bindings != nil {
 		return *config.Bindings, true
-	}
-	if config.ResourceKey != "" || config.Operation != "" {
-		return []ResourceBinding{ {ResourceKey: config.ResourceKey, Operation: config.Operation, FeatureKeys: config.FeatureKeys}}, true
 	}
 	return nil, false
 }
@@ -71,18 +64,35 @@ func (c *Config) Scan(source any) error {
 	return json.Unmarshal(encoded, c)
 }
 
-func (c Config) TextValue() (pgtype.Text, error) {
-	encoded, err := json.Marshal(c)
-	return pgtype.Text{String: string(encoded), Valid: err == nil}, err
+type storedConfig struct {
+	PermissionScope string             `json:"permission_scope,omitempty"`
+	Bindings        *[]ResourceBinding `json:"bindings,omitempty"`
+	Builtin         string             `json:"builtin,omitempty"`
+	ResourceKeys    *[]string          `json:"resource_keys,omitempty"`
+	FeatureKeys     *[]string          `json:"feature_keys,omitempty"`
+}
+
+func marshalStoredConfig(c Config) ([]byte, error) {
+	stored := storedConfig{
+		PermissionScope: c.PermissionScope,
+		Bindings:        c.Bindings,
+		Builtin:         c.Builtin,
+		ResourceKeys:    c.ResourceKeys,
+	}
+	if c.Builtin == "default" && c.FeatureKeys != nil {
+		features := c.FeatureKeys
+		stored.FeatureKeys = &features
+	}
+	return json.Marshal(stored)
 }
 
 var segmentPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]*$`)
 
-func ValidScope(scope string) bool { return len(scope) <= 128 && segmentPattern.MatchString(scope) }
+func ValidScope(scope string) bool { return len(scope) <= 32 && segmentPattern.MatchString(scope) }
 
 func ValidWord(word string) bool {
 	parts := strings.Split(word, ":")
-	if len(parts) < 4 || len(word) > 128 {
+	if len(parts) < 4 || len(word) > 128 || len(parts[0]) > 32 {
 		return false
 	}
 	for _, part := range parts {
@@ -104,9 +114,6 @@ func GroupForWord(word string) string {
 func GroupForConfig(word string, config Config) string {
 	if config.Bindings != nil && len(*config.Bindings) > 0 {
 		return (*config.Bindings)[0].ResourceKey
-	}
-	if config.ResourceKey != "" {
-		return config.ResourceKey
 	}
 	if config.Builtin != "" {
 		return GroupForWord(word)
@@ -137,14 +144,14 @@ func validUIKey(key, scope, kind string) bool {
 }
 
 func (c *Config) Validate(word string) error {
-	if !ValidWord(word) || c.UI == nil || c.Endpoints == nil {
+	if !ValidWord(word) {
 		return ErrInvalid
 	}
 	parts := strings.Split(word, ":")
 	scope := parts[0]
 	bindings, explicit := configBindings(*c)
 	special := c.Builtin != ""
-	if special == explicit || (c.Bindings != nil && (c.ResourceKey != "" || c.Operation != "")) {
+	if special == explicit {
 		return ErrInvalid
 	}
 	resources := map[string]bool{}
@@ -158,7 +165,7 @@ func (c *Config) Validate(word string) error {
 	if c.ResourceKeys != nil && c.Builtin != "default" {
 		return ErrInvalid
 	}
-	if c.Builtin != "" && c.Builtin != "all" && c.Builtin != "default" {
+	if c.Builtin != "" && c.Builtin != "default" {
 		return ErrInvalid
 	}
 	if c.Builtin != "" && parts[1] != c.Builtin {
@@ -237,7 +244,7 @@ func ResolveConfig(catalog localization.Catalog, word string, config Config, sel
 	var err error
 	var normalized []ResourceBinding
 	if explicit {
-		if config.Builtin != "" || (config.Bindings != nil && (config.ResourceKey != "" || config.Operation != "")) {
+		if config.Builtin != "" {
 			return Config{}, ErrInvalid
 		}
 		normalized = []ResourceBinding{}
@@ -255,7 +262,6 @@ func ResolveConfig(catalog localization.Catalog, word string, config Config, sel
 			if resolved.PermissionScope == "*" {
 				grant.PermissionScope = "*"
 			}
-			grant.PermissionScopes = append(grant.PermissionScopes, resolved.PermissionScopes...)
 			grant.UI = append(grant.UI, resolved.UI...)
 			grant.Endpoints = append(grant.Endpoints, resolved.Endpoints...)
 			normalized = append(normalized, binding)
@@ -273,7 +279,7 @@ func ResolveConfig(catalog localization.Catalog, word string, config Config, sel
 	if err != nil {
 		return Config{}, ErrInvalid
 	}
-	result := Config{PermissionScopes: grant.PermissionScopes, PermissionScope: grant.PermissionScope, Builtin: config.Builtin, FeatureKeys: config.FeatureKeys, ResourceKeys: config.ResourceKeys, UI: grant.UI, Endpoints: grant.Endpoints}
+	result := Config{PermissionScope: grant.PermissionScope, Builtin: config.Builtin, FeatureKeys: config.FeatureKeys, ResourceKeys: config.ResourceKeys, UI: grant.UI, Endpoints: grant.Endpoints}
 	if explicit {
 		result.Bindings = &normalized
 		result.FeatureKeys = nil
@@ -311,19 +317,17 @@ func ResolveConfig(catalog localization.Catalog, word string, config Config, sel
 	return result, nil
 }
 
-// Stored built-in all remains a marker; its expansion is read-only.
+// resolveStoredConfig validates against the current catalog and strips read-only
+// UI and endpoint projections before persistence.
 func resolveStoredConfig(catalog localization.Catalog, word string, config *Config) error {
-	if config.Builtin == "all" {
-		config.UI, config.Endpoints = []UIBinding{}, []Endpoint{}
-		return config.Validate(word)
-	}
 	resolved, err := ResolveConfig(catalog, word, *config)
 	if err != nil {
 		return err
 	}
-	*config = resolved
-	if config.PermissionScope == "*" {
-		config.UI, config.Endpoints = []UIBinding{}, []Endpoint{}
+	if err := resolved.Validate(word); err != nil {
+		return err
 	}
-	return config.Validate(word)
+	resolved.UI, resolved.Endpoints = nil, nil
+	*config = resolved
+	return nil
 }

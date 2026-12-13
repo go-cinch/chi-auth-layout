@@ -59,6 +59,8 @@ func (m *Module) publicChallenge(w http.ResponseWriter, r *http.Request) {
 		challenge, err = m.credentials.Challenge(r.Context())
 	case challengePurposeRegister:
 		challenge, err = m.credentials.RegistrationChallenge(r.Context())
+	case challengePurposeEmailRecovery:
+		challenge, err = m.credentials.EmailRecoveryChallenge(r.Context())
 	default:
 		server.WriteError(w, r, http.StatusBadRequest, apperror.PublicPurpose)
 		return

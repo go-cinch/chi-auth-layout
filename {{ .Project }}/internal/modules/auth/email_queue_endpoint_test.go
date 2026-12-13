@@ -9,6 +9,7 @@ import (
 )
 
 func TestSentEmailQueueEndpoint(t *testing.T) {
+	t.Parallel()
 	const token = "test-email-queue-token-1234567890"
 	const path = "/pub/testing/email-queue"
 	m, _, _ := newAuthTestModule(t)
@@ -56,5 +57,39 @@ func TestSentEmailQueueEndpoint(t *testing.T) {
 	response := emailHTTPHeader(t, m, t.Context(), http.MethodGet, path+"?verification_id=one&verification_id=two", nil, "Authorization", "Bearer "+token)
 	if response.Code != http.StatusBadRequest {
 		t.Fatalf("duplicate filter returned %d", response.Code)
+	}
+}
+
+func TestDeliveryActionURL(t *testing.T) {
+	t.Parallel()
+	m, _, _ := newAuthTestModule(t)
+	attachTestEmail(t, m)
+	m.emailCodes.config.UnlinkURL = "http://127.0.0.1:5666/auth/unbind-email"
+	m.emailCodes.config.RecoveryURL = "http://127.0.0.1:5666/auth/recover-email"
+
+	unlinkURL := m.emailCodes.deliveryActionURL("ticket-unlink", emailAttempt{purpose: "unlink"})
+	if !strings.HasPrefix(unlinkURL, m.emailCodes.config.UnlinkURL+"#token=ticket-unlink.") {
+		t.Fatalf("unexpected unlink action url: %q", unlinkURL)
+	}
+
+	rawToken, err := randomSessionValue()
+	if err != nil {
+		t.Fatalf("randomSessionValue: %v", err)
+	}
+	sealed, err := m.emailCodes.sealRecoveryPayload("ticket-rec", emailRecoveryDeliveryPayload{
+		Version: 1,
+		Token:   rawToken,
+	})
+	if err != nil {
+		t.Fatalf("sealRecoveryPayload: %v", err)
+	}
+	for _, purpose := range []string{"email_change_recovery", "email_unlink_recovery"} {
+		got := m.emailCodes.deliveryActionURL("ticket-rec", emailAttempt{purpose: purpose, detail: sealed})
+		if want := m.emailCodes.config.RecoveryURL + "#token=" + rawToken; got != want {
+			t.Fatalf("%s action url = %q, want %q", purpose, got, want)
+		}
+	}
+	if got := m.emailCodes.deliveryActionURL("ticket-login", emailAttempt{purpose: "login"}); got != "" {
+		t.Fatalf("expected empty action url for login, got %q", got)
 	}
 }

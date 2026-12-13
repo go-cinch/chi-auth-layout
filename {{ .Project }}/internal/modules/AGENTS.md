@@ -10,7 +10,7 @@ Follow the [root guidelines](../../AGENTS.md) for project-wide rules. This file 
 
 ## Business Entry Point and Dependencies
 
-- Each capability has one concrete `Module` owning its dependencies and business methods, beyond HTTP routing. This type is distinct from the interface alias in `internal/modules`.
+- Each capability has one concrete `Module` owning its dependencies and business methods, beyond HTTP routing.
 - Keep CRUD, caching, cross-module reuse, and testable business logic on `Module`; do not add a `Service + Module` or `Repository` layer for those purposes. Split large implementations into behavior-named files within the package.
 - Helper types may encapsulate distinct behavior, such as sessions or captcha generation, without duplicating the business entry point.
 - Every module provides a package-level `New` constructor and accepts required dependencies explicitly; handler-maker functions also accept their dependencies.
@@ -43,10 +43,11 @@ Keep comparable behavior in consistently named files across sibling modules. The
 | `list_fields.go` | List field allowlists, SQL projections, selected-field serialization, and association enrichment. Existing lightweight association summaries and `LookupSummaries` in action and role remain here. |
 | `detail_fields.go` | Selected-field detail reads and their dependency loading; reuse list projections where their semantics match. |
 | `summary.go` | Management statistics and aggregates, distinct from lightweight association summaries. |
+| `enum.go` | Bidirectional mapping between PostgreSQL `SMALLINT` codes and canonical API/domain strings, plus code validation helpers. |
 
 - Preserve these names when reorganizing one module. Do not replace `list_fields.go` and `detail_fields.go` with a module-specific `fields.go`, or introduce a different list/lookup layout solely for local tidiness. Evaluate a new shared convention across affected sibling modules first; behavior-specific growth remains appropriate under the rules below.
 - Keep related business operations together in an existing behavior-named file, such as group queries and reconciliation in `groups.go`. Small cohesive files need not be merged just to reduce file count.
-- Keep matching cross-module names when they describe the same collaboration, such as `default_permissions.go` in action/auth and `resource_migration.go` in action/dictionary.
+- Keep matching cross-module names when they describe the same collaboration, such as `default_permissions.go` in action/auth and `resource_migration.go` in action/metadata.
 - Move the corresponding tests with relocated behavior, keeping implementation and test filenames aligned with the root testing guidelines.
 
 ### Growth and File Size
@@ -57,10 +58,13 @@ Keep comparable behavior in consistently named files across sibling modules. The
 
 ## Module Contracts
 
-- Keep module interfaces in `internal/modules/module.go`. `Module` is an alias of `HTTPModule`, not a separate contract.
+- Keep module interfaces in `internal/modules/module.go`.
 - HTTP capabilities implement `modules.HTTPModule` with `Name() string` and `HTTP() http.Handler`.
 - HTTP modules return their application mount path from `Name()`; match it to the singular module name. The auth module declares `ConfigurableHTTPModule`: its `auth.path` scalar may be empty for a root mount or an explicit prefix such as `/auth`.
-- HTTP infrastructure integrates modules through `HTTPModule` and the optional `IdempotentHTTPModule`, `PublicHTTPModule`, `HTTPPermissionAuthorizer`, `HTTPAuthenticationPolicy`, `HTTPSensitiveTargetPolicy`, `AnonymousHTTPModule`, `HTTPAuditRecorder`, and `ConfigurableHTTPModule` contracts in the same package.
+- HTTP infrastructure integrates modules through `HTTPModule` and the optional `IdempotentHTTPModule`, `TransactionalPOSTModule`, `PublicHTTPModule`, `HTTPPermissionAuthorizer`, `HTTPPermissionRouteCatalog`, `HTTPAuthenticationPolicy`, `HTTPSensitiveTargetPolicy`, `AnonymousHTTPModule`, `HTTPAuditRecorder`, `HTTPLocalizer`, and `ConfigurableHTTPModule` contracts in the same package.
+{{ if .Computed.enable_grpc_final -}}
+- gRPC infrastructure integrates modules through `GRPCModule` and the optional `GRPCPermissionAuthorizer` and `GRPCSecurityPolicy` contracts in the same package.
+{{ end -}}
 
 ## HTTP
 
@@ -89,9 +93,16 @@ Keep these three path layers distinct:
 - In this Auth service, register all unauthenticated business endpoints on the Auth module under `/pub/...`, including the public localization projection at `/pub/i18n`. Keep resource CRUD such as `/dictionary` protected; do not add resource-local public paths such as `/dictionary/pub/...`. Other services likewise collect public business endpoints under their service-level `/pub` prefix; other endpoints require authentication by default. Permission-check exemptions alone do not qualify for `/pub`. Deployed gateway paths such as `POST /auth/pub/login` and `POST /order/pub/create` include mount prefixes, not module-local registrations.
 - Only the gateway permission endpoint may allow anonymous checks when gateway-overwritten target headers identify a public `/pub` path or HEAD/OPTIONS method; ordinary protected routes remain authenticated. After authenticated authorization, return the `X-Code` response header, not a username.
 
+### Step-Up Verification, Login MFA, and Onboarding
+
+- Sensitive verification stays on the original business endpoint; no separate verification endpoint grants access. When required verification is missing, return HTTP 403 with `AUTH_STEP_UP_REQUIRED`, `X-Verification-Required: true`, and standard error JSON before consuming idempotency keys or mutating state; do not add MFA flags, tickets, or verification results to business JSON schemas. Retry the original endpoint with `X-TOTP-Code`, or with `X-Step-Up-Challenge` and `X-Step-Up-Credential` from a one-use bound-email challenge (recovery codes never authorize sensitive operations); a valid retry preserves the original response.
+- Login MFA continues on `POST /pub/login`. After password verification, return `AUTH_LOGIN_MFA_REQUIRED` with the short-lived, one-use continuation in `X-MFA-Ticket` and its Unix-millisecond deadline in `X-MFA-Expires-At`; the retry sends that ticket and `X-TOTP-Code` to the same endpoint. Never issue a usable session before required login MFA succeeds, and keep tickets/codes out of URLs, persistence, logs, and audit payloads.
+- Authenticator recovery uses that password-verified ticket with `X-Recovery-Code` and `{}` on `POST /pub/login` (reject a missing ticket or both code headers). Atomically invalidate the old factor, all recovery codes, and prior sessions, then issue only an enrollment-restricted session; recovery neither completes a login nor grants sensitive-operation access. Cross-origin gateways must allow the recovery request header.
+- Report mandatory password reset and TOTP enrollment through authenticated `GET /status?purpose=onboarding&f=requirements`; do not emit dedicated reset/enrollment response headers. Session consumers query this status before entering business routes, and frontends route by error code while keeping invalid codes inline.
+
 ### Idempotency
 
-- Modules that use `x-idempotent` for POST create operations must implement `modules.IdempotentHTTPModule`. Clients reuse one key for retries of the same logical creation. The router atomically claims non-empty keys before the handler; repeated keys return HTTP 409. A transactional POST such as message publication declares its path through TransactionalPOSTModule, so the router validates the key and the handler records or replays the committed result within the business transaction.
+- Modules that use `x-idempotent` for POST create operations must implement `modules.IdempotentHTTPModule`. Clients reuse one key for retries of the same logical creation. The router atomically claims non-empty keys before the handler; repeated keys return HTTP 409. A transactional POST such as message publication declares its path through `modules.TransactionalPOSTModule`, so the router validates the key and the handler records or replays the committed result within the business transaction.
 
 ### Input, Responses, and Errors
 
@@ -100,10 +111,6 @@ Keep these three path layers distinct:
 - Map `ErrNotFound` (including mapped `pgx.ErrNoRows`) to HTTP 404 with `server.WriteError(w, r, http.StatusNotFound, err)`. Unmatched routes also return HTTP 404.
 - Apply error mapping at the HTTP boundary. Return HTTP 400 for malformed input or invalid business fields, and HTTP 500 for unexpected database/server failures. Do not turn SQL/connection failures into missing-record errors or globally rewrite error status codes.
 - Generated OpenAPI response statuses and body schemas must match the actual HTTP behavior.
-- Sensitive verification is part of the original business endpoint. When verification is required but missing, return HTTP 403 with `X-Verification-Required: true` and the standard error JSON; do not add MFA flags, tickets, or verification results to business JSON schemas. Retry the original endpoint with `X-TOTP-Code` for an authenticator code. For a bound-email code, use a one-use authenticated sensitive challenge and send `X-Step-Up-Challenge` and `X-Step-Up-Credential`; recovery codes never authorize sensitive operations. Reject before idempotency consumption or business mutations; a valid retry preserves the original business response.
-- Password login continues on `POST /pub/login`. After password verification, return the short-lived, one-use continuation in `X-MFA-Ticket` and its Unix-millisecond deadline in `X-MFA-Expires-At`; the retry sends that ticket and `X-TOTP-Code` to the same endpoint. Never issue a usable session before required login MFA succeeds. Keep tickets/codes out of URLs, persistence, logs and audit payloads.
-- Authenticator recovery uses that password-verified ticket with `X-Recovery-Code` and `{}` on `POST /pub/login`; reject a missing ticket or both code headers. Atomically invalidate the old factor, all recovery codes and prior sessions, then issue only an enrollment-restricted session. Recovery neither completes a login nor creates a sensitive-operation grant; the existing setup/confirmation flow binds the replacement factor. Cross-origin gateways must allow the recovery request header.
-- Report mandatory password reset and TOTP enrollment through authenticated `GET /status?purpose=onboarding&f=requirements`; do not emit dedicated reset/enrollment response headers. Session consumers query this status before entering business routes. Sensitive-operation rejections retain `AUTH_STEP_UP_REQUIRED` and `X-Verification-Required: true` even when clients skip preflight. Login MFA uses `AUTH_LOGIN_MFA_REQUIRED` and its ticket/expiry headers. Frontends route by error code and keep invalid codes inline. Verification for a business operation remains on the original endpoint; no separate verification endpoint grants access.
 
 ### Partial Updates
 
@@ -142,9 +149,9 @@ HTTP bulk deletion uses comma-separated IDs.
 ### Pagination
 
 - Use `p` (page number) and `s` (page size) in HTTP{{ if .Computed.enable_grpc_final }} and Proto{{ end }} requests/responses.
-- Configure `maxP` and `maxS` in `conf/pagination.yml`; both default to 10000. They are independent limits with no additional cap on `p * s` or the offset. Environment overrides are `SERVICE_PAGINATION_MAXP` and `SERVICE_PAGINATION_MAXS`.
+- Configure `maxP` and `maxS` in `conf/pagination.yml`; `maxP` defaults to 10000 and `maxS` defaults to 200. They are independent limits with no additional cap on `p * s` or the offset. Environment overrides are `SERVICE_PAGINATION_MAXP` and `SERVICE_PAGINATION_MAXS`.
 - Inject `pagination.Limits` from `conf/pagination.yml` into business modules and use the same limits in generated documentation. HTTP validates parameter presence and format; business methods apply page-number and page-size limits.
-- Inspect `query["p"]` and `query["s"]` directly to distinguish omission from an explicitly supplied value. Each supplied parameter must have exactly one value that parses with `strconv.ParseInt(value, 10, 32)`. Reject duplicates, empty strings, non-integers, and integer overflow with HTTP 400. Use the same parsed `query` for other query fields.
+- Inspect `query["p"]` and `query["s"]` directly to distinguish omission from an explicitly supplied value. Each supplied parameter must have exactly one value that parses with `strconv.ParseInt(value, 10, 32)`. Reject duplicates, empty strings, non-integers, and integer overflow with HTTP 400.
 - Use Go pointers{{ if .Computed.enable_grpc_final }} and Proto `optional` fields{{ end }} to preserve presence. Omitted `p`/`s` select page 1 and size `min(1, maxS)`. Explicit zero, negative, or configured out-of-range `int32` values return an empty list without querying the database; these are range results, not format errors.
 - Order paginated results consistently. Paginated HTTP responses expose the total count as `t`. Pages beyond the data return an empty list with the matching total count; configured out-of-range requests return `t: 0`. Consider [cursor pagination](https://google.aip.dev/158) when deep offsets become expensive.
 
@@ -170,10 +177,11 @@ HTTP bulk deletion uses comma-separated IDs.
 {{ if .Computed.enable_grpc_final -}}
 ## gRPC
 
-- Put adapters in each capability's `grpc.go`. Implement `modules.GRPCModule` with `GRPC(grpc.ServiceRegistrar)`; keep registration and the interface assertion beside the adapter, and embed the generated unimplemented server.
+- gRPC interfaces are strictly for internal service-to-service communication and must never be exposed to external or public networks. Keep public-facing APIs on HTTP.
+- Put adapters in each capability's `grpc.go`. Implement `modules.GRPCModule` with `GRPC(grpc.ServiceRegistrar)`; keep registration and the interface assertion beside the adapter, and embed the generated unimplemented server. Enforce RBAC and mandatory account security guards on internal RPCs through `modules.GRPCPermissionAuthorizer` and `modules.GRPCSecurityPolicy` when provided.
 - HTTP and gRPC share the business module instance and call its business methods. Either transport can be removed independently; gRPC-only modules require neither `http.go`, `Name()`, nor `HTTP()`.
 - RPC methods use the resource-qualified [method names](#method-naming). Requests use `<Method>Request`; list responses use `<Method>Response`. Get/Create/Update return the resource; Delete returns `google.protobuf.Empty`.
-- Follow the [root protocol and infrastructure rules](../../AGENTS.md#protocols-and-rpc-infrastructure) for Proto files, compatibility, server lifecycle, and client connections.
+- Follow the [root protocol and infrastructure rules](../../AGENTS.md#protocols-and-rpc-infrastructure) for internal network isolation, Proto files, compatibility, server lifecycle, and client connections.
 
 Map business errors at the gRPC boundary:
 

@@ -79,7 +79,7 @@ func (m *Module) handle(w http.ResponseWriter, r *http.Request) {
 	status = 422
 	switch q.Get("view") {
 	case "empty":
-		server.WriteNoContent(w)
+		server.WriteOK(w)
 		return
 	case "security":
 		server.WriteHTTPSecurityError(w, r, nil)
@@ -143,8 +143,8 @@ func (m *Module) handle(w http.ResponseWriter, r *http.Request) {
 		t.Fatalf("DecodeJSON(new(any)) should not produce a static request schema, got %v", obs.reqBodySchema)
 	}
 
-	if _, ok := obs.responses[http.StatusNoContent]; !ok {
-		t.Fatal("missing 204 response from WriteNoContent")
+	if _, ok := obs.responses[http.StatusOK]; !ok {
+		t.Fatal("missing 200 response from WriteOK")
 	}
 	if r422 := obs.responses[http.StatusUnprocessableEntity]; r422 == nil || !r422.isError {
 		t.Fatalf("expected 422 ErrorBody to be marked as error response, got %+v", r422)

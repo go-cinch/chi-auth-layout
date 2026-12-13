@@ -7,17 +7,26 @@ import (
 	"testing"
 
 	"{{ .Computed.module_name_final }}/internal/common/authn"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
 
 func TestAccountRecoveryReplacesSensitiveProofWithEnrollmentSession(t *testing.T) {
-	m, mock, _, old, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, _, old, _ := newVerificationTest(t)
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, 0)
+	setUserRecoveryCodes(t, store, 3, "recovery-code")
+	dbtest.Exec(t, store, `UPDATE t_user_security SET login_count=4 WHERE user_id=3`)
+
 	old.Methods = authn.Methods{Primary: authn.EmailCode, SecondFactor: authn.TOTP}
 	ctx := authenticatedIdentityContext(t, m.authenticator, m.sessions, old)
 	const endpoint = "/totp/recovery/confirm"
-	expectRecoveryMutation(mock, 4)
 	response := emailHTTPHeader(t, m, ctx, http.MethodPost, endpoint, accountResetProof{}, authn.RecoveryCodeHeader, "recovery-code")
 	if response.Code != http.StatusOK || response.Header().Get("X-MFA-Enrollment-Required") != "" {
-		t.Fatalf("account recovery did not require enrollment: HTTP %d", response.Code)
+		t.Fatalf("account recovery did not require enrollment: HTTP %d body=%s", response.Code, response.Body.String())
 	}
 	var result LoginResult
 	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
@@ -32,12 +41,10 @@ func TestAccountRecoveryReplacesSensitiveProofWithEnrollmentSession(t *testing.T
 	if err != nil || session.Methods != want {
 		t.Fatalf("recovery refresh record retained a lost factor: %+v, %v", session.Methods, err)
 	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestAccountRecoveryRequiresLiveCallerSession(t *testing.T) {
+	t.Parallel()
 	m, _, ctx, identity, _ := newVerificationTest(t)
 	if err := m.sessions.Revoke(ctx, identity.SessionID); err != nil {
 		t.Fatal(err)
@@ -51,6 +58,8 @@ func TestAccountRecoveryRequiresLiveCallerSession(t *testing.T) {
 }
 
 func TestAccountRecoveryRejectsInvalidProofsBeforeAttempts(t *testing.T) {
+	t.Parallel()
+	m, _, ctx, identity, state := newVerificationTest(t)
 	for _, test := range []struct {
 		name  string
 		proof accountResetProof
@@ -64,7 +73,6 @@ func TestAccountRecoveryRejectsInvalidProofsBeforeAttempts(t *testing.T) {
 		{name: "incomplete email proof", proof: accountResetProof{BrowserUUID: emailTestUUID, VerificationCode: "123456"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			m, mock, ctx, identity, state := newVerificationTest(t)
 			response := emailHTTPHeader(t, m, ctx, http.MethodPost, "/totp/recovery/confirm", test.proof, authn.RecoveryCodeHeader, test.codes...)
 			if response.Code != http.StatusBadRequest {
 				t.Fatalf("invalid proof returned HTTP %d", response.Code)
@@ -75,20 +83,15 @@ func TestAccountRecoveryRejectsInvalidProofsBeforeAttempts(t *testing.T) {
 			if err := m.sessions.ValidateIdentity(ctx, identity); err != nil {
 				t.Fatalf("invalid proof changed the caller session: %v", err)
 			}
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
 		})
 	}
 }
 
 func TestAccountRecoveryEmailUnavailable(t *testing.T) {
-	m, mock, ctx, _, _ := newVerificationTest(t)
+	t.Parallel()
+	m, _, ctx, _, _ := newVerificationTest(t)
 	response := emailHTTP(t, m, ctx, http.MethodPost, "/totp/recovery/email-code", SensitiveEmailRequest{BrowserUUID: emailTestUUID})
 	if response.Code != http.StatusServiceUnavailable {
 		t.Fatalf("disabled email returned HTTP %d", response.Code)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
 	}
 }

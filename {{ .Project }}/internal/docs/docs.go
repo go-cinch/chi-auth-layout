@@ -21,14 +21,14 @@ type Module struct {
 	spec    []byte
 }
 
-var _ modules.Module = (*Module)(nil)
+var _ modules.HTTPModule = (*Module)(nil)
 
-func New(servers []config.HTTPDocsServersItemConfig, limits ...pagination.Limits) (*Module, error) {
+func New(servers []config.HTTPDocsServersItemConfig, limits pagination.Limits) (*Module, error) {
 	embedded, err := files.ReadFile("openapi.yaml")
 	if err != nil {
 		return nil, err
 	}
-	spec, err := renderOpenAPI(embedded, servers, limits...)
+	spec, err := renderOpenAPI(embedded, servers, limits)
 	if err != nil {
 		return nil, err
 	}

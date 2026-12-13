@@ -36,13 +36,12 @@ func (c *failingDictionaryInvalidation) Invalidate(ctx context.Context) error {
 // Run with CHI_AUTH_TEST_DSN and CHI_AUTH_TEST_REDIS_DSN. PostgreSQL uses an
 // isolated schema; Redis uses a unique namespace and removes only its test keys.
 func TestDictionaryCommittedWritesAndCacheTTL(t *testing.T) {
+	t.Parallel()
 	dsn := os.Getenv("CHI_AUTH_TEST_REDIS_DSN")
 	if dsn == "" {
 		t.Skip("set CHI_AUTH_TEST_REDIS_DSN to run dictionary cache integration")
 	}
 	store := permissionDatabase(t)
-	localizer := testLocalization(t, store)
-	_ = localizer
 	ctx := t.Context()
 	prefix := fmt.Sprintf("test:dictionary-%d:", time.Now().UnixNano())
 	backend, cleanup, err := rds.NewRedisNamespaceCache(dsn, prefix, "dictionary:cache")
@@ -62,7 +61,7 @@ func TestDictionaryCommittedWritesAndCacheTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := dictionary.New(store, cache, dictionary.CacheTTL, limits, localizer)
+	m, err := dictionary.New(store, cache, testDictionaryCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +98,7 @@ value, err := m.Create(ctx, dictionary.CreateDictionaryInput{Key: "CACHE_TEST", 
 	if ttl := client.TTL(ctx, prefix+"version").Val(); ttl != -1 {
 		t.Fatalf("version TTL: %s", ttl)
 	}
-	if ttl := client.TTL(ctx, keys[1]).Val(); ttl <= 0 || ttl > dictionary.CacheTTL {
+	if ttl := client.TTL(ctx, keys[1]).Val(); ttl <= 0 || ttl > testDictionaryCacheTTL {
 		t.Fatalf("record TTL: %s", ttl)
 	}
 	cache.fail = true

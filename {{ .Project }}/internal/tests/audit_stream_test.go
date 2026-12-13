@@ -19,6 +19,7 @@ import (
 )
 
 func TestAuditStreamDelivery(t *testing.T) {
+	t.Parallel()
 	store := migrationDatabase(t)
 	client := sessionRedisClient(t)
 	ctx := t.Context()
@@ -37,7 +38,8 @@ func TestAuditStreamDelivery(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	handler := server.Audit(module, redact.New(), settings)(record)
-	for _, path := range []string{"/pub/login", "/role"} {
+	sendRequest := func(path string) {
+		t.Helper()
 		req := httptest.NewRequest("POST", path, nil)
 		req.Header.Set("Authorization", "Bearer test-private-value")
 		response := httptest.NewRecorder()
@@ -46,6 +48,7 @@ func TestAuditStreamDelivery(t *testing.T) {
 			t.Fatal(response.Code)
 		}
 	}
+	sendRequest("/pub/login")
 	var count int
 	rows := func() int {
 		t.Helper()
@@ -74,6 +77,7 @@ func TestAuditStreamDelivery(t *testing.T) {
 		[]string{settings.Stream}, "audit-writers", "old-worker", first.ID).Err(); err != nil {
 		t.Fatal(err)
 	}
+	sendRequest("/role")
 	if err := queue.Add(ctx, first.Values); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +86,7 @@ func TestAuditStreamDelivery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad := auditctx.Event{Kind: "login", Status: 200, Operation: "login", AdditionalUserOperation: "test_poison"}
+	bad := auditctx.Event{Kind: "login", Module: "auth", Path: "/pub/login", Status: 200, Operation: "login", AdditionalUserOperation: "test_poison"}
 	if err := module.RecordHTTP(ctx, bad); err != nil {
 		t.Fatal(err)
 	}

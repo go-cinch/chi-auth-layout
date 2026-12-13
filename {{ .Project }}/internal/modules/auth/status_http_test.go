@@ -4,11 +4,10 @@ import (
 	"encoding/json"
 	"net/url"
 	"testing"
-
-	"github.com/pashagolub/pgxmock/v5"
 )
 
 func TestStatusQueryContract(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		public bool
 		query  string
@@ -51,7 +50,8 @@ func TestStatusQueryContract(t *testing.T) {
 }
 
 func TestStatusHTTPBoundaries(t *testing.T) {
-	m, manager, mock := newAuthTestModule(t)
+	t.Parallel()
+	m, manager, _ := newAuthTestModule(t)
 	for _, path := range []string{"/pub/status?broken=%zz", "/status?broken=%zz", "/status?purpose=login&f=requirements&username=owner", "/pub/status?purpose=sensitive&f=methods"} {
 		if response := emailHTTP(t, m, t.Context(), "GET", path, nil); response.Code != 400 {
 			t.Fatal(path, response.Code)
@@ -60,8 +60,7 @@ func TestStatusHTTPBoundaries(t *testing.T) {
 	if response := emailHTTP(t, m, t.Context(), "GET", "/status?purpose=sensitive&f=methods", nil); response.Code != 401 {
 		t.Fatal(response.Code)
 	}
-	mock.ExpectQuery("SELECT wrong FROM t_user").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"wrong"}).AddRow(0))
-	response := emailHTTP(t, m, t.Context(), "GET", "/pub/status?purpose=login&f=requirements&username=owner", nil)
+	response := emailHTTP(t, m, t.Context(), "GET", "/pub/status?purpose=login&f=requirements&username=readonly", nil)
 	if response.Code != 200 || response.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal(response.Code, response.Body.String())
 	}
@@ -77,13 +76,19 @@ func TestStatusHTTPBoundaries(t *testing.T) {
 	response = emailHTTP(t, m, ctx, "GET", "/pub/opt", nil)
 	var options map[string]any
 	_ = json.Unmarshal(response.Body.Bytes(), &options)
-	if response.Code != 200 || len(options) != 5 || options["registration_enabled"] != false || options["totp_enabled"] != false || options["email_enabled"] != false {
+	if response.Code != 200 || len(options) != 6 || options["registration_enabled"] != false || options["totp_enabled"] != false || options["email_enabled"] != false || options["msg_broadcast_expiry_days"] != float64(90) {
 		t.Fatal(options)
 	}
 }
 
 func TestLoginRecoveryStatusRequiresTicketHeader(t *testing.T) {
-	m, mock, ctx, identity, _ := newVerificationTest(t)
+	t.Parallel()
+	m, store, ctx, identity, _ := newVerificationTest(t)
+	secret, err := newTOTPSecret()
+	if err != nil {
+		t.Fatal(err)
+	}
+	setUserTOTP(t, store, m, 3, secret, true, -1)
 	const path = "/pub/status?purpose=login_totp_recovery&f=methods"
 	for _, ticket := range []string{"", "invalid"} {
 		response := emailHTTPHeader(t, m, ctx, "GET", path, nil, "X-MFA-Ticket", ticket)
@@ -95,14 +100,9 @@ func TestLoginRecoveryStatusRequiresTicketHeader(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT COALESCE").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"email"}).AddRow(""))
-	expectTOTPBound(mock, true)
 	response := emailHTTPHeader(t, m, ctx, "GET", path, nil, "X-MFA-Ticket", pending.MFATicket)
 	var value StatusResult
 	if err := json.Unmarshal(response.Body.Bytes(), &value); err != nil || response.Code != 200 || value.Methods == nil || value.Methods.Email || !value.Methods.RecoveryCode {
 		t.Fatal(response.Code, response.Body.String(), err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
 	}
 }

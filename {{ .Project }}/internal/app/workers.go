@@ -66,12 +66,12 @@ func (a *Application) startWorkers(ctx context.Context) (func(), error) {
 		}()
 		stops = append(stops, func() { stopWorker(); <-workerDone })
 	}
-	if a.dictionaryModule != nil && a.localizationRefreshInterval > 0 {
+	if a.metadataModule != nil && a.metadataRefreshInterval > 0 {
 		workerCtx, stopWorker := context.WithCancel(ctx)
 		workerDone := make(chan struct{})
 		go func() {
 			defer close(workerDone)
-			ticker := time.NewTicker(a.localizationRefreshInterval)
+			ticker := time.NewTicker(a.metadataRefreshInterval)
 			defer ticker.Stop()
 			for {
 				select {
@@ -82,7 +82,7 @@ func (a *Application) startWorkers(ctx context.Context) (func(), error) {
 {{- if .Computed.enable_trace_final }}
 					refreshCtx, endTrace := tracing.StartWorker(refreshCtx, "refresh_localization")
 {{- end }}
-					err := a.dictionaryModule.RefreshLocalization(refreshCtx)
+					err := a.metadataModule.RefreshLocalization(refreshCtx)
 {{- if .Computed.enable_trace_final }}
 					if workerCtx.Err() != nil {
 						endTrace(nil)

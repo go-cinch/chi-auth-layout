@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
@@ -31,7 +30,7 @@ var (
 type Role struct {
 	ActionSummaries *[]actionmodule.Summary `json:"action_summaries,omitempty"`
 	selectedFields  report.Fields
-	selectedActions string
+	selectedActions []string
 	ID              int64        `json:"id"`
 	CreatedAt       int64        `json:"created_at"`
 	UpdatedAt       int64        `json:"updated_at"`
@@ -39,6 +38,7 @@ type Role struct {
 	Word            string       `json:"word"`
 	ActionCodes     []string     `json:"action_codes"`
 	Actions         []ActionView `json:"actions"`
+	Manageable      *bool        `json:"manageable,omitempty"`
 }
 
 type ActionView struct {
@@ -49,9 +49,6 @@ type ActionView struct {
 	Name      string `json:"name"`
 	Group     string `json:"group"`
 	Word      string `json:"word"`
-	Resource  string `json:"resource"`
-	Menu      string `json:"menu"`
-	Button    string `json:"button"`
 }
 
 type CreateRoleInput struct {
@@ -72,7 +69,6 @@ type ListRolesInput struct {
 	Fields         report.Fields
 	Q              string
 	HasPermissions *bool
-	GroupExact     *string
 	GroupsAll      []string
 	Name           string
 	Word           string
@@ -97,7 +93,6 @@ type Module struct {
 
 type Actions interface {
 	LookupSummaries(context.Context, db.SQLExecutor, []string) (map[string]actionmodule.Summary, error)
-	SplitCodes(string) []string
 	Lookup(context.Context, db.SQLExecutor, []string) ([]actionmodule.Action, error)
 	ValidateCodes(context.Context, db.SQLExecutor, []string) ([]string, error)
 }
@@ -110,11 +105,20 @@ func (m *Module) Get(ctx context.Context, id int64) (*Role, error) {
 	if id <= 0 {
 		return nil, ErrInvalid
 	}
-	return m.Lookup(ctx, m.store.SQL(ctx), id)
+	value, err := m.Lookup(ctx, m.store.SQL(ctx), id)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.enrichManageable(ctx, []*Role{value}); err != nil {
+		return nil, err
+	}
+	return value, nil
 }
 
+const roleActionsSelectSQL = `ARRAY(SELECT a.code FROM t_role_action_relation AS ra JOIN t_action AS a ON a.id = ra.action_id WHERE ra.role_id = t_role.id ORDER BY ra.action_id)`
+
 func (m *Module) Lookup(ctx context.Context, executor db.SQLExecutor, id int64) (*Role, error) {
-	const query = `SELECT id, created_at, updated_at, name, word, action FROM t_role WHERE id = $1`
+	const query = `SELECT id, created_at, updated_at, name, word, ` + roleActionsSelectSQL + ` FROM t_role WHERE id = $1`
 	value, err := m.scan(executor.QueryRow(ctx, query, id))
 	if err != nil {
 		return nil, err
@@ -133,7 +137,7 @@ func (m *Module) Lookup(ctx context.Context, executor db.SQLExecutor, id int64) 
 func (m *Module) scan(row interface{ Scan(...any) error }) (*Role, error) {
 	var value Role
 	var createdAt, updatedAt int64
-	var codes string
+	var codes []string
 	err := row.Scan(&value.ID, &createdAt, &updatedAt, &value.Name, &value.Word, &codes)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -143,7 +147,7 @@ func (m *Module) scan(row interface{ Scan(...any) error }) (*Role, error) {
 	}
 	value.CreatedAt = createdAt
 	value.UpdatedAt = updatedAt
-	value.ActionCodes = m.actions.SplitCodes(codes)
+	value.ActionCodes = actionmodule.NormalizeCodes(codes)
 	return &value, nil
 }
 
@@ -161,7 +165,7 @@ func (m *Module) LookupRecords(ctx context.Context, executor db.SQLExecutor, ids
 	if len(unique) == 0 {
 		return result, nil
 	}
-	rows, err := executor.Query(ctx, `SELECT id, created_at, updated_at, name, word, action FROM t_role WHERE id = ANY($1)`, unique)
+	rows, err := executor.Query(ctx, `SELECT id, created_at, updated_at, name, word, `+roleActionsSelectSQL+` FROM t_role WHERE id = ANY($1)`, unique)
 	if err != nil {
 		return nil, fmt.Errorf("lookup roles: %w", err)
 	}
@@ -176,9 +180,9 @@ func (m *Module) LookupRecords(ctx context.Context, executor db.SQLExecutor, ids
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("lookup roles: %w", err)
 	}
-	// Preserve the single-record lookup's missing-role behavior.
+	// Preserve the single-record lookup's missing-role behavior while returning surviving roles.
 	if len(result) != len(unique) {
-		return nil, ErrNotFound
+		return result, ErrNotFound
 	}
 	return result, nil
 }
@@ -202,6 +206,11 @@ func (m *Module) Create(ctx context.Context, input CreateRoleInput) (*Role, erro
 	}
 	var value *Role
 	err := m.store.MutationTx(ctx, func(ctx context.Context) error {
+		if len(input.ActionCodes) > 0 || input.ActionBindings != nil {
+			if err := authn.RequirePermissionOperation(ctx, m.administration, "role", "create"); err != nil {
+				return err
+			}
+		}
 		if input.ActionBindings != nil {
 			codes, err := actionmodule.ResolveAssignment(ctx, m.actions, "role", "create", *input.ActionBindings)
 			if errors.Is(err, actionmodule.ErrInvalid) {
@@ -212,12 +221,6 @@ func (m *Module) Create(ctx context.Context, input CreateRoleInput) (*Role, erro
 			}
 			input.ActionCodes = codes
 		}
-
-		if len(input.ActionCodes) > 0 {
-			if err := authn.RequirePermissionOperation(ctx, m.administration, "role", "create"); err != nil {
-				return err
-			}
-		}
 		codes, err := m.actions.ValidateCodes(ctx, m.store.SQL(ctx), input.ActionCodes)
 		if errors.Is(err, actionmodule.ErrNotFound) {
 			return ErrActionNotFound
@@ -225,11 +228,16 @@ func (m *Module) Create(ctx context.Context, input CreateRoleInput) (*Role, erro
 		if err != nil {
 			return err
 		}
-		now := time.Now().UnixMilli()
+		if err := authn.RequireActionCodesAllowed(ctx, m.administration, codes); err != nil {
+			return err
+		}
 		var id int64
-		err = m.store.SQL(ctx).QueryRow(ctx, `INSERT INTO t_role (created_at, updated_at, name, word, action) VALUES ($1, $2, $3, $4, $5) RETURNING id`, now, now, input.Name, input.Word, strings.Join(codes, ",")).Scan(&id)
+		err = m.store.SQL(ctx).QueryRow(ctx, `INSERT INTO t_role (name, word) VALUES ($1, $2) RETURNING id`, input.Name, input.Word).Scan(&id)
 		if err != nil {
 			return mapWriteError(err)
+		}
+		if err := insertRoleActions(ctx, m.store.SQL(ctx), id, codes); err != nil {
+			return err
 		}
 		value, err = m.Lookup(ctx, m.store.SQL(ctx), id)
 		return err
@@ -266,6 +274,12 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateRoleInput) (*
 	}
 	var value *Role
 	err := m.store.MutationTx(ctx, func(ctx context.Context) error {
+		if err := authn.RequirePermissionOperation(ctx, m.administration, "role", "update"); err != nil {
+			return err
+		}
+		if err := authn.RequireRoleAllowed(ctx, m.administration, id); err != nil {
+			return err
+		}
 		if input.ActionBindings != nil {
 			codes, err := actionmodule.ResolveAssignment(ctx, m.actions, "role", "update", *input.ActionBindings)
 			if errors.Is(err, actionmodule.ErrInvalid) {
@@ -276,14 +290,8 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateRoleInput) (*
 			}
 			input.ActionCodes = &codes
 		}
-
-		if input.ActionCodes != nil {
-			if err := authn.RequirePermissionOperation(ctx, m.administration, "role", "update"); err != nil {
-				return err
-			}
-		}
-		sets := make([]string, 0, 4)
-		args := make([]any, 0, 5)
+		sets := make([]string, 0, 3)
+		args := make([]any, 0, 4)
 		add := func(column string, field any) {
 			args = append(args, field)
 			sets = append(sets, column+" = $"+strconv.Itoa(len(args)))
@@ -294,17 +302,21 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateRoleInput) (*
 		if input.Word != nil {
 			add("word", *input.Word)
 		}
+		var validatedCodes []string
 		if input.ActionCodes != nil {
-			codes, err := m.actions.ValidateCodes(ctx, m.store.SQL(ctx), *input.ActionCodes)
+			var err error
+			validatedCodes, err = m.actions.ValidateCodes(ctx, m.store.SQL(ctx), *input.ActionCodes)
 			if errors.Is(err, actionmodule.ErrNotFound) {
 				return ErrActionNotFound
 			}
 			if err != nil {
 				return err
 			}
-			add("action", strings.Join(codes, ","))
+			if err := authn.RequireActionCodesAllowed(ctx, m.administration, validatedCodes); err != nil {
+				return err
+			}
 		}
-		add("updated_at", time.Now().UnixMilli())
+		sets = append(sets, "updated_at = "+db.NowMSExpr)
 		args = append(args, id)
 		query := "UPDATE t_role SET " + strings.Join(sets, ", ") + " WHERE id = $" + strconv.Itoa(len(args))
 		result, err := m.store.SQL(ctx).Exec(ctx, query, args...)
@@ -314,6 +326,11 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateRoleInput) (*
 		count := result.RowsAffected()
 		if count == 0 {
 			return ErrNotFound
+		}
+		if input.ActionCodes != nil {
+			if err := replaceRoleActions(ctx, m.store.SQL(ctx), id, validatedCodes); err != nil {
+				return err
+			}
 		}
 		value, err = m.Lookup(ctx, m.store.SQL(ctx), id)
 		return err
@@ -334,20 +351,10 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 	}
 
 	operation := func(ctx context.Context) error {
-		if m.administration != nil {
-			if err := authn.LockPermissionMutation(ctx, m.administration); err != nil {
-				return err
-			}
-			var assigned bool
-			if err := m.store.SQL(ctx).QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM t_role WHERE id=ANY($1) AND BTRIM(action)<>'')`, ids).Scan(&assigned); err != nil {
-				return err
-			}
-			if assigned {
-				if err := authn.RequirePermissionOperation(ctx, m.administration, "role", "delete"); err != nil {
-					return err
-				}
-			}
-		} else if err := authn.LockPermissionMutation(ctx, nil); err != nil {
+		if err := authn.RequirePermissionOperation(ctx, m.administration, "role", "delete"); err != nil {
+			return err
+		}
+		if err := authn.RequireRolesAllowed(ctx, m.administration, ids); err != nil {
 			return err
 		}
 		// Lock parents before unlinking: concurrent assignments must not slip
@@ -355,7 +362,7 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 		if _, err := m.store.SQL(ctx).Exec(ctx, `SELECT id FROM t_role WHERE id = ANY($1) ORDER BY id FOR UPDATE`, ids); err != nil {
 			return fmt.Errorf("lock deleted roles: %w", err)
 		}
-		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET role_id = NULL, updated_at = $2 WHERE role_id = ANY($1)`, ids, time.Now().UnixMilli()); err != nil {
+		if _, err := m.store.SQL(ctx).Exec(ctx, `UPDATE t_user SET role_id = NULL, updated_at = `+db.NowMSExpr+` WHERE id IN (SELECT id FROM t_user WHERE role_id = ANY($1) ORDER BY id FOR NO KEY UPDATE)`, ids); err != nil {
 			return fmt.Errorf("detach deleted roles: %w", err)
 		}
 		result, err := m.store.SQL(ctx).Exec(ctx, `DELETE FROM t_role WHERE id = ANY($1)`, ids)
@@ -374,6 +381,9 @@ func (m *Module) Delete(ctx context.Context, ids ...int64) error {
 func (m *Module) List(ctx context.Context, input ListRolesInput) (*ListRolesResult, error) {
 	if err := input.Fields.Validate(listFields...); err != nil {
 		return nil, err
+	}
+	if strings.ContainsRune(input.Q, 0) || strings.ContainsRune(input.Name, 0) || strings.ContainsRune(input.Word, 0) || strings.ContainsRune(input.ActionCode, 0) {
+		return nil, ErrInvalid
 	}
 	page, size, inRange := m.limits.Normalize(input.Page, input.PageSize)
 	value := &ListRolesResult{Items: make([]Role, 0), Page: page, PageSize: size}
@@ -401,7 +411,7 @@ func (m *Module) List(ctx context.Context, input ListRolesInput) (*ListRolesResu
 		return value, nil
 	}
 	args = append(args, size, offset)
-	query := "SELECT id, created_at, updated_at, name, word, action FROM t_role" + where + " ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
+	query := "SELECT id, created_at, updated_at, name, word, " + roleActionsSelectSQL + " FROM t_role" + where + " ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
 	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list roles: %w", err)
@@ -421,21 +431,23 @@ func (m *Module) List(ctx context.Context, input ListRolesInput) (*ListRolesResu
 	if err := m.enrichList(ctx, value.Items); err != nil {
 		return nil, err
 	}
+	if err := m.enrichManageableSlice(ctx, value.Items); err != nil {
+		return nil, err
+	}
 	return value, nil
 }
 
-// Compare the resolved action association, not orphaned or duplicate stored codes.
-const assignedPermissionsSQL = `EXISTS (SELECT 1 FROM t_action a WHERE a.code = ANY(regexp_split_to_array(BTRIM(t_role.action), '\s*,\s*')))`
+const assignedPermissionsSQL = `EXISTS (SELECT 1 FROM t_role_action_relation ra WHERE ra.role_id = t_role.id)`
 
 func filters(input ListRolesInput) (string, []any) {
 	fields := []struct {
 		column, value string
 		multiple      bool
 	}{
-		{"name", input.Name, false}, {"word", input.Word, true}, {"action", input.ActionCode, true},
+		{"name", input.Name, false}, {"word", input.Word, true},
 	}
-	parts := make([]string, 0, len(fields))
-	args := make([]any, 0, len(fields))
+	parts := make([]string, 0, len(fields)+1)
+	args := make([]any, 0, len(fields)+1)
 	if strings.TrimSpace(input.Q) != "" {
 		args = append(args, like(input.Q))
 		parts = append(parts, "(LOWER(name) LIKE LOWER($1) ESCAPE '!' OR LOWER(word) LIKE LOWER($1) ESCAPE '!')")
@@ -451,23 +463,22 @@ func filters(input ListRolesInput) (string, []any) {
 		args = append(args, like(field.value))
 		parts = append(parts, "LOWER("+field.column+") LIKE LOWER($"+strconv.Itoa(len(args))+") ESCAPE '!'")
 	}
+	if strings.TrimSpace(input.ActionCode) != "" {
+		addRoleActionLikeFilter(&parts, &args, input.ActionCode)
+	}
 	if input.HasPermissions != nil {
 		args = append(args, *input.HasPermissions)
 		parts = append(parts, "("+assignedPermissionsSQL+") = $"+strconv.Itoa(len(args)))
 	}
-	groups := make([]string, 0, len(input.GroupsAll)+1)
-	if input.GroupExact != nil {
-		groups = append(groups, *input.GroupExact)
-	}
-	groups = append(groups, input.GroupsAll...)
-	seenGroups := make(map[string]struct{}, len(groups))
-	for _, group := range groups {
+	seenGroups := make(map[string]struct{}, len(input.GroupsAll))
+	for _, group := range input.GroupsAll {
 		if _, exists := seenGroups[group]; exists {
 			continue
 		}
 		seenGroups[group] = struct{}{}
 		args = append(args, group)
-		parts = append(parts, `EXISTS (SELECT 1 FROM t_action a WHERE a.code = ANY(regexp_split_to_array(BTRIM(t_role.action), '\s*,\s*')) AND a.action_group = $`+strconv.Itoa(len(args))+")")
+		param := strconv.Itoa(len(args))
+		parts = append(parts, `EXISTS (SELECT 1 FROM t_role_action_relation ra JOIN t_action a ON a.id = ra.action_id WHERE ra.role_id = t_role.id AND a.scope = SPLIT_PART($`+param+`, ':', 1) AND a.action_group = $`+param+")")
 	}
 	if len(parts) == 0 {
 		return "", args
@@ -497,6 +508,54 @@ func addMultiLikeFilter(parts *[]string, args *[]any, column, value string) {
 	*parts = append(*parts, "EXISTS (SELECT 1 FROM unnest($"+strconv.Itoa(len(*args))+"::text[]) AS candidate(value) WHERE LOWER("+column+") LIKE LOWER(candidate.value) ESCAPE '!')")
 }
 
+func addRoleActionLikeFilter(parts *[]string, args *[]any, value string) {
+	values := splitFilterValues(value)
+	if len(values) == 0 {
+		return
+	}
+	if len(values) == 1 {
+		*args = append(*args, like(values[0]))
+		*parts = append(*parts, "EXISTS (SELECT 1 FROM t_role_action_relation ra JOIN t_action a ON a.id = ra.action_id WHERE ra.role_id = t_role.id AND LOWER(a.code) LIKE LOWER($"+strconv.Itoa(len(*args))+") ESCAPE '!')")
+		return
+	}
+	patterns := make([]string, 0, len(values))
+	for _, item := range values {
+		patterns = append(patterns, like(item))
+	}
+	*args = append(*args, patterns)
+	*parts = append(*parts, "EXISTS (SELECT 1 FROM t_role_action_relation ra JOIN t_action a ON a.id = ra.action_id CROSS JOIN unnest($"+strconv.Itoa(len(*args))+"::text[]) AS candidate(value) WHERE ra.role_id = t_role.id AND LOWER(a.code) LIKE LOWER(candidate.value) ESCAPE '!')")
+}
+
+func insertRoleActions(ctx context.Context, executor db.SQLExecutor, roleID int64, codes []string) error {
+	codes = actionmodule.NormalizeCodes(codes)
+	if len(codes) == 0 {
+		return nil
+	}
+	result, err := executor.Exec(ctx, `INSERT INTO t_role_action_relation (role_id, action_id) SELECT $1, a.id FROM t_action AS a WHERE a.code = ANY($2) ORDER BY a.id ON CONFLICT (role_id, action_id) DO NOTHING`, roleID, codes)
+	if err != nil {
+		return mapWriteError(err)
+	}
+	if result.RowsAffected() != int64(len(codes)) {
+		return ErrActionNotFound
+	}
+	return nil
+}
+
+func replaceRoleActions(ctx context.Context, executor db.SQLExecutor, roleID int64, codes []string) error {
+	codes = actionmodule.NormalizeCodes(codes)
+	if len(codes) == 0 {
+		_, err := executor.Exec(ctx, `DELETE FROM t_role_action_relation WHERE role_id = $1`, roleID)
+		return err
+	}
+	if _, err := executor.Exec(ctx, `DELETE FROM t_role_action_relation WHERE role_id = $1 AND action_id NOT IN (SELECT id FROM t_action WHERE code = ANY($2))`, roleID, codes); err != nil {
+		return err
+	}
+	if _, err := executor.Exec(ctx, `INSERT INTO t_role_action_relation (role_id, action_id) SELECT $1, a.id FROM t_action AS a WHERE a.code = ANY($2) ORDER BY a.id ON CONFLICT (role_id, action_id) DO NOTHING`, roleID, codes); err != nil {
+		return mapWriteError(err)
+	}
+	return nil
+}
+
 func splitFilterValues(value string) []string {
 	result := make([]string, 0)
 	seen := make(map[string]struct{})
@@ -515,7 +574,9 @@ func splitFilterValues(value string) []string {
 	return result
 }
 
-func validName(value string) bool { return value != "" && utf8.RuneCountInString(value) <= 50 }
+func validName(value string) bool {
+	return value != "" && !strings.ContainsRune(value, 0) && utf8.RuneCountInString(value) <= 50
+}
 
 func normalizeIDs(ids []int64) ([]int64, error) {
 	if len(ids) == 0 || len(ids) > 100 {
@@ -538,8 +599,15 @@ func normalizeIDs(ids []int64) ([]int64, error) {
 
 func mapWriteError(err error) error {
 	var target *pgconn.PgError
-	if errors.As(err, &target) && target.Code == "23505" {
-		return ErrConflict
+	if errors.As(err, &target) {
+		switch target.Code {
+		case "23505":
+			return ErrConflict
+		case "23503":
+			if target.ConstraintName == "fk_role_action_relation_action" {
+				return ErrActionNotFound
+			}
+		}
 	}
 	return err
 }
@@ -548,7 +616,6 @@ func actionView(value actionmodule.Action) ActionView {
 	return ActionView{
 		ID: value.ID, CreatedAt: value.CreatedAt, UpdatedAt: value.UpdatedAt,
 		Code: value.Code, Name: value.Name, Group: value.Group, Word: value.Word,
-		Resource: value.Resource, Menu: value.Menu, Button: value.Button,
 	}
 }
 

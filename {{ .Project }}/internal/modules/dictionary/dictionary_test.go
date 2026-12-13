@@ -11,16 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
-	"github.com/pashagolub/pgxmock/v5"
-	"{{ .Computed.module_name_final }}/internal/modules/localization"
-
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
-
-var dictionaryTestTime = time.Date(2026, 9, 22, 13, 0, 0, 0, time.UTC).UnixMilli()
 
 type trackingValueCache struct {
 	ValueCache
@@ -32,219 +26,281 @@ func (c *trackingValueCache) Invalidate(ctx context.Context) error {
 	return c.ValueCache.Invalidate(ctx)
 }
 
-func newTestModule(t *testing.T) (*Module, *trackingValueCache, pgxmock.PgxPoolIface) {
-	localizer := localization.New()
+func newTestModule(t *testing.T) (*Module, *trackingValueCache, *db.Store) {
 	t.Helper()
-	mock, err := pgxmock.NewPool()
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := mock.ExpectationsWereMet(); err != nil {
-			t.Error(err)
-		}
-		mock.Close()
-	})
+	return newTestModuleWithStore(t, dbtest.Open(t))
+}
+
+func newTestModuleWithStore(t *testing.T, store *db.Store) (*Module, *trackingValueCache, *db.Store) {
+	t.Helper()
 	cache := &trackingValueCache{ValueCache: NewMemoryValueCache()}
 	limits, err := pagination.New(100, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := New(&db.Store{DB: mock}, cache, CacheTTL, limits, localizer)
+	const testCacheTTL = 10 * time.Minute
+	m, err := New(store, cache, testCacheTTL, limits)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m, cache, mock
+	return m, cache, store
 }
 
-func dictionaryRows(id int64, key, name, value, description string, enabled bool) *pgxmock.Rows {
-	return pgxmock.NewRows([]string{"id", "created_at", "updated_at", "dictionary_key", "name", "value", "description", "enabled"}).
-		AddRow(id, dictionaryTestTime, dictionaryTestTime, key, name, []byte(value), description, enabled)
-}
-
-func expectDictionaryGet(mock pgxmock.PgxPoolIface, id int64, key, name, value string, enabled bool) {
-	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(id).
-		WillReturnRows(dictionaryRows(id, key, name, value, "description", enabled))
-}
-
-func TestDictionaryUpdateExpectedValue(t *testing.T) {
-	for _, outcome := range []string{"match", "changed", "missing", "database", "commit"} {
-		t.Run(outcome, func(t *testing.T) {
-			m, cache, mock := newTestModule(t)
-			expected := json.RawMessage("{\"a\":1}")
-			next := json.RawMessage("{\"a\":2}")
-			mock.ExpectBegin()
-			expectCatalogTarget(mock, false, 3)
-			query := mock.ExpectQuery("SELECT value = .* FOR UPDATE").WithArgs(int64(3), string(expected))
-			switch outcome {
-			case "missing":
-				query.WillReturnError(pgx.ErrNoRows)
-			case "database":
-				query.WillReturnError(errors.New("database unavailable"))
-			default:
-				query.WillReturnRows(pgxmock.NewRows([]string{"matches"}).AddRow(outcome != "changed"))
-			}
-			if outcome == "match" || outcome == "commit" {
-				mock.ExpectExec("UPDATE t_dictionary").WithArgs(string(next), pgxmock.AnyArg(), int64(3)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				expectDictionaryGet(mock, 3, "TEST_VALUES", "Test", string(next), true)
-				if outcome == "commit" {
-					mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
-				} else {
-					mock.ExpectCommit()
-				}
-			} else {
-				mock.ExpectRollback()
-			}
-			value, err := m.Update(t.Context(), 3, UpdateDictionaryInput{Value: next, ExpectedValue: expected})
-			switch outcome {
-			case "match":
-				if err != nil || value == nil || cache.invalidations != 1 {
-					t.Fatalf("matched update: value=%v err=%v invalidations=%d", value, err, cache.invalidations)
-				}
-			case "changed":
-				if !errors.Is(err, ErrVersionConflict) {
-					t.Fatalf("expected version conflict, got %v", err)
-				}
-			case "missing":
-				if !errors.Is(err, ErrNotFound) {
-					t.Fatalf("expected missing dictionary, got %v", err)
-				}
-			default:
-				if err == nil {
-					t.Fatal("expected database/commit error")
-				}
-			}
-			if outcome != "match" && cache.invalidations != 0 {
-				t.Fatal("failed update invalidated cache")
-			}
-		})
+func lookupDictionaryID(t *testing.T, store *db.Store, key string) int64 {
+	t.Helper()
+	var id int64
+	if err := store.DB.QueryRow(t.Context(), `SELECT id FROM t_dictionary WHERE dictionary_key = $1`, key).Scan(&id); err != nil {
+		t.Fatalf("lookup dictionary %s: %v", key, err)
 	}
-	m, _, mock := newTestModule(t)
-	mock.ExpectBegin()
-	expectCatalogTarget(mock, false, 3)
-	mock.ExpectRollback()
-	invalid := json.RawMessage("bad json")
-	valid := json.RawMessage("{}")
-	if _, err := m.Update(t.Context(), 3, UpdateDictionaryInput{Value: valid, ExpectedValue: invalid}); !errors.Is(err, ErrInvalid) {
-		t.Fatal(err)
+	return id
+}
+
+func TestDictionaryUpdateExpectedRevision(t *testing.T) {
+	t.Parallel()
+	m, cache, _ := newTestModule(t)
+	ctx := t.Context()
+
+	created, err := m.Create(ctx, CreateDictionaryInput{
+		Key:   "REV_TEST",
+		Name:  "Rev Test",
+		Value: json.RawMessage(`{"a":1}`),
+	})
+	if err != nil || created.Revision != 1 {
+		t.Fatalf("create: value=%+v err=%v", created, err)
+	}
+	cache.invalidations = 0
+
+	// Matching revision succeeds and bumps revision.
+	rev1 := int32(1)
+	next := json.RawMessage(`{"a":2}`)
+	updated, err := m.Update(ctx, created.ID, UpdateDictionaryInput{Value: next, ExpectedRevision: &rev1})
+	if err != nil || updated == nil || updated.Revision != 2 || cache.invalidations != 1 {
+		t.Fatalf("matched update: value=%+v err=%v invalidations=%d", updated, err, cache.invalidations)
+	}
+
+	// Stale revision fails with ErrVersionConflict and does not invalidate cache.
+	if _, err := m.Update(ctx, created.ID, UpdateDictionaryInput{Value: json.RawMessage(`{"a":3}`), ExpectedRevision: &rev1}); !errors.Is(err, ErrVersionConflict) {
+		t.Fatalf("expected version conflict, got %v", err)
+	}
+	if cache.invalidations != 1 {
+		t.Fatalf("stale update invalidated cache: %d", cache.invalidations)
+	}
+
+	// Missing id with ExpectedRevision returns ErrNotFound.
+	if _, err := m.Update(ctx, 999999, UpdateDictionaryInput{Value: next, ExpectedRevision: &rev1}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected missing dictionary, got %v", err)
+	}
+
+	// Zero ExpectedRevision returns ErrInvalid.
+	invalid := int32(0)
+	if _, err := m.Update(ctx, created.ID, UpdateDictionaryInput{Value: json.RawMessage(`{}`), ExpectedRevision: &invalid}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected invalid revision, got %v", err)
+	}
+
+	// Database error propagates and does not invalidate cache.
+	rawModule, rawCache, _ := newTestModuleWithStore(t, dbtest.OpenRaw(t))
+	if _, err := rawModule.Update(ctx, 1, UpdateDictionaryInput{Value: next, ExpectedRevision: &rev1}); err == nil || rawCache.invalidations != 0 {
+		t.Fatalf("raw update: err=%v invalidations=%d", err, rawCache.invalidations)
 	}
 }
 
 func TestDictionaryValueUsesCache(t *testing.T) {
-	m, _, mock := newTestModule(t)
-	mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs("TEST_VALUES").
-		WillReturnRows(pgxmock.NewRows([]string{"value"}).AddRow([]byte(`["A","B"]`)))
-	first, err := m.DictionaryValue(t.Context(), " TEST_VALUES ")
-	if err != nil || string(first) != `["A","B"]` {
+	t.Parallel()
+	m, _, store := newTestModule(t)
+	ctx := t.Context()
+
+	created, err := m.Create(ctx, CreateDictionaryInput{
+		Key:   "TEST_VALUES",
+		Name:  "Test Values",
+		Value: json.RawMessage(`["A","B"]`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	disabled := false
+	if _, err := m.Create(ctx, CreateDictionaryInput{
+		Key:     "DISABLED_VALUES",
+		Name:    "Disabled",
+		Value:   json.RawMessage(`["X"]`),
+		Enabled: &disabled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	first, err := m.DictionaryValue(ctx, " TEST_VALUES ")
+	if err != nil || string(first) != `["A", "B"]` && string(first) != `["A","B"]` {
 		t.Fatalf("first value = %s, %v", first, err)
 	}
-	second, err := m.DictionaryValue(t.Context(), "TEST_VALUES")
+	// Mutate DB directly without invalidating cache; second read must serve cached value.
+	dbtest.Exec(t, store, `UPDATE t_dictionary SET value = '["C"]'::jsonb WHERE id = $1`, created.ID)
+	second, err := m.DictionaryValue(ctx, "TEST_VALUES")
 	if err != nil || string(second) != string(first) {
-		t.Fatalf("cached value = %s, %v", second, err)
+		t.Fatalf("cached value = %s, want %s, err = %v", second, first, err)
 	}
-	mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs("DISABLED").WillReturnError(pgx.ErrNoRows)
-	if _, err := m.DictionaryValue(t.Context(), "DISABLED"); !errors.Is(err, ErrNotFound) {
+	if _, err := m.DictionaryValue(ctx, "DISABLED_VALUES"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("disabled value error = %v", err)
+	}
+	if _, err := m.DictionaryValue(ctx, "BAD\x00KEY"); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("NUL dictionary value key = %v", err)
+	}
+
+	// Value keys are namespaced separately from record:<id> keys populated by getCached.
+	if _, _, err := m.getCached(ctx, created.ID); err != nil {
+		t.Fatalf("get record: %v", err)
+	}
+	if _, err := m.DictionaryValue(ctx, fmt.Sprintf("record:%d", created.ID)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("record namespace leaked into DictionaryValue: %v", err)
 	}
 }
 
 func TestDictionaryCRUD(t *testing.T) {
-	m, cache, mock := newTestModule(t)
+	t.Parallel()
+	m, cache, _ := newTestModule(t)
 	ctx := t.Context()
-	if _, err := m.Get(ctx, 0); !errors.Is(err, ErrInvalid) {
+
+	if _, _, err := m.getCached(ctx, 0); !errors.Is(err, ErrInvalid) {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(int64(99)).WillReturnError(pgx.ErrNoRows)
-	if _, err := m.Get(ctx, 99); !errors.Is(err, ErrNotFound) {
+	if _, _, err := m.getCached(ctx, 999999); !errors.Is(err, ErrNotFound) {
 		t.Fatal(err)
-	}
-	expectDictionaryGet(mock, 1, "TEST_VALUES", "Test Values", `[1]`, true)
-	value, err := m.Get(ctx, 1)
-	if err != nil || value.Key != "TEST_VALUES" || string(value.Value) != `[1]` {
-		t.Fatalf("get = %#v, %v", value, err)
 	}
 	if _, err := m.Create(ctx, CreateDictionaryInput{Key: "lower", Name: "Name", Value: json.RawMessage(`[1]`)}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("invalid create = %v", err)
 	}
-	enabled := false
-	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).
-		WithArgs(pgxmock.AnyArg(), pgxmock.AnyArg(), "TEST_VALUES", "Test Values", `[1,2]`, "description", false).
-		WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(3))
-	expectDictionaryGet(mock, 3, "TEST_VALUES", "Test Values", `[1,2]`, false)
-	mock.ExpectCommit()
-	value, err = m.Create(ctx, CreateDictionaryInput{Key: " TEST_VALUES ", Name: " Test Values ", Value: json.RawMessage(`[1,2]`), Description: " description ", Enabled: &enabled})
-	if err != nil || value.ID != 3 || value.Enabled || cache.invalidations != 1 {
-		t.Fatalf("create = %#v, invalidations %d, %v", value, cache.invalidations, err)
+	for _, invalid := range []CreateDictionaryInput{
+		{Key: "NUL_NAME", Name: "bad\x00name", Value: json.RawMessage(`[1]`)},
+		{Key: "NUL_DESC", Name: "Name", Description: "bad\x00desc", Value: json.RawMessage(`[1]`)},
+		{Key: "NUL_VAL", Name: "Name", Value: json.RawMessage(`{"a":"x\u0000y"}`)},
+		{Key: "NUL_KEY_VAL", Name: "Name", Value: json.RawMessage(`{"a\u0000b":1}`)},
+	} {
+		if _, err := m.Create(ctx, invalid); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected NUL rejection for %+v, got %v", invalid, err)
+		}
 	}
-	if _, err := m.Update(ctx, 1, UpdateDictionaryInput{}); !errors.Is(err, ErrInvalid) {
+	if _, err := m.List(ctx, ListDictionariesInput{Key: "A\x00B"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("NUL list key = %v", err)
+	}
+	if _, err := m.List(ctx, ListDictionariesInput{Name: "A\x00B"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("NUL list name = %v", err)
+	}
+	if !validValue(json.RawMessage(`{"literal":"\\u0000"}`)) {
+		t.Fatal("escaped literal \\u0000 should be valid")
+	}
+
+	enabled := false
+	first, err := m.Create(ctx, CreateDictionaryInput{
+		Key:         " TEST_VALUES ",
+		Name:        " Test Values ",
+		Value:       json.RawMessage(`[1,2]`),
+		Description: " description ",
+		Enabled:     &enabled,
+	})
+	if err != nil || first.Key != "TEST_VALUES" || first.Name != "Test Values" || first.Description != "description" || first.Enabled || cache.invalidations != 1 {
+		t.Fatalf("create = %#v, invalidations %d, %v", first, cache.invalidations, err)
+	}
+	if _, err := m.Create(ctx, CreateDictionaryInput{Key: "TEST_VALUES", Name: "Dup", Value: json.RawMessage(`{}`)}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("duplicate create = %v", err)
+	}
+
+	loaded, hit, err := m.getCached(ctx, first.ID)
+	if err != nil || hit || loaded.Key != "TEST_VALUES" {
+		t.Fatalf("get = %#v, hit=%v, %v", loaded, hit, err)
+	}
+
+	if _, err := m.Update(ctx, first.ID, UpdateDictionaryInput{}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("empty update = %v", err)
 	}
-	description := "updated"
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_dictionary SET description").WithArgs(description, pgxmock.AnyArg(), int64(1)).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-	expectDictionaryGet(mock, 1, "TEST_VALUES", "Test Values", `[1,2]`, true)
-	mock.ExpectCommit()
-	value, err = m.Update(ctx, 1, UpdateDictionaryInput{Description: &description})
-	if err != nil || value.Description != "description" || cache.invalidations != 2 {
-		t.Fatalf("update = %#v, invalidations %d, %v", value, cache.invalidations, err)
+	badKey := "lower"
+	badDesc := strings.Repeat("a", 2001)
+	if _, err := m.Update(ctx, first.ID, UpdateDictionaryInput{Key: &badKey}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid key update = %v", err)
 	}
+	if _, err := m.Update(ctx, first.ID, UpdateDictionaryInput{Description: &badDesc}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid desc update = %v", err)
+	}
+	if _, err := m.Update(ctx, first.ID, UpdateDictionaryInput{Value: json.RawMessage(`{broken`)}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("invalid value update = %v", err)
+	}
+
+	description := "updated"
+	reEnabled := true
+	updated, err := m.Update(ctx, first.ID, UpdateDictionaryInput{Description: &description, Enabled: &reEnabled})
+	if err != nil || updated.Description != "updated" || !updated.Enabled || cache.invalidations != 2 {
+		t.Fatalf("update = %#v, invalidations %d, %v", updated, cache.invalidations, err)
+	}
+	name := "Missing"
+	if _, err := m.Update(ctx, 999999, UpdateDictionaryInput{Name: &name}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing update = %v", err)
+	}
+
+	second, err := m.Create(ctx, CreateDictionaryInput{Key: "TEST_SECOND", Name: "Second", Value: json.RawMessage(`{}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Renaming onto an existing key yields ErrConflict.
+	conflictKey := second.Key
+	if _, err := m.Update(ctx, first.ID, UpdateDictionaryInput{Key: &conflictKey}); !errors.Is(err, ErrConflict) {
+		t.Fatalf("update conflict = %v", err)
+	}
+
 	if err := m.Delete(ctx, -1); !errors.Is(err, ErrIDs) {
 		t.Fatalf("invalid delete = %v", err)
 	}
-	mock.ExpectBegin()
-	expectCatalogTarget(mock, false, 1, 2)
-	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs([]int64{1, 2}).WillReturnResult(pgxmock.NewResult("EXEC", 2))
-	mock.ExpectCommit()
-	if err := m.Delete(ctx, 1, 2, 1); err != nil || cache.invalidations != 3 {
+	if err := m.Delete(ctx); !errors.Is(err, ErrIDs) {
+		t.Fatalf("empty delete = %v", err)
+	}
+	prevInvalidations := cache.invalidations
+	if err := m.Delete(ctx, first.ID, second.ID, first.ID); err != nil || cache.invalidations != prevInvalidations+1 {
 		t.Fatalf("delete invalidations %d: %v", cache.invalidations, err)
 	}
-	mock.ExpectBegin()
-	expectCatalogTarget(mock, false, 99)
-	mock.ExpectExec("DELETE FROM t_dictionary").WithArgs([]int64{99}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	mock.ExpectRollback()
-	if err := m.Delete(ctx, 99); !errors.Is(err, ErrNotFound) {
+	if err := m.Delete(ctx, 999999); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing delete = %v", err)
 	}
 }
 
 func TestDictionaryListAndFailures(t *testing.T) {
-	m, _, mock := newTestModule(t)
+	t.Parallel()
+	m, _, _ := newTestModule(t)
+	ctx := t.Context()
+
+	if _, err := m.Create(ctx, CreateDictionaryInput{Key: "FILTER_ALPHA_1", Name: "Alpha 100%_Name", Value: json.RawMessage(`[]`)}); err != nil {
+		t.Fatal(err)
+	}
+	disabled := false
+	if _, err := m.Create(ctx, CreateDictionaryInput{Key: "FILTER_ALPHA_2", Name: "Alpha Disabled", Value: json.RawMessage(`[]`), Enabled: &disabled}); err != nil {
+		t.Fatal(err)
+	}
+
 	enabled := true
-	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary WHERE").WithArgs("%POINT%", "%Captcha%", true).
-		WillReturnRows(pgxmock.NewRows([]string{"total"}).AddRow(1))
-	mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE").WithArgs("%POINT%", "%Captcha%", true, int32(1), int64(0)).
-		WillReturnRows(dictionaryRows(1, "POINT_VALUES", "Captcha", `[]`, "description", true))
-	result, err := m.List(t.Context(), ListDictionariesInput{Key: "POINT", Name: "Captcha", Enabled: &enabled})
-	if err != nil || result.Total != 1 || len(result.Items) != 1 {
+	size := int32(10)
+	result, err := m.List(ctx, ListDictionariesInput{Key: "filter_alpha", Name: "100%_", Enabled: &enabled, PageSize: &size})
+	if err != nil || result.Total != 1 || len(result.Items) != 1 || result.Items[0].Key != "FILTER_ALPHA_1" {
 		t.Fatalf("list = %#v, %v", result, err)
 	}
+
+	// Out-of-range page returns empty slice without hitting DB error.
 	invalid := int32(0)
-	result, err = m.List(t.Context(), ListDictionariesInput{Page: &invalid})
+	result, err = m.List(ctx, ListDictionariesInput{Page: &invalid})
 	if err != nil || len(result.Items) != 0 {
 		t.Fatalf("out-of-range list = %#v, %v", result, err)
 	}
-	mock.ExpectQuery("SELECT COUNT.*FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(errors.New("database"))
-	if _, err := m.List(t.Context(), ListDictionariesInput{}); err == nil {
+
+	// Offset beyond total returns empty items with accurate total.
+	farPage := int32(99)
+	result, err = m.List(ctx, ListDictionariesInput{Key: "FILTER_ALPHA", Page: &farPage, PageSize: &size})
+	if err != nil || result.Total != 2 || len(result.Items) != 0 {
+		t.Fatalf("past-end list = %#v, %v", result, err)
+	}
+
+	// Database failure on List.
+	rawModule, _, _ := newTestModuleWithStore(t, dbtest.OpenRaw(t))
+	if _, err := rawModule.List(ctx, ListDictionariesInput{}); err == nil {
 		t.Fatal("list database failure ignored")
-	}
-	mock.ExpectBegin()
-	mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(&pgconn.PgError{Code: "23505"})
-	mock.ExpectRollback()
-	if _, err := m.Create(t.Context(), CreateDictionaryInput{Key: "TEST", Name: "Test", Value: json.RawMessage(`{}`)}); !errors.Is(err, ErrConflict) {
-		t.Fatalf("conflict = %v", err)
-	}
-	name := "Missing"
-	mock.ExpectBegin()
-	mock.ExpectExec("UPDATE t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 0))
-	mock.ExpectRollback()
-	if _, err := m.Update(t.Context(), 99, UpdateDictionaryInput{Name: &name}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("missing update = %v", err)
 	}
 }
 
 func TestMemoryValueCacheAndValidation(t *testing.T) {
-	localizer := localization.New()
+	t.Parallel()
 	cache := NewMemoryValueCache()
 	_, hit, version, err := cache.Load(t.Context(), "KEY")
 	if err != nil || hit || version != "0" {
@@ -266,15 +322,17 @@ func TestMemoryValueCacheAndValidation(t *testing.T) {
 	if err := cache.Store(t.Context(), "KEY", `[]`, "bad", time.Minute); err == nil {
 		t.Fatal("invalid cache version accepted")
 	}
-	if _, err := New(nil, cache, CacheTTL, pagination.Limits{}, localizer); err == nil {
+	if err := cache.Store(t.Context(), "KEY", `[]`, "1", 0); err == nil {
+		t.Fatal("zero ttl accepted")
+	}
+	if _, err := New(nil, cache, 10*time.Minute, pagination.Limits{}); err == nil {
 		t.Fatal("nil store accepted")
 	}
-	mock, _ := pgxmock.NewPool()
-	t.Cleanup(func() { mock.Close() })
-	if _, err := New(&db.Store{DB: mock}, nil, CacheTTL, pagination.Limits{}, localizer); err == nil {
+	store := dbtest.OpenRaw(t)
+	if _, err := New(store, nil, 10*time.Minute, pagination.Limits{}); err == nil {
 		t.Fatal("nil cache accepted")
 	}
-	if _, err := New(&db.Store{DB: mock}, cache, 0, pagination.Limits{}, localizer); err == nil {
+	if _, err := New(store, cache, 0, pagination.Limits{}); err == nil {
 		t.Fatal("invalid ttl accepted")
 	}
 }
@@ -307,12 +365,20 @@ func (c *faultValueCache) Invalidate(ctx context.Context) error {
 func TestCommittedWritesSurviveCacheFailure(t *testing.T) {
 	for _, operation := range []string{"create", "update", "delete"} {
 		t.Run(operation, func(t *testing.T) {
-			m, _, mock := newTestModule(t)
+			m, _, store := newTestModule(t)
+			ctx := t.Context()
+
+			var targetID int64
+			if operation != "create" {
+				seeded, err := m.Create(ctx, CreateDictionaryInput{Key: "SURVIVE_TEST", Name: "Initial", Value: json.RawMessage(`[1]`)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				targetID = seeded.ID
+			}
+
 			attempts := 0
 			m.cache = &faultValueCache{invalidate: func(ctx context.Context) error {
-				if err := mock.ExpectationsWereMet(); err != nil {
-					t.Fatalf("cache invalidated before database write completed: %v", err)
-				}
 				attempts++
 				return errors.New("redis unavailable")
 			}}
@@ -320,35 +386,29 @@ func TestCommittedWritesSurviveCacheFailure(t *testing.T) {
 			previous := slog.Default()
 			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 			defer slog.SetDefault(previous)
+
 			var err error
 			switch operation {
 			case "create":
-				mock.ExpectBegin()
-				mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(3))
-				expectDictionaryGet(mock, 3, "TEST", "Test", `[1]`, true)
-				mock.ExpectCommit()
 				var value *Dictionary
-				value, err = m.Create(t.Context(), CreateDictionaryInput{Key: "TEST", Name: "Test", Value: json.RawMessage(`[1]`)})
-				if value == nil || value.ID != 3 {
-					t.Fatalf("committed result lost: %#v", value)
+				value, err = m.Create(ctx, CreateDictionaryInput{Key: "SURVIVE_CREATE", Name: "Test", Value: json.RawMessage(`[1]`)})
+				if value == nil || value.ID <= 0 {
+					t.Fatalf("committed result lost: %#v err=%v", value, err)
 				}
+				targetID = value.ID
 			case "update":
-				mock.ExpectBegin()
-				mock.ExpectExec("UPDATE t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				expectDictionaryGet(mock, 3, "TEST", "Updated", `[1]`, true)
-				mock.ExpectCommit()
 				name := "Updated"
 				var value *Dictionary
-				value, err = m.Update(t.Context(), 3, UpdateDictionaryInput{Name: &name})
+				value, err = m.Update(ctx, targetID, UpdateDictionaryInput{Name: &name})
 				if value == nil || value.Name != name {
-					t.Fatalf("committed result lost: %#v", value)
+					t.Fatalf("committed result lost: %#v err=%v", value, err)
 				}
 			case "delete":
-				mock.ExpectBegin()
-				expectCatalogTarget(mock, false, 3)
-				mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnResult(pgxmock.NewResult("EXEC", 1))
-				mock.ExpectCommit()
-				err = m.Delete(t.Context(), 3)
+				err = m.Delete(ctx, targetID)
+				var exists bool
+				if qErr := store.DB.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM t_dictionary WHERE id = $1)`, targetID).Scan(&exists); qErr != nil || exists {
+					t.Fatalf("delete did not commit: exists=%v err=%v", exists, qErr)
+				}
 			}
 			if err != nil || attempts != 3 {
 				t.Fatalf("write error = %v, attempts = %d", err, attempts)
@@ -371,8 +431,8 @@ func TestCommittedWritesSurviveCacheFailure(t *testing.T) {
 				t.Fatalf("duration_ms is not a non-negative integer: %#v", entry["duration_ms"])
 			}
 			ids, ok := entry["dictionary_ids"].([]any)
-			if !ok || len(ids) != 1 || ids[0] != float64(3) {
-				t.Fatalf("dictionary_ids = %#v", entry["dictionary_ids"])
+			if !ok || len(ids) != 1 || ids[0] != float64(targetID) {
+				t.Fatalf("dictionary_ids = %#v, want [%d]", entry["dictionary_ids"], targetID)
 			}
 			wantMessage := fmt.Sprintf("dictionary %s saved but cache invalidation failed after 3 attempts in %dms: redis unavailable", operation, int64(duration))
 			if entry["msg"] != wantMessage {
@@ -383,14 +443,14 @@ func TestCommittedWritesSurviveCacheFailure(t *testing.T) {
 }
 
 func TestInvalidationRetriesWithIndependentDeadline(t *testing.T) {
+	t.Parallel()
 	for _, succeedsAt := range []int{1, 2, 3, 0} {
 		t.Run(fmt.Sprint(succeedsAt), func(t *testing.T) {
-			m, _, _ := newTestModule(t)
 			type traceKey struct{}
 			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), traceKey{}, "trace"))
 			cancel()
 			attempts := 0
-			m.cache = &faultValueCache{invalidate: func(ctx context.Context) error {
+			m := &Module{cache: &faultValueCache{invalidate: func(ctx context.Context) error {
 				attempts++
 				if ctx.Err() != nil || ctx.Value(traceKey{}) != "trace" {
 					t.Fatal("request cancellation or trace propagation is wrong")
@@ -407,7 +467,7 @@ func TestInvalidationRetriesWithIndependentDeadline(t *testing.T) {
 					return ctx.Err()
 				}
 				return errors.New("temporary failure")
-			}}
+			}}}
 			started := time.Now()
 			m.invalidate(ctx, "update", 1)
 			want := succeedsAt
@@ -425,28 +485,18 @@ func TestInvalidationRetriesWithIndependentDeadline(t *testing.T) {
 }
 
 func TestDatabaseFailureDoesNotInvalidate(t *testing.T) {
+	t.Parallel()
 	for _, operation := range []string{"create", "update", "delete"} {
 		t.Run(operation, func(t *testing.T) {
-			m, cache, mock := newTestModule(t)
+			m, cache, _ := newTestModuleWithStore(t, dbtest.OpenRaw(t))
 			var err error
 			switch operation {
 			case "create":
-				mock.ExpectBegin()
-				mock.ExpectQuery("INSERT INTO t_dictionary").WithArgs(anySQLArgs{}).WillReturnRows(pgxmock.NewRows([]string{"id"}).AddRow(1))
-				expectDictionaryGet(mock, 1, "TEST", "Test", `[]`, true)
-				mock.ExpectCommit().WillReturnError(errors.New("commit failed"))
 				_, err = m.Create(t.Context(), CreateDictionaryInput{Key: "TEST", Name: "Test", Value: json.RawMessage(`[]`)})
 			case "update":
-				mock.ExpectBegin()
-				mock.ExpectExec("UPDATE t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(errors.New("write failed"))
-				mock.ExpectRollback()
 				name := "Updated"
 				_, err = m.Update(t.Context(), 1, UpdateDictionaryInput{Name: &name})
 			case "delete":
-				mock.ExpectBegin()
-				expectCatalogTarget(mock, false, 1)
-				mock.ExpectExec("DELETE FROM t_dictionary").WithArgs(anySQLArgs{}).WillReturnError(errors.New("write failed"))
-				mock.ExpectRollback()
 				err = m.Delete(t.Context(), 1)
 			}
 			if err == nil || cache.invalidations != 0 {
@@ -460,11 +510,23 @@ func TestDictionaryReadCacheFailures(t *testing.T) {
 	for _, read := range []string{"value", "record"} {
 		for _, failure := range []string{"load", "store", "corrupt", "database"} {
 			t.Run(read+"/"+failure, func(t *testing.T) {
-				m, _, mock := newTestModule(t)
+				var m *Module
+				var targetID int64 = 1
+				if failure == "database" {
+					m, _, _ = newTestModuleWithStore(t, dbtest.OpenRaw(t))
+				} else {
+					m, _, _ = newTestModule(t)
+					created, err := m.Create(t.Context(), CreateDictionaryInput{Key: "CACHE_FAIL_TEST", Name: "Test", Value: json.RawMessage(`[1]`)})
+					if err != nil {
+						t.Fatal(err)
+					}
+					targetID = created.ID
+				}
 				var logs bytes.Buffer
 				previous := slog.Default()
 				slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
 				defer slog.SetDefault(previous)
+
 				stores := 0
 				m.cache = &faultValueCache{
 					load: func(context.Context, string) (string, bool, string, error) {
@@ -478,7 +540,7 @@ func TestDictionaryReadCacheFailures(t *testing.T) {
 					},
 					store: func(_ context.Context, _, _ string, version string, ttl time.Duration) error {
 						stores++
-						if version != "7" || ttl != CacheTTL {
+						if version != "7" || ttl != 10*time.Minute {
 							t.Fatalf("refill version = %s, ttl = %s", version, ttl)
 						}
 						if failure == "store" {
@@ -487,27 +549,17 @@ func TestDictionaryReadCacheFailures(t *testing.T) {
 						return nil
 					},
 				}
+
 				var err error
 				if read == "value" {
-					query := mock.ExpectQuery("SELECT value FROM t_dictionary").WithArgs("TEST")
-					if failure == "database" {
-						query.WillReturnError(errors.New("db down"))
-					} else {
-						query.WillReturnRows(pgxmock.NewRows([]string{"value"}).AddRow([]byte(`[1]`)))
-					}
 					var value json.RawMessage
-					value, err = m.DictionaryValue(t.Context(), "TEST")
+					value, err = m.DictionaryValue(t.Context(), "CACHE_FAIL_TEST")
 					if failure != "database" && string(value) != `[1]` {
 						t.Fatalf("value = %s", value)
 					}
 				} else {
-					if failure == "database" {
-						mock.ExpectQuery("SELECT .* FROM t_dictionary WHERE id").WithArgs(anySQLArgs{}).WillReturnError(errors.New("db down"))
-					} else {
-						expectDictionaryGet(mock, 1, "TEST", "Test", `[1]`, true)
-					}
 					var hit bool
-					_, hit, err = m.getCached(t.Context(), 1)
+					_, hit, err = m.getCached(t.Context(), targetID)
 					if hit {
 						t.Fatal("database response marked as cache hit")
 					}
@@ -534,7 +586,7 @@ func TestDictionaryReadCacheFailures(t *testing.T) {
 					if entry["operation"] != operation || entry["cache_kind"] != read || entry["outcome"] != "failure" || entry["error"] != "redis down" {
 						t.Fatalf("cache warning fields: %#v", entry)
 					}
-					if read == "record" && entry["dictionary_id"] != float64(1) {
+					if read == "record" && entry["dictionary_id"] != float64(targetID) {
 						t.Fatalf("dictionary_id is not numeric: %#v", entry["dictionary_id"])
 					}
 					if message, ok := entry["msg"].(string); !ok || !strings.Contains(message, "cache failed: redis down") {
@@ -549,64 +601,43 @@ func TestDictionaryReadCacheFailures(t *testing.T) {
 }
 
 func TestDictionaryCacheTTLAndGeneration(t *testing.T) {
-	m, cache, mock := newTestModule(t)
-	expectDictionaryGet(mock, 1, "TEST", "Old", `[1]`, true)
-	if _, hit, err := m.getCached(t.Context(), 1); err != nil || hit {
+	t.Parallel()
+	m, cache, store := newTestModule(t)
+	ctx := t.Context()
+
+	created, err := m.Create(ctx, CreateDictionaryInput{Key: "TTL_TEST", Name: "Old", Value: json.RawMessage(`[1]`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hit, err := m.getCached(ctx, created.ID); err != nil || hit {
 		t.Fatalf("first read: %v %v", hit, err)
 	}
-	if _, hit, err := m.getCached(t.Context(), 1); err != nil || !hit {
+	if _, hit, err := m.getCached(ctx, created.ID); err != nil || !hit {
 		t.Fatalf("cached read: %v %v", hit, err)
 	}
+
+	recordKey := fmt.Sprintf("record:%d", created.ID)
 	memory := cache.ValueCache.(*memoryValueCache)
 	memory.mu.Lock()
-	stale := memory.values["record:1"]
+	stale := memory.values[recordKey]
 	expired := stale
 	expired.expiresAt = time.Now().Add(-time.Second)
-	memory.values["record:1"] = expired
+	memory.values[recordKey] = expired
 	memory.mu.Unlock()
-	expectDictionaryGet(mock, 1, "TEST", "Fresh", `[2]`, true)
-	value, hit, err := m.getCached(t.Context(), 1)
+
+	dbtest.Exec(t, store, `UPDATE t_dictionary SET name = 'Fresh', value = '[2]'::jsonb WHERE id = $1`, created.ID)
+	value, hit, err := m.getCached(ctx, created.ID)
 	if err != nil || hit || value.Name != "Fresh" {
 		t.Fatalf("expired read: %#v %v %v", value, hit, err)
 	}
-	m.invalidate(t.Context(), "update", 1)
-	if err := memory.Store(t.Context(), "record:1", stale.value, "0", CacheTTL); err != nil {
+
+	m.invalidate(ctx, "update", created.ID)
+	if err := memory.Store(ctx, recordKey, stale.value, "0", 10*time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	expectDictionaryGet(mock, 1, "TEST", "New generation", `[3]`, true)
-	value, hit, err = m.getCached(t.Context(), 1)
+	dbtest.Exec(t, store, `UPDATE t_dictionary SET name = 'New generation', value = '[3]'::jsonb WHERE id = $1`, created.ID)
+	value, hit, err = m.getCached(ctx, created.ID)
 	if err != nil || hit || value.Name != "New generation" {
 		t.Fatalf("stale refill: %#v %v %v", value, hit, err)
 	}
-}
-
-type anySQLArgs struct{}
-
-func (anySQLArgs) RewriteQuery(_ context.Context, _ *pgx.Conn, sql string, _ []any) (string, []any, error) {
-	maxIndex := 0
-	inQuote := false
-	for index := 0; index < len(sql); index++ {
-		if sql[index] == '\'' {
-			inQuote = !inQuote
-			continue
-		}
-		if inQuote || sql[index] != '$' {
-			continue
-		}
-		value := 0
-		digits := 0
-		for index+1 < len(sql) && sql[index+1] >= '0' && sql[index+1] <= '9' {
-			index++
-			digits++
-			value = value*10 + int(sql[index]-'0')
-		}
-		if digits > 0 && value > maxIndex {
-			maxIndex = value
-		}
-	}
-	args := make([]any, maxIndex)
-	for index := range args {
-		args[index] = pgxmock.AnyArg()
-	}
-	return sql, args, nil
 }

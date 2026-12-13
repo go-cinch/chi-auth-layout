@@ -21,17 +21,10 @@ func MigrateConvertedResourceConfig(before, after localization.ResourceCatalog, 
 	}
 	changed := false
 	var bindings []ResourceBinding
-	_, multiple := config["bindings"]
-	if multiple {
-		if err := json.Unmarshal(config["bindings"], &bindings); err != nil {
+	if rawBindings, exists := config["bindings"]; exists {
+		if err := json.Unmarshal(rawBindings, &bindings); err != nil {
 			return nil, false, err
 		}
-	} else if _, legacy := config["resource_key"]; legacy {
-		var binding ResourceBinding
-		if err := json.Unmarshal(raw, &binding); err != nil {
-			return nil, false, err
-		}
-		bindings = []ResourceBinding{binding}
 	}
 	migrated := []ResourceBinding{}
 	for _, binding := range bindings {
@@ -56,11 +49,6 @@ func MigrateConvertedResourceConfig(before, after localization.ResourceCatalog, 
 			return nil, false, err
 		}
 		config["bindings"] = encoded
-		if !multiple {
-			delete(config, "resource_key")
-			delete(config, "operation")
-			delete(config, "feature_keys")
-		}
 	}
 	var builtin string
 	if value, exists := config["builtin"]; exists {

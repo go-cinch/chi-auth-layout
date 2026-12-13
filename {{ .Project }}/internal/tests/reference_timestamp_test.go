@@ -11,6 +11,7 @@ import (
 )
 
 func TestDeletedReferencesUpdateTimestampsAtomically(t *testing.T) {
+	t.Parallel()
 	for _, target := range []string{"role", "user"} {
 		for _, fail := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/rollback=%t", target, fail), func(t *testing.T) {
@@ -26,7 +27,7 @@ func TestDeletedReferencesUpdateTimestampsAtomically(t *testing.T) {
 				exec(`INSERT INTO t_role(id,name,word) VALUES (900001,'Reference test','reference-test');
 UPDATE t_user SET role_id=900001, created_at=1000, updated_at=2000 WHERE id=1;
 INSERT INTO t_msg(id,created_at,updated_at,title,content,type,scope,sender_id)
-VALUES (900001,1000,2000,'Reference test','Body','notice','all',1)`)
+VALUES (900001,1000,2000,'Reference test','Body',2,2,1)`)
 				if fail {
 					exec(`CREATE FUNCTION reject_test_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected delete failure'; END; $$`)
 					exec("CREATE TRIGGER reject_test_delete BEFORE DELETE ON t_" + target + " FOR EACH ROW EXECUTE FUNCTION reject_test_delete()")

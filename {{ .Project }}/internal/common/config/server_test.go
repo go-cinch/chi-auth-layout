@@ -17,7 +17,6 @@ func TestServerNamespace(t *testing.T) {
 	}
 	t.Setenv("SERVICE_SERVER_ENV", "prod")
 	t.Setenv("SERVICE_SERVER_NAME", "billing")
-	t.Setenv("SERVICE_REDIS_PREFIX", "ignored:legacy:")
 	cfg, overrides, err := LoadDir(dir)
 	if err != nil || cfg.ValidateServer() != nil || cfg.RedisPrefix() != "prod:billing:" || len(overrides) != 2 {
 		t.Fatal("derived namespace", err)

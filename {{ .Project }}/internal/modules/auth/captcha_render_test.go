@@ -13,6 +13,7 @@ import (
 )
 
 func TestDrawRotatedGlyphBlendsCoverage(t *testing.T) {
+	t.Parallel()
 	canvas := image.NewRGBA(image.Rect(0, 0, 7, 7))
 	draw.Draw(canvas, canvas.Bounds(), image.White, image.Point{}, draw.Src)
 	glyph := image.NewAlpha(image.Rect(0, 0, 3, 3))
@@ -27,6 +28,7 @@ func TestDrawRotatedGlyphBlendsCoverage(t *testing.T) {
 }
 
 func TestDrawRotatedGlyphSmoothsBothTiltDirections(t *testing.T) {
+	t.Parallel()
 	glyph := image.NewAlpha(image.Rect(0, 0, 9, 9))
 	draw.Draw(glyph, image.Rect(3, 1, 6, 8), image.Opaque, image.Point{}, draw.Src)
 	for _, angle := range []int{-30, 30} {
@@ -57,6 +59,7 @@ func TestDrawRotatedGlyphSmoothsBothTiltDirections(t *testing.T) {
 }
 
 func TestDrawRotatedGlyphClipsAndCompositesAlpha(t *testing.T) {
+	t.Parallel()
 	canvas := image.NewRGBA(image.Rect(5, 5, 8, 8))
 	glyph := image.NewAlpha(image.Rect(10, 10, 13, 13))
 	draw.Draw(glyph, glyph.Bounds(), image.Opaque, image.Point{}, draw.Src)
@@ -67,6 +70,7 @@ func TestDrawRotatedGlyphClipsAndCompositesAlpha(t *testing.T) {
 }
 
 func TestPointCaptchaUsesRequestLocale(t *testing.T) {
+	t.Parallel()
 	for _, test := range []struct {
 		name       string
 		ctx        context.Context
@@ -96,6 +100,7 @@ func TestPointCaptchaUsesRequestLocale(t *testing.T) {
 }
 
 func TestPointCaptchaRandomCountsIncludeConfiguredBounds(t *testing.T) {
+	t.Parallel()
 	manager := newPointCaptchaTestManager(t, NewMemoryPointCaptchaStore())
 	for _, test := range []struct {
 		name                    string
@@ -116,6 +121,7 @@ func TestPointCaptchaRandomCountsIncludeConfiguredBounds(t *testing.T) {
 }
 
 func TestPointCaptchaPositionsDoNotOverlap(t *testing.T) {
+	t.Parallel()
 	manager := newPointCaptchaTestManager(t, NewMemoryPointCaptchaStore())
 	dimensions := []image.Point{
 		image.Pt(32, 32), image.Pt(31, 30), image.Pt(30, 31), image.Pt(29, 32),
@@ -144,6 +150,7 @@ func TestPointCaptchaPositionsDoNotOverlap(t *testing.T) {
 }
 
 func TestPointCaptchaGlyphsSupportBidirectionalTilt(t *testing.T) {
+	t.Parallel()
 	hasLeft, hasRight := false, false
 	manager := newPointCaptchaTestManager(t, NewMemoryPointCaptchaStore())
 	for range 200 {
@@ -177,6 +184,7 @@ func TestPointCaptchaGlyphsSupportBidirectionalTilt(t *testing.T) {
 }
 
 func TestPointCaptchaChineseGlyphSizeFitsMinimumCanvas(t *testing.T) {
+	t.Parallel()
 	manager, err := NewPointCaptcha(NewMemoryPointCaptchaStore(), newPointCaptchaTestDictionary(), 1, time.Minute, 240, 140, 20, false)
 	if err != nil {
 		t.Fatal(err)

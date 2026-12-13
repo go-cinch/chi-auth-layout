@@ -11,18 +11,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
-	"{{ .Computed.module_name_final }}/internal/common/report"
-	"{{ .Computed.module_name_final }}/internal/modules/localization"
-
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
+	"{{ .Computed.module_name_final }}/internal/common/report"
+	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 )
-
-const CacheTTL = 10 * time.Minute
 
 var (
 	ErrNotFound         = apperror.New("DICTIONARY_NOT_FOUND", "dictionary not found")
@@ -88,28 +86,14 @@ func (c *memoryValueCache) Invalidate(_ context.Context) error {
 	return nil
 }
 
-type CatalogSource interface {
-	CanonicalCatalog([]byte) ([]byte, error)
-	Current() localization.Catalog
-	Install([]byte) error
-	Reset()
-}
-
 type Module struct {
-	resourcePermissions ResourcePermissions
-	catalogSource       CatalogSource
-	permissionGroups    PermissionGroups
-	administration      PermissionAdministration
-	localizationGate    chan struct{}
-	localizationEnabled bool
-	localizationRaw     []byte
-	store               *db.Store
-	cache               ValueCache
-	ttl                 time.Duration
-	limits              pagination.Limits
+	store  *db.Store
+	cache  ValueCache
+	ttl    time.Duration
+	limits pagination.Limits
 }
 
-func New(store *db.Store, cache ValueCache, ttl time.Duration, limits pagination.Limits, catalog CatalogSource) (*Module, error) {
+func New(store *db.Store, cache ValueCache, ttl time.Duration, limits pagination.Limits) (*Module, error) {
 	if store == nil || store.DB == nil {
 		return nil, errors.New("dictionary database is required")
 	}
@@ -119,13 +103,17 @@ func New(store *db.Store, cache ValueCache, ttl time.Duration, limits pagination
 	if ttl <= 0 {
 		return nil, errors.New("dictionary cache ttl must be positive")
 	}
-	return &Module{catalogSource: catalog, store: store, cache: cache, ttl: ttl, limits: limits, localizationGate: make(chan struct{}, 1)}, nil
+	return &Module{store: store, cache: cache, ttl: ttl, limits: limits}, nil
 }
 
 // DictionaryValue returns an enabled dictionary's arbitrary JSON value.
 func (m *Module) DictionaryValue(ctx context.Context, key string) (json.RawMessage, error) {
 	key = strings.TrimSpace(key)
-	value, hit, version, cacheErr := m.cache.Load(ctx, key)
+	if strings.ContainsRune(key, 0) {
+		return nil, ErrInvalid
+	}
+	cacheKey := "value:" + key
+	value, hit, version, cacheErr := m.cache.Load(ctx, cacheKey)
 	if cacheErr != nil {
 		slog.WarnContext(ctx, "read dictionary cache failed: "+cacheErr.Error(), "operation", "read_dictionary_cache", "outcome", "failure", "error", cacheErr, "cache_kind", "value")
 	} else if hit && json.Valid([]byte(value)) {
@@ -141,7 +129,7 @@ func (m *Module) DictionaryValue(ctx context.Context, key string) (json.RawMessa
 		return nil, errors.New("stored dictionary value is invalid JSON")
 	}
 	if cacheErr == nil {
-		if err := m.cache.Store(ctx, key, string(raw), version, m.ttl); err != nil {
+		if err := m.cache.Store(ctx, cacheKey, string(raw), version, m.ttl); err != nil {
 			slog.WarnContext(ctx, "write dictionary cache failed: "+err.Error(), "operation", "write_dictionary_cache", "outcome", "failure", "error", err, "cache_kind", "value")
 		}
 	}
@@ -153,11 +141,6 @@ func (m *Module) DictionaryValue(ctx context.Context, key string) (json.RawMessa
 func (m *Module) invalidate(ctx context.Context, operation string, ids ...int64) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
 	defer cancel()
-	defer func() {
-		refreshCtx, refreshCancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer refreshCancel()
-		m.refreshLocalizationAfterWrite(refreshCtx)
-	}()
 	started := time.Now()
 	var lastErr error
 	attempts := 0
@@ -196,6 +179,7 @@ type Dictionary struct {
 	ID             int64           `json:"id"`
 	CreatedAt      int64           `json:"created_at"`
 	UpdatedAt      int64           `json:"updated_at"`
+	Revision       int32           `json:"revision"`
 	Key            string          `json:"key"`
 	Name           string          `json:"name"`
 	Value          json.RawMessage `json:"value"`
@@ -214,15 +198,12 @@ type CreateDictionaryInput struct {
 // UpdateDictionaryInput uses a nil RawMessage for an omitted JSON field.
 // An explicit JSON null is kept as the bytes "null".
 type UpdateDictionaryInput struct {
-	ExpectedValue   json.RawMessage   `json:"expected_value,omitempty"`
-	GroupRenames    map[string]string `json:"group_renames,omitempty"`
-	ResourceRenames map[string]string `json:"resource_renames,omitempty"`
-	FeatureRenames  map[string]string `json:"feature_renames,omitempty"`
-	Key             *string           `json:"key,omitempty"`
-	Name            *string           `json:"name,omitempty"`
-	Value           json.RawMessage   `json:"value,omitempty"`
-	Description     *string           `json:"description,omitempty"`
-	Enabled         *bool             `json:"enabled,omitempty"`
+	ExpectedRevision *int32          `json:"expected_revision,omitempty"`
+	Key              *string         `json:"key,omitempty"`
+	Name             *string         `json:"name,omitempty"`
+	Value            json.RawMessage `json:"value,omitempty"`
+	Description      *string         `json:"description,omitempty"`
+	Enabled          *bool           `json:"enabled,omitempty"`
 }
 
 type ListDictionariesInput struct {
@@ -241,13 +222,8 @@ type ListDictionariesResult struct {
 	PageSize int32        `json:"s"`
 }
 
-func (m *Module) Get(ctx context.Context, id int64) (*Dictionary, error) {
-	value, _, err := m.getCached(ctx, id)
-	return value, err
-}
-
 // getCached reports a hit only when a complete, valid record came from cache.
-// Record keys are separate from the uppercase keys used by DictionaryValue.
+// Record keys ("record:<id>") are separate from value keys ("value:<key>") used by DictionaryValue.
 func (m *Module) getCached(ctx context.Context, id int64) (*Dictionary, bool, error) {
 	if id <= 0 {
 		return nil, false, ErrInvalid
@@ -279,10 +255,10 @@ func (m *Module) getCached(ctx context.Context, id int64) (*Dictionary, bool, er
 }
 
 func get(ctx context.Context, executor db.SQLExecutor, id int64) (*Dictionary, error) {
-	const query = `SELECT id, created_at, updated_at, dictionary_key, name, value, description, enabled FROM t_dictionary WHERE id = $1`
+	const query = `SELECT id, created_at, updated_at, revision, dictionary_key, name, value, description, enabled FROM t_dictionary WHERE id = $1`
 	var value Dictionary
 	var createdAt, updatedAt int64
-	err := executor.QueryRow(ctx, query, id).Scan(&value.ID, &createdAt, &updatedAt, &value.Key, &value.Name, &value.Value, &value.Description, &value.Enabled)
+	err := executor.QueryRow(ctx, query, id).Scan(&value.ID, &createdAt, &updatedAt, &value.Revision, &value.Key, &value.Name, &value.Value, &value.Description, &value.Enabled)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -296,35 +272,26 @@ func get(ctx context.Context, executor db.SQLExecutor, id int64) (*Dictionary, e
 
 func (m *Module) Create(ctx context.Context, input CreateDictionaryInput) (*Dictionary, error) {
 	input.Key = strings.TrimSpace(input.Key)
-	if input.Key == LocalizationKey {
+	if IsProtectedPreferenceKey(input.Key) || IsProtectedSystemKey(input.Key) {
 		return nil, ErrCatalogProtected
 	}
 	input.Name = strings.TrimSpace(input.Name)
 	input.Description = strings.TrimSpace(input.Description)
-	if !validKey(input.Key) || input.Name == "" || len(input.Name) > 100 || len(input.Description) > 2000 || !validValue(input.Value) {
+	if !validKey(input.Key) || input.Name == "" || strings.ContainsRune(input.Name, 0) || utf8.RuneCountInString(input.Name) > 100 || strings.ContainsRune(input.Description, 0) || utf8.RuneCountInString(input.Description) > 2000 || !validValue(input.Value) {
 		return nil, ErrInvalid
 	}
-	candidate := &Dictionary{Key: input.Key, Value: input.Value}
-	if err := m.prepareValue(candidate); err != nil {
-		return nil, err
-	}
-	input.Value = candidate.Value
 	enabled := true
 	if input.Enabled != nil {
 		enabled = *input.Enabled
 	}
 	var value *Dictionary
 	err := m.store.MutationTx(ctx, func(ctx context.Context) error {
-		now := time.Now().UnixMilli()
 		var id int64
-		err := m.store.SQL(ctx).QueryRow(ctx, `INSERT INTO t_dictionary (created_at, updated_at, dictionary_key, name, value, description, enabled) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7) RETURNING id`, now, now, input.Key, input.Name, string(input.Value), input.Description, enabled).Scan(&id)
+		err := m.store.SQL(ctx).QueryRow(ctx, `INSERT INTO t_dictionary (dictionary_key, name, value, description, enabled) VALUES ($1, $2, $3::jsonb, $4, $5) RETURNING id`, input.Key, input.Name, string(input.Value), input.Description, enabled).Scan(&id)
 		if err != nil {
 			return mapWriteError(err)
 		}
 		value, err = get(ctx, m.store.SQL(ctx), id)
-		if err == nil {
-			err = m.prepareValue(value)
-		}
 		return err
 	})
 	if err != nil {
@@ -349,22 +316,22 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateDictionaryInp
 		if err := input.validate(); err != nil {
 			return err
 		}
-		// Compare JSONB semantically under the row lock, in the write transaction.
+		// Compare revision under the row lock in the write transaction.
 		// A concurrent update after the editor's preflight must not be overwritten.
-		if input.ExpectedValue != nil {
+		if input.ExpectedRevision != nil {
 			var matches bool
-			err := m.store.SQL(ctx).QueryRow(ctx, `SELECT value = $2::jsonb FROM t_dictionary WHERE id = $1 FOR UPDATE`, id, string(input.ExpectedValue)).Scan(&matches)
-			if errors.Is(err, pgx.ErrNoRows) {
+			checkErr := m.store.SQL(ctx).QueryRow(ctx, `SELECT revision = $2 FROM t_dictionary WHERE id = $1 FOR UPDATE`, id, *input.ExpectedRevision).Scan(&matches)
+			if errors.Is(checkErr, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
-			if err != nil {
-				return err
+			if checkErr != nil {
+				return checkErr
 			}
 			if !matches {
 				return ErrVersionConflict
 			}
 		}
-		sets := make([]string, 0, 6)
+		sets := make([]string, 0, 7)
 		args := make([]any, 0, 7)
 		add := func(column string, field any) {
 			args = append(args, field)
@@ -386,7 +353,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateDictionaryInp
 		if input.Enabled != nil {
 			add("enabled", *input.Enabled)
 		}
-		add("updated_at", time.Now().UnixMilli())
+		sets = append(sets, "revision = revision + 1", "updated_at = "+db.NowMSExpr)
 		args = append(args, id)
 		query := "UPDATE t_dictionary SET " + strings.Join(sets, ", ") + " WHERE id = $" + strconv.Itoa(len(args))
 		result, err := m.store.SQL(ctx).Exec(ctx, query, args...)
@@ -398,7 +365,7 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateDictionaryInp
 			return ErrNotFound
 		}
 		value, err = get(ctx, m.store.SQL(ctx), id)
-		if err == nil && value.Key != LocalizationKey {
+		if err == nil {
 			err = m.prepareValue(value)
 		}
 		return err
@@ -414,9 +381,6 @@ func (m *Module) Update(ctx context.Context, id int64, input UpdateDictionaryInp
 }
 
 func (input *UpdateDictionaryInput) validate() error {
-	if len(input.GroupRenames) != 0 || len(input.ResourceRenames) != 0 || len(input.FeatureRenames) != 0 {
-		return ErrInvalid
-	}
 	if input.Key != nil {
 		value := strings.TrimSpace(*input.Key)
 		if !validKey(value) {
@@ -426,14 +390,14 @@ func (input *UpdateDictionaryInput) validate() error {
 	}
 	if input.Name != nil {
 		value := strings.TrimSpace(*input.Name)
-		if value == "" || len(value) > 100 {
+		if value == "" || strings.ContainsRune(value, 0) || utf8.RuneCountInString(value) > 100 {
 			return ErrInvalid
 		}
 		input.Name = &value
 	}
 	if input.Description != nil {
 		value := strings.TrimSpace(*input.Description)
-		if len(value) > 2000 {
+		if strings.ContainsRune(value, 0) || utf8.RuneCountInString(value) > 2000 {
 			return ErrInvalid
 		}
 		input.Description = &value
@@ -441,7 +405,7 @@ func (input *UpdateDictionaryInput) validate() error {
 	if input.Value != nil && !validValue(input.Value) {
 		return ErrInvalid
 	}
-	if input.ExpectedValue != nil && !validValue(input.ExpectedValue) {
+	if input.ExpectedRevision != nil && *input.ExpectedRevision <= 0 {
 		return ErrInvalid
 	}
 	return nil
@@ -478,6 +442,9 @@ func (m *Module) List(ctx context.Context, input ListDictionariesInput) (*ListDi
 	if err := input.Fields.Validate(listFields...); err != nil {
 		return nil, err
 	}
+	if strings.ContainsRune(input.Key, 0) || strings.ContainsRune(input.Name, 0) {
+		return nil, ErrInvalid
+	}
 	page, size, inRange := m.limits.Normalize(input.Page, input.PageSize)
 	value := &ListDictionariesResult{Items: make([]Dictionary, 0), Page: page, PageSize: size}
 	if !inRange {
@@ -491,32 +458,12 @@ func (m *Module) List(ctx context.Context, input ListDictionariesInput) (*ListDi
 	if offset >= value.Total {
 		return value, nil
 	}
-	if input.Fields != nil {
-		selectedArgs := append(args, size, offset)
-		items, err := report.ReadRecords(ctx, m.store.SQL(ctx), input.Fields, listProjection, " FROM t_dictionary"+where+" ORDER BY id DESC LIMIT $"+strconv.Itoa(len(selectedArgs)-1)+" OFFSET $"+strconv.Itoa(len(selectedArgs)), selectedArgs...)
-		value.Items = items
-		return value, err
-	}
 	args = append(args, size, offset)
-	query := "SELECT id, created_at, updated_at, dictionary_key, name, value, description, enabled FROM t_dictionary" + where + " ORDER BY id DESC LIMIT $" + strconv.Itoa(len(args)-1) + " OFFSET $" + strconv.Itoa(len(args))
-	rows, err := m.store.SQL(ctx).Query(ctx, query, args...)
+	items, err := report.ReadRecords(ctx, m.store.SQL(ctx), input.Fields, listProjection, " FROM t_dictionary"+where+" ORDER BY id DESC LIMIT $"+strconv.Itoa(len(args)-1)+" OFFSET $"+strconv.Itoa(len(args)), args...)
 	if err != nil {
 		return nil, fmt.Errorf("list dictionaries: %w", err)
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var item Dictionary
-		var createdAt, updatedAt int64
-		if err := rows.Scan(&item.ID, &createdAt, &updatedAt, &item.Key, &item.Name, &item.Value, &item.Description, &item.Enabled); err != nil {
-			return nil, fmt.Errorf("scan dictionary: %w", err)
-		}
-		item.CreatedAt = createdAt
-		item.UpdatedAt = updatedAt
-		value.Items = append(value.Items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("list dictionaries: %w", err)
-	}
+	value.Items = items
 	return value, nil
 }
 
@@ -544,19 +491,8 @@ func filters(input ListDictionariesInput) (string, []any) {
 }
 
 func (m *Module) prepareValue(value *Dictionary) error {
-	switch value.Key {
-	case LocalizationKey:
-		return m.prepareLocalization(value)
-	case TimezoneDictionaryKey:
+	if value.Key == TimezoneDictionaryKey {
 		if _, err := ParseTimezoneCatalog(value.Value); err != nil {
-			return ErrInvalid
-		}
-	case ShadcnPreferenceDictionaryKey:
-		if _, err := ParseUIPreferenceDefaults(value.Value, ShadcnPreferenceClient); err != nil {
-			return ErrInvalid
-		}
-	case UIPreferenceDictionaryKey, ArtPreferenceDictionaryKey, TailPreferenceDictionaryKey:
-		if _, err := ParseUIPreferenceDefaults(value.Value); err != nil {
 			return ErrInvalid
 		}
 	}
@@ -568,7 +504,7 @@ func validKey(value string) bool {
 }
 
 func validValue(value json.RawMessage) bool {
-	return len(value) > 0 && len(value) <= 1<<20 && json.Valid(value)
+	return len(value) > 0 && len(value) <= 1<<20 && json.Valid(value) && !server.JSONContainsNUL(value)
 }
 
 func normalizeIDs(ids []int64) ([]int64, error) {
@@ -618,4 +554,41 @@ func (m *Module) requiredValue(ctx context.Context, key string) ([]byte, error) 
 		return nil, fmt.Errorf("%s: %w", key, ErrRequiredDisabled)
 	}
 	return raw, nil
+}
+
+func (m *Module) requiredValues(ctx context.Context, keys ...string) (map[string][]byte, error) {
+	rows, err := m.store.SQL(ctx).Query(ctx, `SELECT dictionary_key, value, enabled FROM t_dictionary WHERE dictionary_key = ANY($1)`, keys)
+	if err != nil {
+		return nil, fmt.Errorf("read dictionaries %v: %w", keys, err)
+	}
+	defer rows.Close()
+	type entry struct {
+		value   []byte
+		enabled bool
+	}
+	found := make(map[string]entry, len(keys))
+	for rows.Next() {
+		var key string
+		var raw []byte
+		var enabled bool
+		if err := rows.Scan(&key, &raw, &enabled); err != nil {
+			return nil, fmt.Errorf("scan dictionaries %v: %w", keys, err)
+		}
+		found[key] = entry{value: append([]byte(nil), raw...), enabled: enabled}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read dictionaries %v: %w", keys, err)
+	}
+	result := make(map[string][]byte, len(keys))
+	for _, key := range keys {
+		item, ok := found[key]
+		if !ok {
+			return nil, fmt.Errorf("%s: %w", key, ErrRequiredMissing)
+		}
+		if !item.enabled {
+			return nil, fmt.Errorf("%s: %w", key, ErrRequiredDisabled)
+		}
+		result[key] = item.value
+	}
+	return result, nil
 }

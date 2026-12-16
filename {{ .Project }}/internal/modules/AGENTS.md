@@ -151,7 +151,7 @@ HTTP bulk deletion uses comma-separated IDs.
 ### Pagination
 
 - Use `p` (page number) and `s` (page size) in HTTP{{ if .Computed.enable_grpc_final }} and Proto{{ end }} requests/responses.
-- Configure `maxP` and `maxS` in `conf/pagination.yml`; `maxP` defaults to 10000 and `maxS` defaults to 200. They are independent limits with no additional cap on `p * s` or the offset. Environment overrides are `SERVICE_PAGINATION_MAXP` and `SERVICE_PAGINATION_MAXS`.
+- Configure `maxP` and `maxS` in `conf/pagination.yml`; `maxP` defaults to 10000 and `maxS` defaults to 1000. They are independent limits with no additional cap on `p * s` or the offset. Environment overrides are `SERVICE_PAGINATION_MAXP` and `SERVICE_PAGINATION_MAXS`.
 - Inject `pagination.Limits` from `conf/pagination.yml` into business modules and use the same limits in generated documentation. HTTP validates parameter presence and format; business methods apply page-number and page-size limits.
 - Inspect `query["p"]` and `query["s"]` directly to distinguish omission from an explicitly supplied value. Each supplied parameter must have exactly one value that parses with `strconv.ParseInt(value, 10, 32)`. Reject duplicates, empty strings, non-integers, and integer overflow with HTTP 400.
 - Use Go pointers{{ if .Computed.enable_grpc_final }} and Proto `optional` fields{{ end }} to preserve presence. Omitted `p`/`s` select page 1 and size `min(1, maxS)`. Explicit zero, negative, or configured out-of-range `int32` values return an empty list without querying the database; these are range results, not format errors.

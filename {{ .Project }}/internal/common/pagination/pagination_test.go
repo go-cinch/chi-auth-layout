@@ -4,7 +4,7 @@ import "testing"
 
 func TestLimits(t *testing.T) {
 	limits, err := New(0, 0)
-	if err != nil || limits.MaxP != 10000 || limits.MaxS != 200 {
+	if err != nil || limits.MaxP != 10000 || limits.MaxS != 1000 {
 		t.Fatalf("defaults: %v %v", limits, err)
 	}
 	for _, bad := range [][2]int{

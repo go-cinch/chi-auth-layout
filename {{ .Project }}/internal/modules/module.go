@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"{{ .Computed.module_name_final }}/internal/common/auditctx"
 	"{{ .Computed.module_name_final }}/internal/common/i18n"
+	"{{ .Computed.module_name_final }}/internal/infra/jobs"
 {{- if .Computed.enable_grpc_final }}
 	"google.golang.org/grpc"
 {{- end }}
@@ -108,4 +109,10 @@ type HTTPAuthenticationPolicy interface {
 type HTTPSensitiveTargetPolicy interface {
 	HTTPModule
 	SensitiveHTTPTarget(method, target string) bool
+}
+
+// RiverModule registers PostgreSQL River workers, queues, and periodic jobs
+// for background and scheduled tasks.
+type RiverModule interface {
+	River(*jobs.Registry)
 }

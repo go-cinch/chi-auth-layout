@@ -16,10 +16,10 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"{{ .Computed.module_name_final }}/internal/common/apperror"
 	"{{ .Computed.module_name_final }}/internal/common/server"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
+	"{{ .Computed.module_name_final }}/internal/infra/jobs"
 )
 
 var (
@@ -73,17 +73,7 @@ type EmailCodes struct {
 	recoveryCipher         cipher.AEAD
 	sentQueue              *sentEmailQueue
 	enqueueJob             func(context.Context, river.JobArgs, *river.InsertOpts) error
-	auditHistoryCleanup    func(context.Context) error
-	msgHistoryCleanup      func(context.Context) error
 	sensitiveScanBatchSize int
-}
-
-func (e *EmailCodes) SetAuditHistoryCleanup(fn func(context.Context) error) {
-	e.auditHistoryCleanup = fn
-}
-
-func (e *EmailCodes) SetMsgHistoryCleanup(fn func(context.Context) error) {
-	e.msgHistoryCleanup = fn
 }
 
 type EmailCodeStatus struct {
@@ -135,21 +125,14 @@ func NewEmailCodes(store *db.Store, sender EmailSender, cfg EmailConfig, key str
 	if cfg.TestingQueueEndpoint && sender.Ready() {
 		sentQueue = newSentEmailQueue(cfg.TestingQueueToken)
 	}
-	riverClient, err := river.NewClient(riverpgxv5.New(nil), &river.Config{})
+	enqueueJob, err := jobs.NewTxInserter(store)
 	if err != nil {
 		return nil, err
 	}
 	cfg.TestingQueueToken = ""
 	result := &EmailCodes{
 		store: store, sender: sender, config: cfg, key: []byte(key), sentQueue: sentQueue,
-		enqueueJob: func(ctx context.Context, args river.JobArgs, opts *river.InsertOpts) error {
-			tx, ok := store.SQL(ctx).(pgx.Tx)
-			if !ok {
-				return errors.New("email delivery enqueue requires an active transaction")
-			}
-			_, err := riverClient.InsertTx(ctx, tx, args, opts)
-			return err
-		},
+		enqueueJob: enqueueJob,
 	}
 	return result, nil
 }

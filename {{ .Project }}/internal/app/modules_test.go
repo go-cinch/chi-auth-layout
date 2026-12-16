@@ -50,11 +50,19 @@ func TestGeneratedModulesReuseBusinessInstances(t *testing.T) {
 		"/user":          a.userModule,
 		"/user-group":    a.groupModule,
 	}
+	wantRiver := map[modules.RiverModule]bool{
+		a.auditModule: true,
+		a.authModule:  true,
+		a.msgModule:   true,
+	}
 	// Rebuilding the transport registry must never rebuild a business module.
 	for range 2 {
-		registered {{ if .Computed.enable_grpc_final }}, _ {{ end }} := a.generatedModules()
+		registered{{ if .Computed.enable_grpc_final }}, _{{ end }}, riverRegistered := a.generatedModules()
 		if len(registered) != len(want) {
 			t.Fatalf("registered %d modules, want %d", len(registered), len(want))
+		}
+		if len(riverRegistered) != len(wantRiver) {
+			t.Fatalf("registered %d river modules, want %d", len(riverRegistered), len(wantRiver))
 		}
 		seen := make(map[string]bool)
 		for _, module := range registered {
@@ -65,6 +73,16 @@ func TestGeneratedModulesReuseBusinessInstances(t *testing.T) {
 			seen[name] = true
 			if module != want[name] {
 				t.Errorf("%s registered a different instance: got %p, want %p", name, module, want[name])
+			}
+		}
+		seenRiver := make(map[modules.RiverModule]bool)
+		for _, module := range riverRegistered {
+			if seenRiver[module] {
+				t.Fatalf("duplicate river module %T", module)
+			}
+			seenRiver[module] = true
+			if !wantRiver[module] {
+				t.Errorf("unexpected river module instance: %T (%p)", module, module)
 			}
 		}
 	}
@@ -79,7 +97,7 @@ func TestBusinessModuleWiring(t *testing.T) {
 	a.wireBusinessModules()
 	cfg := &config.Config{}
 	cfg.Idempotency.TTL = time.Minute
-	mounted {{ if .Computed.enable_grpc_final }}, _ {{ end }} := a.generatedModules()
+	mounted{{ if .Computed.enable_grpc_final }}, _{{ end }}, _ := a.generatedModules()
 	router, err := a.newRouter(cfg, mounted)
 	if err != nil {
 		t.Fatal(err)
@@ -150,7 +168,7 @@ func TestRecordAllRegisteredRoutes(t *testing.T) {
 	}
 	application.wireBusinessModules()
 
-	mounted {{ if .Computed.enable_grpc_final }}, _ {{ end }} := application.generatedModules()
+	mounted{{ if .Computed.enable_grpc_final }}, _{{ end }}, _ := application.generatedModules()
 {{- if .Computed.enable_health_check_final }}
 	mounted = append([]modules.HTTPModule{server.NewHealth()}, mounted...)
 {{- end }}

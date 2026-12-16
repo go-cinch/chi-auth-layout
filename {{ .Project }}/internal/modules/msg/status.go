@@ -3,9 +3,11 @@ package msg
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/riverqueue/river"
 )
 
 // UnreadStatus is a compact snapshot, independent of inbox pagination. The same
@@ -259,16 +261,19 @@ func (m *Module) addStatus(ctx context.Context, users []int64, published int64, 
 }
 
 const (
-	expireStatusBatchSize  = 100
-	maxExpireStatusBatches = 10
+	expireStatusBatchSize       = 100
+	maxExpireStatusBatches      = 10
+	expireStatusSnoozeDelay     = 5 * time.Second
+	defaultExpireStatusInterval = 24 * time.Hour
 )
 
-// ExpireStatus bounds each background sweep for scheduled publication and expiry
-// deadlines. Locking candidates directly with FOR UPDATE SKIP LOCKED lets multiple
-// replicas claim disjoint batches without contending or rewriting inactive users
-// whose stale broadcast_version is repaired lazily on Status access.
+// ExpireStatus bounds each River maintenance sweep for scheduled publication and expiry
+// deadlines. Locking candidates directly with FOR UPDATE SKIP LOCKED lets concurrent
+// executions skip busy rows without contending or rewriting inactive users whose stale
+// broadcast_version is repaired lazily on Status access. When all batches are full, it
+// returns river.JobSnooze so River continues draining remaining rows cleanly.
 func (m *Module) ExpireStatus(ctx context.Context) error {
-	for range maxExpireStatusBatches {
+	for batch := range maxExpireStatusBatches {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -303,6 +308,9 @@ func (m *Module) ExpireStatus(ctx context.Context) error {
 		}
 		if processed < expireStatusBatchSize {
 			return nil
+		}
+		if batch == maxExpireStatusBatches-1 {
+			return river.JobSnooze(expireStatusSnoozeDelay)
 		}
 	}
 	return nil

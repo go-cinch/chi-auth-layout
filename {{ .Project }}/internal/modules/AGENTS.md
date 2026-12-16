@@ -44,6 +44,7 @@ Keep comparable behavior in consistently named files across sibling modules. The
 | `detail_fields.go` | Selected-field detail reads and their dependency loading; reuse list projections where their semantics match. |
 | `summary.go` | Management statistics and aggregates, distinct from lightweight association summaries. |
 | `enum.go` | Bidirectional mapping between PostgreSQL `SMALLINT` codes and canonical API/domain strings, plus code validation helpers. |
+| `jobs.go` | PostgreSQL River workers, queues, and periodic job schedules (`modules.RiverModule`). |
 
 - Preserve these names when reorganizing one module. Do not replace `list_fields.go` and `detail_fields.go` with a module-specific `fields.go`, or introduce a different list/lookup layout solely for local tidiness. Evaluate a new shared convention across affected sibling modules first; behavior-specific growth remains appropriate under the rules below.
 - Keep related business operations together in an existing behavior-named file, such as group queries and reconciliation in `groups.go`. Small cohesive files need not be merged just to reduce file count.
@@ -65,6 +66,7 @@ Keep comparable behavior in consistently named files across sibling modules. The
 {{ if .Computed.enable_grpc_final -}}
 - gRPC infrastructure integrates modules through `GRPCModule` and the optional `GRPCPermissionAuthorizer` and `GRPCSecurityPolicy` contracts in the same package.
 {{ end -}}
+- Scheduled and background job capabilities implement `modules.RiverModule` with `River(*jobs.Registry)` in `jobs.go`; `modulegen` discovers and wires them automatically into `internal/app/workers.go` via `internal/infra/jobs`. Cluster-level scheduled/periodic tasks must use PostgreSQL River (`river.NewPeriodicJob`, `UniqueOpts{ByPeriod: ...}`, `jobs.AddTimedWorker`), never hand-rolled `time.NewTicker` loops.
 
 ## HTTP
 

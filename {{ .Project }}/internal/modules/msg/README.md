@@ -73,10 +73,9 @@ status(user):
     transaction: lock user, repair in one MVCC snapshot, reread
   return count, latest timestamp and server observation time
 
-background refresh:
-  every 5 seconds drain up to 10 batches of 100 users with next_refresh_at <= now using FOR UPDATE SKIP LOCKED and repair due rows
+periodic expiry sweep (River job `msg_expire_status`):
+  runs at `msg.expireStatusInterval` (default `24h`, set `0s` to disable); drains up to 10 batches of 100 users with next_refresh_at <= now using FOR UPDATE SKIP LOCKED and snoozes to continue if more rows remain
   inactive users with stale broadcast_version are not rewritten in background; they repair lazily on Status access
-  each sweep has a 4-second deadline and stops with the application
 
 daily history cleanup (River job `msg_history_cleanup`):
   removes soft-withdrawn rows older than `msg.withdrawnRetentionDays` (default 7, 0 disables)

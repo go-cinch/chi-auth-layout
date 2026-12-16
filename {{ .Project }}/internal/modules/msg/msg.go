@@ -91,6 +91,7 @@ type Module struct {
 	broadcastExpiryDays    int
 	expiredRetentionDays   int
 	withdrawnRetentionDays int
+	expireStatusInterval   time.Duration
 }
 
 func New(store *db.Store, limits pagination.Limits) *Module {
@@ -100,7 +101,17 @@ func New(store *db.Store, limits pagination.Limits) *Module {
 		broadcastExpiryDays:    defaultBroadcastExpiryDays,
 		expiredRetentionDays:   defaultExpiredRetentionDays,
 		withdrawnRetentionDays: defaultWithdrawnRetentionDays,
+		expireStatusInterval:   defaultExpireStatusInterval,
 	}
+}
+
+func (m *Module) SetExpireStatusInterval(interval time.Duration) {
+	if interval <= 0 {
+		interval = 0
+	} else if interval < time.Second {
+		interval = time.Second
+	}
+	m.expireStatusInterval = interval
 }
 
 func (m *Module) SetBroadcastExpiryDays(days int) {

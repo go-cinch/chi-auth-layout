@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/riverqueue/river"
 	"{{ .Computed.module_name_final }}/internal/infra/db"
 	"{{ .Computed.module_name_final }}/internal/infra/db/dbtest"
 )
@@ -124,22 +125,34 @@ func TestExpireStatusAndMultiBatch(t *testing.T) {
 		t.Fatal("expected context.Canceled")
 	}
 
-	// Insert > expireStatusBatchSize (100) due users to exercise multi-batch FOR UPDATE SKIP LOCKED draining.
+	// Insert > maxExpireStatusBatches * expireStatusBatchSize (1000) due users to exercise
+	// multi-batch FOR UPDATE SKIP LOCKED draining and river.JobSnooze continuation.
 	dbtest.Exec(t, store, `
 INSERT INTO t_user (username, code, status)
 SELECT 'expuser' || i, 'EX' || lpad(i::text, 6, '0'), 1
-FROM generate_series(1, 105) AS i`)
+FROM generate_series(1, 1005) AS i`)
 	dbtest.Exec(t, store, `
 INSERT INTO t_user_msg_status (user_id, unread_count, latest_unread_at, next_refresh_at)
 SELECT id, 1, 1000, 1
 FROM t_user
 WHERE username LIKE 'expuser%'`)
 
-	if err := m.ExpireStatus(ctx); err != nil {
-		t.Fatalf("ExpireStatus multi-batch: %v", err)
+	var snooze *river.JobSnoozeError
+	if err := m.ExpireStatus(ctx); !errors.As(err, &snooze) {
+		t.Fatalf("ExpireStatus full batches = %v, want river.JobSnoozeError", err)
 	}
 
 	var remaining int64
+	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_user_msg_status WHERE next_refresh_at IS NOT NULL AND next_refresh_at <= 1`).Scan(&remaining); err != nil {
+		t.Fatal(err)
+	}
+	if remaining != 5 {
+		t.Fatalf("expected 5 due status rows remaining before snooze follow-up, got %d", remaining)
+	}
+
+	if err := m.ExpireStatus(ctx); err != nil {
+		t.Fatalf("ExpireStatus snooze follow-up: %v", err)
+	}
 	if err := store.DB.QueryRow(ctx, `SELECT COUNT(*) FROM t_user_msg_status WHERE next_refresh_at IS NOT NULL AND next_refresh_at <= 1`).Scan(&remaining); err != nil {
 		t.Fatal(err)
 	}

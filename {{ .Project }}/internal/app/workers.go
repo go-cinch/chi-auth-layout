@@ -5,20 +5,28 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
-{{- if .Computed.enable_trace_final }}
 
+{{- if .Computed.enable_trace_final }}
 	"{{ .Computed.module_name_final }}/internal/common/tracing"
 {{- end }}
+	"{{ .Computed.module_name_final }}/internal/infra/jobs"
 )
 
-// startWorkers starts background tasks after all listeners have been bound.
-// The returned function stops and joins them in reverse startup order.
+// startWorkers starts PostgreSQL River workers and process-local background loops
+// after all listeners have been bound. The returned function stops and joins them
+// in reverse startup order.
 func (a *Application) startWorkers(ctx context.Context) (func(), error) {
 	var stops []func()
-	if a.emailCodes != nil {
-		stop, err := a.emailCodes.StartWorkers(ctx)
+	if len(a.riverModules) > 0 {
+		registry := jobs.NewRegistry()
+		for _, module := range a.riverModules {
+			if module != nil {
+				module.River(registry)
+			}
+		}
+		stop, err := jobs.Start(ctx, a.db, registry)
 		if err != nil {
-			return nil, fmt.Errorf("start River email workers: %w", err)
+			return nil, fmt.Errorf("start River workers: %w", err)
 		}
 		stops = append(stops, stop)
 	}
@@ -33,39 +41,6 @@ func (a *Application) startWorkers(ctx context.Context) (func(), error) {
 		stops = append(stops, func() { cancel(); <-done })
 	}
 {{- end }}
-	if a.msgModule != nil {
-		workerCtx, stopWorker := context.WithCancel(ctx)
-		workerDone := make(chan struct{})
-		go func() {
-			defer close(workerDone)
-			ticker := time.NewTicker(5 * time.Second)
-			defer ticker.Stop()
-			for {
-				sweepCtx, cancel := context.WithTimeout(workerCtx, 4*time.Second)
-{{- if .Computed.enable_trace_final }}
-				sweepCtx, endTrace := tracing.StartWorker(sweepCtx, "message_expire_status")
-{{- end }}
-				err := a.msgModule.ExpireStatus(sweepCtx)
-{{- if .Computed.enable_trace_final }}
-				if workerCtx.Err() != nil {
-					endTrace(nil)
-				} else {
-					endTrace(err)
-				}
-{{- end }}
-				cancel()
-				if err != nil && workerCtx.Err() == nil {
-					slog.ErrorContext(sweepCtx, "refresh expired message status: "+err.Error(), slog.String("operation", "message_expire_status"), slog.String("outcome", "failure"), slog.Any("error", err))
-				}
-				select {
-				case <-workerCtx.Done():
-					return
-				case <-ticker.C:
-				}
-			}
-		}()
-		stops = append(stops, func() { stopWorker(); <-workerDone })
-	}
 	if a.metadataModule != nil && a.metadataRefreshInterval > 0 {
 		workerCtx, stopWorker := context.WithCancel(ctx)
 		workerDone := make(chan struct{})

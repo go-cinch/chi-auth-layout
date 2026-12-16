@@ -22,6 +22,7 @@ type moduleSpec struct {
 {{- if .Computed.enable_grpc_final }}
 	GRPC bool
 {{- end }}
+	River bool
 }
 
 func applicationFields(path string) (map[string][]string, error) {
@@ -113,6 +114,7 @@ func inspectModule(dir, rootImport, moduleImport string, application map[string]
 {{- if .Computed.enable_grpc_final }}
 		hasGRPC := false
 {{- end }}
+		hasRiver := false
 		for _, file := range currentPackage.Files {
 			imports, err := importPaths(file)
 			if err != nil {
@@ -120,13 +122,14 @@ func inspectModule(dir, rootImport, moduleImport string, application map[string]
 			}
 			for name, capabilities := range assertedModules(file, imports, rootImport) {
 				if implementation != "" && implementation != name {
-					return moduleSpec{}, false, errors.New("one module constructor must own the transport capabilities")
+					return moduleSpec{}, false, errors.New("one module constructor must own the module capabilities")
 				}
 				implementation = name
 				hasHTTP = hasHTTP || capabilities.HTTP
 {{- if .Computed.enable_grpc_final }}
 				hasGRPC = hasGRPC || capabilities.GRPC
 {{- end }}
+				hasRiver = hasRiver || capabilities.River
 			}
 		}
 		if implementation == "" {
@@ -137,7 +140,7 @@ func inspectModule(dir, rootImport, moduleImport string, application map[string]
 			return moduleSpec{}, false, fmt.Errorf("module %s matches multiple Application fields", implementation)
 		}
 		if len(fields) == 1 {
-			return moduleSpec{Alias: currentPackage.Name, Instance: "a." + fields[0], HTTP: hasHTTP{{ if .Computed.enable_grpc_final }}, GRPC: hasGRPC{{ end }}}, true, nil
+			return moduleSpec{Alias: currentPackage.Name, Instance: "a." + fields[0], HTTP: hasHTTP{{ if .Computed.enable_grpc_final }}, GRPC: hasGRPC{{ end }}, River: hasRiver}, true, nil
 		}
 		for _, file := range currentPackage.Files {
 			imports, err := importPaths(file)
@@ -153,7 +156,7 @@ func inspectModule(dir, rootImport, moduleImport string, application map[string]
 				if err != nil {
 					return moduleSpec{}, false, err
 				}
-				return moduleSpec{Alias: currentPackage.Name, Arguments: arguments, HTTP: hasHTTP{{ if .Computed.enable_grpc_final }}, GRPC: hasGRPC{{ end }}}, true, nil
+				return moduleSpec{Alias: currentPackage.Name, Arguments: arguments, HTTP: hasHTTP{{ if .Computed.enable_grpc_final }}, GRPC: hasGRPC{{ end }}, River: hasRiver}, true, nil
 			}
 		}
 		return moduleSpec{}, false, errors.New("Module implementation must have a New constructor")
@@ -174,7 +177,7 @@ func assertedModules(file *ast.File, imports map[string]string, rootImport strin
 				continue
 			}
 			selector, ok := specification.Type.(*ast.SelectorExpr)
-			if !ok || (selector.Sel.Name != "HTTPModule" {{ if .Computed.enable_grpc_final }} && selector.Sel.Name != "GRPCModule"{{ end }}) {
+			if !ok || (selector.Sel.Name != "HTTPModule" && selector.Sel.Name != "RiverModule"{{ if .Computed.enable_grpc_final }} && selector.Sel.Name != "GRPCModule"{{ end }}) {
 				continue
 			}
 			alias, ok := selector.X.(*ast.Ident)
@@ -183,15 +186,16 @@ func assertedModules(file *ast.File, imports map[string]string, rootImport strin
 			}
 			if name := assertedType(specification.Values[0]); name != "" {
 				item := found[name]
+				switch selector.Sel.Name {
 {{- if .Computed.enable_grpc_final }}
-				if selector.Sel.Name == "GRPCModule" {
+				case "GRPCModule":
 					item.GRPC = true
-				} else {
 {{- end }}
+				case "RiverModule":
+					item.River = true
+				default:
 					item.HTTP = true
-{{- if .Computed.enable_grpc_final }}
 				}
-{{- end }}
 				found[name] = item
 			}
 		}

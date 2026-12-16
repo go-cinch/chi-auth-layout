@@ -200,3 +200,25 @@ func TestTransportCapabilities(t *testing.T) {
 	}
 }
 {{ end -}}
+
+func TestRiverCapability(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	goMod := writeTestFile(t, root, "go.mod", "module example.com/service\n")
+	app := writeTestFile(t, root, "internal/app/app.go", "package app\ntype Application struct{}\n")
+	modulesDir := filepath.Join(root, "internal/modules")
+	writeTestFile(t, root, "internal/modules/module.go", "package modules\n")
+	writeTestFile(t, root, "internal/modules/cleaner/jobs.go", "package cleaner\nimport \"example.com/service/internal/modules\"\ntype Module struct{}\nvar _ modules.RiverModule = (*Module)(nil)\nfunc New()*Module{return &Module{}}\n")
+	output := filepath.Join(root, "modules.gen.go")
+	if err := run(modulesDir, app, goMod, output); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(output)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	if !strings.Contains(text, "riverModules = append(riverModules, module0)") {
+		t.Fatalf("missing river registration:\n%s", text)
+	}
+}

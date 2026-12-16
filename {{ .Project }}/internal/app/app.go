@@ -25,6 +25,7 @@ import (
 {{- if .Computed.enable_redis_final }}
 	"{{ .Computed.module_name_final }}/internal/infra/rds"
 {{- end }}
+	"{{ .Computed.module_name_final }}/internal/modules"
 	actionmodule "{{ .Computed.module_name_final }}/internal/modules/action"
 	auditmodule "{{ .Computed.module_name_final }}/internal/modules/audit"
 	authmodule "{{ .Computed.module_name_final }}/internal/modules/auth"
@@ -82,7 +83,8 @@ type Application struct {
 {{- end }}
 	shutdownTimeout time.Duration
 
-	db *db.Store
+	db           *db.Store
+	riverModules []modules.RiverModule
 
 {{- if .Computed.enable_redis_final }}
 	rds *rds.Client
@@ -144,8 +146,10 @@ func New(ctx context.Context, confPath string) (*Application, error) {
 	application.authModule.SetMsgBroadcastExpiryDays(cfg.Msg.BroadcastExpiryDays)
 	application.msgModule.SetBroadcastExpiryDays(cfg.Msg.BroadcastExpiryDays)
 	application.msgModule.SetRetention(cfg.Msg.ExpiredRetentionDays, cfg.Msg.WithdrawnRetentionDays)
+	application.msgModule.SetExpireStatusInterval(cfg.Msg.ExpireStatusInterval)
 
-	httpModules {{ if .Computed.enable_grpc_final }}, grpcModules {{ end }} := application.generatedModules()
+	httpModules{{ if .Computed.enable_grpc_final }}, grpcModules{{ end }}, riverModules := application.generatedModules()
+	application.riverModules = riverModules
 	if err := application.configureTransports(cfg, httpModules {{ if .Computed.enable_grpc_final }}, grpcModules {{ end }}); err != nil {
 		return nil, err
 	}

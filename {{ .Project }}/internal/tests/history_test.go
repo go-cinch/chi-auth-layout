@@ -9,6 +9,7 @@ import (
 
 	"{{ .Computed.module_name_final }}/internal/common/config"
 	"{{ .Computed.module_name_final }}/internal/common/pagination"
+	"{{ .Computed.module_name_final }}/internal/infra/jobs"
 	"{{ .Computed.module_name_final }}/internal/modules/audit"
 	"{{ .Computed.module_name_final }}/internal/modules/auth"
 	"{{ .Computed.module_name_final }}/internal/modules/msg"
@@ -158,15 +159,17 @@ func TestHistoryRetentionAndRiverWithoutSMTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	codes.SetAuditHistoryCleanup(auditModule.CleanupHistory)
-	codes.SetMsgHistoryCleanup(msgModule.CleanupHistory)
+	registry := jobs.NewRegistry()
+	codes.RegisterRiver(registry)
+	auditModule.River(registry)
+	msgModule.River(registry)
 
-	stop, err := codes.StartWorkers(ctx)
+	stop, err := jobs.Start(ctx, store, registry)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(stop)
-	for _, kind := range []string{"auth_history_cleanup", "audit_history_cleanup", "msg_history_cleanup"} {
+	for _, kind := range []string{"auth_history_cleanup", "audit_history_cleanup", "msg_history_cleanup", "msg_expire_status"} {
 		done := false
 		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
 			var completed int

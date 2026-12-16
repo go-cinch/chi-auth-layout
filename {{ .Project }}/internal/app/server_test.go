@@ -44,7 +44,7 @@ func TestNewRouter(t *testing.T) {
 	cfg.Idempotency.TTL = time.Hour
 
 	cfg.HTTP.Docs.Enabled = true
-	mounted {{ if .Computed.enable_grpc_final }}, _ {{ end }} := application.generatedModules()
+	mounted{{ if .Computed.enable_grpc_final }}, _{{ end }}, _ := application.generatedModules()
 	handler, err := application.newRouter(&cfg, mounted)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +123,7 @@ func TestBusinessHTTPAlwaysRequiresAuthentication(t *testing.T) {
 	}
 	a.auditSettings = config.DefaultAudit()
 	a.wireBusinessModules()
-	httpModules {{ if .Computed.enable_grpc_final }}, _ {{ end }} := a.generatedModules()
+	httpModules{{ if .Computed.enable_grpc_final }}, _{{ end }}, _ := a.generatedModules()
 	cfg := &config.Config{}
 	cfg.HTTP.Addr = "127.0.0.1:0"
 	cfg.HTTP.Profiler.Enabled = true

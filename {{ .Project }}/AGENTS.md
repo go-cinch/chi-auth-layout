@@ -18,6 +18,12 @@
 - Wire dependencies explicitly in `internal/app`; avoid package globals.
 - Propagate `context.Context` through database, Redis, and downstream calls; stop work when the context is canceled.
 
+## Scheduled and Background Jobs
+
+- **All cluster-level scheduled / periodic tasks must use PostgreSQL River** (`github.com/riverqueue/river` + `riverpgxv5`) via `internal/infra/jobs` and `modules.RiverModule`.
+- Do **not** build cluster-level scheduled or periodic tasks with hand-rolled `time.NewTicker` / `time.Sleep` goroutine loops or in-process cron libraries. Reserve process-local loops in `internal/app/workers.go` strictly for per-replica in-memory cache refreshes (such as `metadata.RefreshLocalization`) and long-lived stream consumers (such as `audit.ConsumeStream`).
+- Keep each capability's River workers, queue declarations, and `river.NewPeriodicJob` schedules in the owning module's `jobs.go` implementing `River(*jobs.Registry)`. Always bound periodic jobs with `jobs.AddTimedWorker` (explicit timeout shorter than `jobs.DefaultRescueStuckAfter`) and `river.UniqueOpts{ByPeriod: ...}` to prevent duplicate executions across replicas.
+
 ## Naming and Data Conventions
 
 ### Identifiers and JSON Keys

@@ -14,7 +14,7 @@ func DefaultAudit() AuditConfig {
 }
 
 func DefaultMsg() MsgConfig {
-	return MsgConfig{BroadcastExpiryDays: 90, ExpiredRetentionDays: 90, WithdrawnRetentionDays: 7}
+	return MsgConfig{BroadcastExpiryDays: 90, ExpiredRetentionDays: 90, WithdrawnRetentionDays: 7, ExpireStatusInterval: 24 * time.Hour}
 }
 
 func DefaultHTTPBodyLimits() HTTPBodyLimitsConfig {
@@ -122,6 +122,9 @@ func loadRuntimeLimits(c *Config, values *koanf.Koanf) error {
 	if !values.Exists("msg.withdrawnRetentionDays") {
 		c.Msg.WithdrawnRetentionDays = DefaultMsg().WithdrawnRetentionDays
 	}
+	if !values.Exists("msg.expireStatusInterval") {
+		c.Msg.ExpireStatusInterval = DefaultMsg().ExpireStatusInterval
+	}
 	if c.Msg.BroadcastExpiryDays < 1 || c.Msg.BroadcastExpiryDays > 106751 {
 		return fmt.Errorf("msg.broadcastExpiryDays must be between 1 and 106751")
 	}
@@ -130,6 +133,9 @@ func loadRuntimeLimits(c *Config, values *koanf.Koanf) error {
 	}
 	if c.Msg.WithdrawnRetentionDays < 0 || c.Msg.WithdrawnRetentionDays > 106751 {
 		return fmt.Errorf("msg.withdrawnRetentionDays must be between 0 and 106751")
+	}
+	if c.Msg.ExpireStatusInterval < 0 || (c.Msg.ExpireStatusInterval > 0 && c.Msg.ExpireStatusInterval < time.Second) {
+		return fmt.Errorf("msg.expireStatusInterval must be 0 or at least 1s")
 	}
 	var err error
 	c.Audit, err = ResolveAudit(c.Audit)

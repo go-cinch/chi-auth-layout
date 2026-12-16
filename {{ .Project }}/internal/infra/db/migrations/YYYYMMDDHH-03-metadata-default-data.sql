@@ -687,6 +687,8 @@ INSERT INTO t_system_locale (tag, name, enabled, sort, messages) VALUES (
                 "action": "权限",
                 "session": "会话",
                 "dictionary": "字典",
+                "mail-template": "邮件模板",
+                "metadata": "元数据",
                 "user-group": "用户组"
             },
             "noTrace": "未记录",
@@ -779,6 +781,7 @@ INSERT INTO t_system_locale (tag, name, enabled, sort, messages) VALUES (
                 "delete": "删除",
                 "logout": "退出登录",
                 "update": "修改",
+                "update_profile": "更新个人资料",
                 "read_all": "全部已读",
                 "register": "注册",
                 "reset_password": "重置密码",
@@ -2714,6 +2717,8 @@ INSERT INTO t_system_locale (tag, name, enabled, sort, messages) VALUES (
                 "action": "Actions",
                 "session": "Session",
                 "dictionary": "Dictionaries",
+                "mail-template": "Mail templates",
+                "metadata": "Metadata",
                 "user-group": "User groups"
             },
             "noTrace": "Not recorded",
@@ -2806,6 +2811,7 @@ INSERT INTO t_system_locale (tag, name, enabled, sort, messages) VALUES (
                 "delete": "Delete",
                 "logout": "Log out",
                 "update": "Update",
+                "update_profile": "Update profile",
                 "read_all": "Mark all as read",
                 "register": "Register",
                 "reset_password": "Reset password",

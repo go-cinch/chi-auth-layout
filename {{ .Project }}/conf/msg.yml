@@ -9,3 +9,6 @@ msg:
   # Days to retain soft-withdrawn messages (withdrawn_at IS NOT NULL) for idempotent
   # replay protection before daily River cleanup removes them. Set 0 to disable cleanup.
   withdrawnRetentionDays: 7
+  # Interval for the periodic River sweep that refreshes due/expired unread status rows.
+  # Online Status() calls already repair due rows lazily on read. Set 0s to disable.
+  expireStatusInterval: 24h

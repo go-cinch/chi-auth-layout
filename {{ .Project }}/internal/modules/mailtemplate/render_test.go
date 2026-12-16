@@ -33,3 +33,41 @@ func TestRenderedAccountMasking(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatSubjectByServerEnv(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name    string
+		env     string
+		locale  string
+		subject string
+		want    string
+	}{
+		{"prod zh-CN no prefix", "prod", "zh-CN", "登录验证码", "登录验证码"},
+		{"prod en-US no prefix", "prod", "en-US", "Sign-in code", "Sign-in code"},
+		{"empty env no prefix", "", "zh-CN", "登录验证码", "登录验证码"},
+		{"dev zh-CN", "dev", "zh-CN", "登录验证码", "【dev】登录验证码"},
+		{"dev zh-CN tagged", "dev", "zh-CN", "【安全验证】敏感操作验证码", "【dev】【安全验证】敏感操作验证码"},
+		{"dev zh-TW", "dev", "zh-TW", "登入驗證碼", "【dev】登入驗證碼"},
+		{"dev zh-Hans", "dev", "zh-Hans", "登录验证码", "【dev】登录验证码"},
+		{"dev en-US", "dev", "en-US", "Sign-in code", "[dev] Sign-in code"},
+		{"dev en-US tagged", "dev", "en-US", "[Security verification] Sensitive operation code", "[dev] [Security verification] Sensitive operation code"},
+		{"staging zh-CN", "staging", "zh-CN", "登录验证码", "【staging】登录验证码"},
+		{"staging en-US", "staging", "en-US", "Sign-in code", "[staging] Sign-in code"},
+		{"custom uppercase env", "UAT", "en-US", "Notice", "[UAT] Notice"},
+		{"non-prod Prod case sensitive", "Prod", "zh-CN", "通知", "【Prod】通知"},
+		{"other locale uses ascii brackets", "test", "ja-JP", "コード", "[test] コード"},
+		{"trimmed env", " qa ", "zh-CN", "通知", "【qa】通知"},
+		{"crlf env ignored", "dev\r\nBcc:evil", "en-US", "Notice", "Notice"},
+		{"empty subject unchanged", "dev", "en-US", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			m := &Module{}
+			m.SetServerEnv(tc.env)
+			if got := m.formatSubject(tc.locale, tc.subject); got != tc.want {
+				t.Fatalf("formatSubject(%q, %q) with env=%q = %q, want %q", tc.locale, tc.subject, tc.env, got, tc.want)
+			}
+		})
+	}
+}

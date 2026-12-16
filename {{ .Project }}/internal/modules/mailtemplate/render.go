@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"html/template"
 	"strings"
+
+	"{{ .Computed.module_name_final }}/internal/common/config"
 )
 
 func renderTranslation(value Translation, values map[string]string) (string, string, string, error) {
@@ -51,4 +53,20 @@ func renderTranslation(value Translation, values map[string]string) (string, str
 		return "", "", "", ErrInvalid
 	}
 	return subject, replace(value.Text), html.String(), nil
+}
+
+func (m *Module) formatSubject(locale, subject string) string {
+	env := strings.TrimSpace(m.serverEnv)
+	if env == "" || env == config.ProductionEnv || subject == "" || strings.ContainsAny(env, "\r\n") {
+		return subject
+	}
+	if isChineseLocale(locale) {
+		return "【" + env + "】" + subject
+	}
+	return "[" + env + "] " + subject
+}
+
+func isChineseLocale(locale string) bool {
+	lower := strings.ToLower(strings.TrimSpace(locale))
+	return lower == "zh" || strings.HasPrefix(lower, "zh-") || strings.HasPrefix(lower, "zh_")
 }

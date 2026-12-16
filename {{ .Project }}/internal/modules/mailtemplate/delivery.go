@@ -48,5 +48,5 @@ func (m *Module) RenderPublished(ctx context.Context, id, language string, value
 	if len(subject) > 500 {
 		return "", "", "", ErrInvalid
 	}
-	return subject, text, `<div lang="` + locale + `">` + body + `</div>`, nil
+	return m.formatSubject(locale, subject), text, `<div lang="` + locale + `">` + body + `</div>`, nil
 }

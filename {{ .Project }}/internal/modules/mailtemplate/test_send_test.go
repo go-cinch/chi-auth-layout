@@ -230,3 +230,40 @@ func TestSendUsesConfiguredDynamicLocales(t *testing.T) {
 		t.Fatalf("configured locale rejected: %v (calls=%d)", err, sender.calls)
 	}
 }
+
+func TestSendAppliesServerEnvSubjectPrefix(t *testing.T) {
+	t.Parallel()
+	m, store := testModule(t)
+	ctx := t.Context()
+	setUserEmail(t, store, 7, "test@example.com")
+
+	created, err := m.Create(ctx, CreateInput{TemplateID: "send.env_prefix", Names: sampleNames(), Category: "notification", Content: sampleContent()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		env, locale, subject, want string
+	}{
+		{"dev", "zh-CN", "测试主题", "【dev】测试主题"},
+		{"dev", "en-US", "Test subject", "[dev] Test subject"},
+		{"staging", "zh-CN", "测试主题", "【staging】测试主题"},
+		{"staging", "en-US", "Test subject", "[staging] Test subject"},
+		{"prod", "zh-CN", "测试主题", "测试主题"},
+		{"prod", "en-US", "Test subject", "Test subject"},
+	} {
+		sender := &testSender{ready: true}
+		m.SetTestSender(sender)
+		m.SetServerEnv(tc.env)
+		input := TestSendInput{
+			Locale:  tc.locale,
+			Content: Translation{Subject: tc.subject, HTML: "<p>body</p>", Text: "body"},
+			Values:  map[string]string{},
+		}
+		if err := m.TestSend(testRequest(t, newEmptyPostRequest()).Context(), created.ID, input); err != nil {
+			t.Fatalf("env=%q locale=%q: %v", tc.env, tc.locale, err)
+		}
+		if sender.calls != 1 || sender.subject != tc.want {
+			t.Fatalf("env=%q locale=%q: got subject %q (calls=%d), want %q", tc.env, tc.locale, sender.subject, sender.calls, tc.want)
+		}
+	}
+}

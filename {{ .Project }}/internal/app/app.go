@@ -43,6 +43,7 @@ import (
 // Application keeps direct dependency fields for modulegen's type-based wiring.
 type Application struct {
 	authPath                    string
+	serverEnv                   string
 	passwordResetOptional       bool
 	adminPasswordResetOptional  bool
 	onboardingVisibility        authmodule.OnboardingVisibility
@@ -118,6 +119,7 @@ func New(ctx context.Context, confPath string) (*Application, error) {
 		return nil, err
 	}
 	application := &Application{
+		serverEnv:                   cfg.Server.Env,
 		passwordResetOptional:       !cfg.Auth.Password.Reset.Required,
 		adminPasswordResetOptional:  !cfg.Auth.Password.Reset.RequiredAfterAdminReset,
 		onboardingVisibility:        authmodule.OnboardingVisibility{TOTP: cfg.Auth.TOTP.HideOnboarding, PasswordReset: cfg.Auth.Password.Reset.HideOnboarding, Email: cfg.Auth.Email.HideOnboarding},

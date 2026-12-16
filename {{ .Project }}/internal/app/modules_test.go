@@ -115,6 +115,39 @@ func TestBusinessModuleWiring(t *testing.T) {
 	}
 }
 
+func TestBusinessModuleWiringPropagatesServerEnvToMailTemplates(t *testing.T) {
+	t.Parallel()
+	store := dbtest.Open(t)
+	limits, err := pagination.New(100, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	values := map[string]string{"account": "owner", "code": "123456", "expires_at": "2030-01-01T00:00:00+08:00"}
+	for _, tc := range []struct {
+		env, lang, want string
+	}{
+		{"dev", "zh-CN", "【dev】登录验证码"},
+		{"dev", "en-US", "[dev] Sign-in code"},
+		{"prod", "zh-CN", "登录验证码"},
+		{"prod", "en-US", "Sign-in code"},
+	} {
+		a := &Application{
+			serverEnv:     tc.env,
+			localization:  localization.New(),
+			db:            store,
+			pagination:    limits,
+			authenticator: testAuthenticator(t),
+			verification:  &authmodule.Verification{},
+			auditSettings: config.DefaultAudit(),
+		}
+		a.wireBusinessModules()
+		subject, _, _, err := a.mailTemplateModule.RenderPublished(t.Context(), "auth.sign_in_code", tc.lang, values)
+		if err != nil || subject != tc.want {
+			t.Fatalf("env=%q lang=%q: subject=%q err=%v, want %q", tc.env, tc.lang, subject, err, tc.want)
+		}
+	}
+}
+
 func TestInitializeDictionaryLoadsLocalizationBeforeWiring(t *testing.T) {
 	store := dbtest.Open(t)
 	limits, err := pagination.New(10000, 200)

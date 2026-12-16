@@ -38,6 +38,7 @@ func (m *Module) TestSend(ctx context.Context, id int64, input TestSendInput) er
 	if err != nil {
 		return err
 	}
+	subject = m.formatSubject(input.Locale, subject)
 	if _, err = m.Get(ctx, id); err != nil {
 		return err
 	}

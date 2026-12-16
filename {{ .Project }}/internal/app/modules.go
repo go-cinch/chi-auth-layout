@@ -83,6 +83,7 @@ func (a *Application) wireBusinessModules() {
 	a.groupModule.SetPermissionAdministration(a.authModule)
 	a.msgModule = msgmodule.New(a.db, a.pagination)
 	a.mailTemplateModule = mailtemplatemodule.New(a.db, a.pagination)
+	a.mailTemplateModule.SetServerEnv(a.serverEnv)
 	a.mailTemplateModule.SetPublishGuard(a.authModule)
 	if a.localization != nil {
 		a.mailTemplateModule.SetLocales(a.localization)

@@ -244,16 +244,18 @@ func sealFixtureEmails(t *testing.T, store *db.Store) {
 }
 
 type recordingHTMLSink struct {
-	mu   sync.Mutex
-	html string
-	sent int
+	mu      sync.Mutex
+	subject string
+	html    string
+	sent    int
 }
 
 func (*recordingHTMLSink) Ready() bool { return true }
 
-func (s *recordingHTMLSink) SendHTML(_ context.Context, _, _, _, html string) error {
+func (s *recordingHTMLSink) SendHTML(_ context.Context, _, subject, _, html string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.subject = subject
 	s.html = html
 	s.sent++
 	return nil
@@ -447,4 +449,72 @@ func TestEmailDeliveryAcceptLanguageAndMissingDefaultLocaleSkip(t *testing.T) {
 		t.Fatalf("expected en-US security alert delivery, sent=%d html=%s", sink.sent-beforeCount, sink.html)
 	}
 	sink.mu.Unlock()
+}
+
+func TestEmailDeliverySubjectPrefixByServerEnv(t *testing.T) {
+	t.Parallel()
+	store := permissionDatabase(t)
+	ctx := t.Context()
+	limits, _ := pagination.New(100, 100)
+	templates := mailtemplate.New(store, limits)
+	sink := &recordingHTMLSink{}
+	codes, err := auth.NewEmailCodes(store, sink, auth.EmailConfig{
+		Templates:      auth.EmailTemplateIDs{SignInCode: "auth.sign_in_code"},
+		CodeTTL:        time.Minute,
+		ResendInterval: time.Second,
+		MaxAttempts:    3,
+		SendLimit:      3,
+	}, strings.Repeat("k", 64))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codes.SetEmailTemplates(templates)
+	stop, err := codes.StartWorkers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	waitDelivered := func(ticketID string) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); {
+			var status int16
+			if err := store.DB.QueryRow(ctx, `SELECT status FROM t_auth_email_outbox WHERE ticket_id=$1`, ticketID).Scan(&status); err != nil {
+				t.Fatal(err)
+			}
+			if status == 2 {
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatalf("ticket %s was not delivered", ticketID)
+	}
+
+	for i, tc := range []struct {
+		env, lang, want string
+	}{
+		{"staging", "zh-CN", "【staging】登录验证码"},
+		{"staging", "en-US", "[staging] Sign-in code"},
+		{"prod", "zh-CN", "登录验证码"},
+		{"prod", "en-US", "Sign-in code"},
+	} {
+		templates.SetServerEnv(tc.env)
+		if _, err := store.DB.Exec(ctx, `UPDATE t_user SET metadata=jsonb_build_object('language', $1::text) WHERE id=1`, tc.lang); err != nil {
+			t.Fatal(err)
+		}
+		uuid := "836be6df-8db4-4890-a888-a6c02b371b3" + string(rune('0'+i))
+		ip := "198.51.100." + string(rune('1'+i))
+		recipient := "env" + string(rune('0'+i)) + "@example.test"
+		state, err := codes.Send(ctx, uuid, ip, "login", recipient, recipient, 1, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitDelivered(state.VerificationID)
+		sink.mu.Lock()
+		got := sink.subject
+		sink.mu.Unlock()
+		if got != tc.want {
+			t.Fatalf("env=%q lang=%q: subject=%q, want %q", tc.env, tc.lang, got, tc.want)
+		}
+	}
 }

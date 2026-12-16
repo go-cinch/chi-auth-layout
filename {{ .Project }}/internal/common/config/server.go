@@ -5,6 +5,9 @@ import (
 	"regexp"
 )
 
+// ProductionEnv is the server.env value for production deployments.
+const ProductionEnv = "prod"
+
 var namespaceSegment = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
 
 // ValidateServer rejects ambiguous namespace segments before infrastructure starts.

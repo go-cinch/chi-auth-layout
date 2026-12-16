@@ -139,6 +139,7 @@ type Module struct {
 	sender       TestSender
 	locales      LocaleCatalog
 	publishGuard PublishedTemplateGuard
+	serverEnv    string
 }
 
 func New(store *db.Store, limits pagination.Limits) *Module {
@@ -148,6 +149,8 @@ func New(store *db.Store, limits pagination.Limits) *Module {
 func (m *Module) SetLocales(locales LocaleCatalog) { m.locales = locales }
 
 func (m *Module) SetPublishGuard(guard PublishedTemplateGuard) { m.publishGuard = guard }
+
+func (m *Module) SetServerEnv(env string) { m.serverEnv = strings.TrimSpace(env) }
 
 func (m *Module) defaultLocale() string {
 	if m.locales != nil {

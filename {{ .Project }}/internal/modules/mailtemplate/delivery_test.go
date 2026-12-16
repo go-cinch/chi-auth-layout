@@ -181,3 +181,39 @@ func TestRenderPublishedDynamicLocalesAndMissingDefaultLocale(t *testing.T) {
 		t.Fatalf("missing default locale err = %v, want skippable ErrLocaleNotFound", err)
 	}
 }
+
+func TestRenderPublishedAppliesServerEnvSubjectPrefix(t *testing.T) {
+	t.Parallel()
+	m, _ := testModule(t)
+	ctx := t.Context()
+
+	content := Content{
+		"zh-CN": {Subject: "登录验证码", HTML: "<p>zh</p>", Text: "zh"},
+		"en-US": {Subject: "Sign-in code", HTML: "<p>en</p>", Text: "en"},
+	}
+	created, err := m.Create(ctx, CreateInput{TemplateID: "custom.env_prefix", Names: sampleNames(), Category: "verification", Content: content})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Publish(ctx, created.ID, PublishInput{Revision: created.Revision}); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		env, lang, want string
+	}{
+		{"dev", "zh-CN", "【dev】登录验证码"},
+		{"dev", "en-US", "[dev] Sign-in code"},
+		{"dev", "", "【dev】登录验证码"},
+		{"staging", "zh-CN", "【staging】登录验证码"},
+		{"staging", "en-US", "[staging] Sign-in code"},
+		{"prod", "zh-CN", "登录验证码"},
+		{"prod", "en-US", "Sign-in code"},
+	} {
+		m.SetServerEnv(tc.env)
+		subject, _, _, err := m.RenderPublished(ctx, "custom.env_prefix", tc.lang, nil)
+		if err != nil || subject != tc.want {
+			t.Fatalf("env=%q lang=%q: subject=%q err=%v, want %q", tc.env, tc.lang, subject, err, tc.want)
+		}
+	}
+}

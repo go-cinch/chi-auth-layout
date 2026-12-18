@@ -5,3 +5,4 @@ LOCAL_DEV_WORKFLOW.md
 /.local-debug/
 __pycache__/
 *.py[cod]
+__debug_bin*
